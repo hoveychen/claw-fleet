@@ -140,9 +140,8 @@ pub fn rewind_point(records: &[Value], error_uuid: &str) -> Result<String, Strin
         .filter(|b| str_at(b, &["type"]) == Some("tool_use"))
         .filter_map(|b| str_at(b, &["id"]))
         .collect();
-    let flagged = |v: &Value| {
-        is_flagged_assistant(v, &refused_ids) || is_flagged_user(v, &flagged_tool_ids)
-    };
+    let flagged =
+        |v: &Value| is_flagged_assistant(v, &refused_ids) || is_flagged_user(v, &flagged_tool_ids);
     let parent = |v: &Value| str_at(v, &["parentUuid"]).and_then(|p| by_uuid.get(p).copied());
 
     let start = by_uuid
@@ -150,7 +149,9 @@ pub fn rewind_point(records: &[Value], error_uuid: &str) -> Result<String, Strin
         .copied()
         .ok_or_else(|| format!("record {error_uuid} not found in the transcript"))?;
     if !flagged(start) {
-        return Err(format!("record {error_uuid} is not a safety-classifier refusal"));
+        return Err(format!(
+            "record {error_uuid} is not a safety-classifier refusal"
+        ));
     }
 
     // Walk back to the last unflagged assistant, remembering the earliest
@@ -191,7 +192,8 @@ pub fn rewind_point(records: &[Value], error_uuid: &str) -> Result<String, Strin
 pub fn rewind_point_for_session(session_id: &str, error_uuid: &str) -> Result<String, String> {
     let path = crate::session::find_session_jsonl(session_id)
         .ok_or_else(|| format!("transcript for session {session_id} not found"))?;
-    let raw = std::fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let raw =
+        std::fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let records: Vec<Value> = raw
         .lines()
         .filter_map(|l| serde_json::from_str(l).ok())
@@ -235,10 +237,18 @@ mod tests {
         )
     }
     fn typed(uuid: &str, parent: Option<&str>, text: &str) -> Value {
-        rec(uuid, parent, json!({"type":"user","message":{"role":"user","content":text}}))
+        rec(
+            uuid,
+            parent,
+            json!({"type":"user","message":{"role":"user","content":text}}),
+        )
     }
     fn other(uuid: &str, parent: &str, ty: &str) -> Value {
-        rec(uuid, Some(parent), json!({"type":ty,"subtype":"informational","content":"x"}))
+        rec(
+            uuid,
+            Some(parent),
+            json!({"type":ty,"subtype":"informational","content":"x"}),
+        )
     }
     fn meta_retry(uuid: &str, parent: &str, refused_id: &str) -> Value {
         rec(
@@ -264,12 +274,32 @@ mod tests {
     fn sample() -> Vec<Value> {
         vec![
             typed("u-first", None, "hello"),
-            assistant("a-ask", "u-first", "msg-ok", json!([{"type":"tool_use","id":"tu-ask","name":"ask","input":{}}])),
+            assistant(
+                "a-ask",
+                "u-first",
+                "msg-ok",
+                json!([{"type":"tool_use","id":"tu-ask","name":"ask","input":{}}]),
+            ),
             tool_result("u-answer", "a-ask", "tu-ask"),
             other("att-1", "u-answer", "attachment"),
-            refused("r-think", "att-1", "msg-bad", json!([{"type":"thinking","thinking":""}])),
-            refused("r-text", "r-think", "msg-bad", json!([{"type":"text","text":"..."}])),
-            refused("r-tool", "r-text", "msg-bad", json!([{"type":"tool_use","id":"tu-bad","name":"Bash","input":{}}])),
+            refused(
+                "r-think",
+                "att-1",
+                "msg-bad",
+                json!([{"type":"thinking","thinking":""}]),
+            ),
+            refused(
+                "r-text",
+                "r-think",
+                "msg-bad",
+                json!([{"type":"text","text":"..."}]),
+            ),
+            refused(
+                "r-tool",
+                "r-text",
+                "msg-bad",
+                json!([{"type":"tool_use","id":"tu-bad","name":"Bash","input":{}}]),
+            ),
             tool_result("u-cancelled", "r-tool", "tu-bad"),
             other("sys-1", "u-cancelled", "system"),
             meta_retry("u-retry", "sys-1", "msg-bad"),
@@ -299,7 +329,11 @@ mod tests {
     fn a_typed_prompt_that_triggered_the_refusal_is_dropped_too() {
         let recs = vec![
             typed("u-1", None, "hi"),
-            rec("a-1", Some("u-1"), json!({"type":"assistant","message":{"id":"m1","model":"claude-x","stop_reason":"end_turn","content":[{"type":"text","text":"hello"}]}})),
+            rec(
+                "a-1",
+                Some("u-1"),
+                json!({"type":"assistant","message":{"id":"m1","model":"claude-x","stop_reason":"end_turn","content":[{"type":"text","text":"hello"}]}}),
+            ),
             typed("u-2", Some("a-1"), "flagged wording"),
             other("att", "u-2", "attachment"),
             refused("r-1", "att", "m2", json!([{"type":"text","text":""}])),
@@ -314,7 +348,12 @@ mod tests {
         // retry prompt's `refusedMessageId`.
         let recs = vec![
             typed("u-1", None, "hi"),
-            assistant("a-1", "u-1", "m-ok", json!([{"type":"tool_use","id":"t1","name":"x","input":{}}])),
+            assistant(
+                "a-1",
+                "u-1",
+                "m-ok",
+                json!([{"type":"tool_use","id":"t1","name":"x","input":{}}]),
+            ),
             tool_result("u-2", "a-1", "t1"),
             assistant("a-bad", "u-2", "m-bad", json!([{"type":"text","text":""}])),
             meta_retry("u-retry", "a-bad", "m-bad"),
