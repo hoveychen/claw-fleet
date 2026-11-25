@@ -38,6 +38,7 @@ pub(crate) fn resume_rate_limited_session(
     permission_mode: Option<String>,
     agent_source: Option<String>,
     allow_retired: Option<bool>,
+    rewind_from_refusal: Option<String>,
     state: tauri::State<'_, AppState>,
 ) -> Result<(), String> {
     // Taken over by another session: the app asks the boss first and resends
@@ -51,6 +52,7 @@ pub(crate) fn resume_rate_limited_session(
         effort,
         permission_mode,
         agent_source.unwrap_or_default(),
+        rewind_from_refusal,
     )
 }
 

@@ -609,6 +609,7 @@ pub fn resume_child(
         // A recovery must not re-grant an elevated mode.
         permission_mode: None,
         images: Vec::new(),
+        rewind_from_refusal: None,
     };
     crate::agent_source::resume_session(
         st.source.as_deref().unwrap_or("claude"),

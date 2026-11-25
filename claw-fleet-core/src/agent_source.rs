@@ -65,6 +65,10 @@ pub struct ResumeSpec {
     /// Images for the resumed turn — same contract as [`SpawnSpec::images`]
     /// (`codex exec resume -i <FILE>`; ignored by Claude).
     pub images: Vec<String>,
+    /// Uuid of a safety-classifier refusal record: resume from the last state
+    /// before the flagged turns instead of the chain's tip
+    /// ([`crate::refusal_rewind`]). Claude only; needs a non-empty `prompt`.
+    pub rewind_from_refusal: Option<String>,
 }
 
 /// One forked side question — see [`AgentSource::fork_ask`].
@@ -720,6 +724,15 @@ pub fn resume_session_with_pending(
     let source = find_source_by_api_name(&sources, tool)
         .ok_or_else(|| format!("agent tool '{tool}' is not available or is disabled"))?;
     refuse_if_retired(&spec.session_id, driver)?;
+    if spec.rewind_from_refusal.is_some() {
+        // Only Claude Code can resume from an earlier point of the chain.
+        if tool != "claude" {
+            return Err(format!("rewinding past a refusal is not supported for '{tool}'"));
+        }
+        if spec.prompt.trim().is_empty() {
+            return Err("rewinding past a refusal needs a new request to send".to_string());
+        }
+    }
     let lease = match crate::session_driver::acquire(&spec.session_id, driver, own_pending) {
         Ok(lease) => lease,
         Err(refusal) if manual_may_end_idle_turn(driver, &refusal) => {

@@ -249,6 +249,7 @@ pub mod prd_discipline;
 pub mod prd_tasks;
 pub mod project_registry;
 pub mod rate_limit_parser;
+pub mod refusal_rewind;
 pub mod recent_sessions;
 pub mod remote_disconnect;
 pub mod remote_host;

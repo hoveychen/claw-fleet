@@ -372,6 +372,11 @@ pub struct ResumeSessionRequest {
     /// defaults to claude, preserving backward compatibility.
     #[serde(default)]
     pub agent_source: String,
+    /// Uuid of a safety-classifier refusal record: resume from the last state
+    /// before the flagged turns, with `prompt` as the rewritten request
+    /// ([`crate::refusal_rewind`]).
+    #[serde(default)]
+    pub rewind_from_refusal: Option<String>,
 }
 
 /// Headlessly resume a rate-limited session by spawning
@@ -418,6 +423,33 @@ pub fn spawn_resume_tracked_prompt(
     permission_mode: Option<&str>,
     on_exit: impl FnOnce(bool) + Send + 'static,
 ) -> Result<(), String> {
+    spawn_resume_tracked_prompt_at(
+        session_id,
+        workspace_path,
+        prompt,
+        model,
+        effort,
+        permission_mode,
+        None,
+        on_exit,
+    )
+}
+
+/// [`spawn_resume_tracked_prompt`] that can resume from an earlier point of the
+/// session's chain: `resume_at` becomes `--resume-session-at <uuid>` (the chain
+/// is cut there, inclusive; nothing is deleted from the transcript). See
+/// [`crate::refusal_rewind`].
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_resume_tracked_prompt_at(
+    session_id: &str,
+    workspace_path: &str,
+    prompt: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+    permission_mode: Option<&str>,
+    resume_at: Option<&str>,
+    on_exit: impl FnOnce(bool) + Send + 'static,
+) -> Result<(), String> {
     let prompt = prompt.trim();
     let prompt = if prompt.is_empty() {
         "continue"
@@ -459,6 +491,10 @@ pub fn spawn_resume_tracked_prompt(
         .collect();
     let launch = crate::claude_launch::fleet_launch_args_for(&role_args, workspace_path);
     override_args.extend(launch);
+    if let Some(at) = resume_at {
+        override_args.push("--resume-session-at".to_string());
+        override_args.push(at.to_string());
+    }
     let (found, claude_path) = crate::check_cli_installed();
     if !found {
         return Err("Claude CLI not found on PATH".to_string());
@@ -468,8 +504,9 @@ pub fn spawn_resume_tracked_prompt(
         .map(|d| d.join("auto_resume_stderr.log"))
         .ok_or_else(|| "no fleet dir".to_string())?;
     crate::log_debug(&format!(
-        "resume_session: claude --resume {} -p <{} chars> (cwd={}, stderr_log={})",
+        "resume_session: claude --resume {}{} -p <{} chars> (cwd={}, stderr_log={})",
         session_id,
+        resume_at.map(|a| format!(" --resume-session-at {a}")).unwrap_or_default(),
         prompt.len(),
         workspace_path,
         stderr_log.display()

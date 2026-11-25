@@ -1793,6 +1793,7 @@ fn spawn_resume(
             effort: rec.effort.clone(),
             permission_mode: None,
             images: Vec::new(),
+            rewind_from_refusal: None,
         },
         crate::session_driver::Driver::continue_("watch"),
         on_exit,

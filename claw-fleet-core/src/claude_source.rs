@@ -180,13 +180,21 @@ impl AgentSource for ClaudeCodeSource {
         spec: &ResumeSpec,
         on_exit: Box<dyn FnOnce(bool) + Send>,
     ) -> Result<(), String> {
-        crate::auto_resume::spawn_resume_tracked_prompt(
+        let resume_at = match spec.rewind_from_refusal.as_deref() {
+            Some(error_uuid) => Some(crate::refusal_rewind::rewind_point_for_session(
+                &spec.session_id,
+                error_uuid,
+            )?),
+            None => None,
+        };
+        crate::auto_resume::spawn_resume_tracked_prompt_at(
             &spec.session_id,
             &spec.workspace_path,
             &spec.prompt,
             spec.model.as_deref(),
             spec.effort.as_deref(),
             spec.permission_mode.as_deref(),
+            resume_at.as_deref(),
             on_exit,
         )
     }

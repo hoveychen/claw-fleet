@@ -779,6 +779,7 @@ pub(crate) fn resume_session(
             effort: effort.map(str::to_string),
             permission_mode: permission_mode.map(str::to_string),
             images: Vec::new(),
+            rewind_from_refusal: None,
         },
         crate::session_driver::Driver::answer("parked_card"),
         Box::new(|_| {}),
