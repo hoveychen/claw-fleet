@@ -1032,6 +1032,29 @@
   margin-top: 10px;
 }
 
+/* Rewind-and-rewrite under a safety refusal: a textarea and a send button. */
+.apiErrorRewrite {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.apiErrorRewriteInput {
+  align-self: stretch;
+  box-sizing: border-box;
+  resize: vertical;
+  padding: 8px 10px;
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  background: var(--color-bg);
+  color: var(--color-text);
+  font: inherit;
+  /* 16px keeps iOS Safari from zooming the page on focus. */
+  font-size: 16px;
+}
+
 /* Touch targets, not desktop chips: these sit inside a scrolling transcript on
    a phone, where a 28px button is a mis-tap waiting to happen. */
 .apiErrorPrimary,

@@ -131,7 +131,7 @@ import { AppHeader } from "./AppHeader";
 import { FleetEventCard } from "./FleetEventCard";
 import { ApiErrorCard } from "./ApiErrorCard";
 import type { ApiErrorSession } from "./apiErrorActions";
-import { classifySyntheticError } from "../../../shared-ts/syntheticError";
+import { classifySyntheticError, rewritableRefusalUuid } from "../../../shared-ts/syntheticError";
 import { Presence } from "../Presence";
 import {
   SegmentBar,
@@ -1718,6 +1718,16 @@ export function SessionDetailView({
   const [messages, setMessages] = useState<RawMessage[] | null>(null);
   const messagesRef = useRef<RawMessage[] | null>(messages);
   messagesRef.current = messages;
+  // The refusal card that may still rewind-and-rewrite (the newest one, with
+  // no real reply after it), folded into the failed-turn cards' identity.
+  const rewritableRefusal = useMemo(
+    () => (messages ? rewritableRefusalUuid(messages) : null),
+    [messages],
+  );
+  const errorCardCtx = useMemo(
+    () => ({ ...errorCardSession, rewritableRefusal }),
+    [errorCardSession, rewritableRefusal],
+  );
   const [syncingLatest, setSyncingLatest] = useState(false);
   // Optimistic follow-ups: echoed the moment the desktop acks a resume, dropped
   // once the real row arrives via tail. Kept out of `messages` so the poller's
@@ -2456,7 +2466,7 @@ export function SessionDetailView({
                 turnUsage={turnUsage.get(unit.startLocal)}
                 client={client}
                 jsonlPath={detailPath}
-                session={errorCardSession}
+                session={errorCardCtx}
               />
             );
           });

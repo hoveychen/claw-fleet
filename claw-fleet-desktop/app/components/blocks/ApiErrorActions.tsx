@@ -14,7 +14,7 @@ import { useModelCatalogState } from "../../useModelCatalog";
 import { canResumeSession, resumeErrorText, resumeSession } from "../sessionResume";
 import { ProcTerminal } from "../ProcTerminal";
 import { ApiErrorBlock } from "./ApiErrorBlock";
-import { Skeleton } from "../loading";
+import { Skeleton, Spinner } from "../loading";
 import styles from "./ApiErrorBlock.module.css";
 
 /** What a failed-turn card needs to know about the session it sits in. Passed
@@ -30,6 +30,9 @@ export interface ApiErrorContext {
    *  `canEnqueueSession` test). A failed main-thread turn leaves it alive while
    *  a background subagent runs, and a resume is then refused. */
   live?: boolean;
+  /** The refusal card that may still rewind-and-rewrite
+   *  (`rewritableRefusalUuid` over the transcript); null when none may. */
+  rewritableRefusal?: string | null;
 }
 
 /**
@@ -54,9 +57,11 @@ export function ApiErrorActions({
   const { t } = useTranslation();
   const [busy, setBusy] = useState<ErrorAction | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [done, setDone] = useState<ErrorAction | null>(null);
+  const [done, setDone] = useState<ErrorAction | "rewrite" | null>(null);
   const [picking, setPicking] = useState(false);
   const [loginProc, setLoginProc] = useState<ProcRecord | null>(null);
+  const [rewrite, setRewrite] = useState("");
+  const [rewriting, setRewriting] = useState(false);
   const { catalog, loaded: catalogLoaded } = useModelCatalogState();
 
   const resumable = ctx
@@ -166,6 +171,40 @@ export function ApiErrorActions({
     : [];
   const view: SyntheticErrorInfo = shown.length === info.actions.length ? info : { ...info, actions: shown };
 
+  // Rewind past the flagged turns and send a rewritten request. Only Claude
+  // Code can resume from an earlier point, only a stopped process can be
+  // resumed, and only the newest refusal with nothing after it qualifies.
+  const canRewrite =
+    !!ctx &&
+    !!info.refusalUuid &&
+    resumable &&
+    !ctx.live &&
+    ctx.agentSource !== "codex" &&
+    ctx.rewritableRefusal === info.refusalUuid &&
+    done !== "rewrite";
+
+  const sendRewrite = useCallback(async () => {
+    const text = rewrite.trim();
+    if (!ctx || !info.refusalUuid || !text) return;
+    setRewriting(true);
+    setError(null);
+    try {
+      await resumeSession({
+        sessionId: ctx.sessionId,
+        workspacePath: ctx.workspacePath,
+        agentSource: ctx.agentSource,
+        prompt: text,
+        rewindFromRefusal: info.refusalUuid,
+      });
+      setRewrite("");
+      setDone("rewrite");
+    } catch (e) {
+      setError(resumeErrorText(e));
+    } finally {
+      setRewriting(false);
+    }
+  }, [ctx, info.refusalUuid, rewrite]);
+
   return (
     <>
       <ApiErrorBlock
@@ -173,6 +212,46 @@ export function ApiErrorActions({
         onAction={ctx && shown.length > 0 ? onAction : undefined}
         busy={busy}
       />
+      {canRewrite && (
+        <form
+          className={styles.rewrite}
+          data-testid="api-error-rewrite"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void sendRewrite();
+          }}
+        >
+          <div className={styles.rewriteHint}>
+            {t(
+              "detail.api_error.rewrite_hint",
+              "回到被拦之前的状态，换个说法重新发出请求（被拦的内容不再带进上下文）",
+            )}
+          </div>
+          <textarea
+            className={styles.rewriteInput}
+            value={rewrite}
+            rows={3}
+            disabled={rewriting}
+            placeholder={t("detail.api_error.rewrite_placeholder", "改写后的请求…")}
+            onChange={(e) => setRewrite(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+                e.preventDefault();
+                void sendRewrite();
+              }
+            }}
+          />
+          <button
+            type="submit"
+            className={styles.primary}
+            disabled={rewriting || !rewrite.trim()}
+            aria-busy={rewriting || undefined}
+          >
+            {rewriting && <Spinner size={12} />}
+            {t("detail.api_error.rewrite_send", "回退并发送")}
+          </button>
+        </form>
+      )}
       {picking && (
         <div className={styles.picker} data-testid="api-error-model-picker">
           <span className={styles.pickerLabel}>{t("detail.api_error.pick_model", "换成")}</span>
@@ -241,7 +320,9 @@ export function ApiErrorActions({
         <div className={styles.note} data-testid="api-error-done">
           {done === "retry" && ctx?.live
             ? t("detail.api_error.sent_live", "已把「继续」送进正在运行的任务…")
-            : t("detail.api_error.resumed", "已重新拉起，等会话接上…")}
+            : done === "rewrite"
+              ? t("detail.api_error.rewritten", "已回退到被拦之前并发出新请求，等会话接上…")
+              : t("detail.api_error.resumed", "已重新拉起，等会话接上…")}
         </div>
       )}
     </>

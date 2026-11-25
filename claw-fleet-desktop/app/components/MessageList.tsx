@@ -41,7 +41,7 @@ import { CompactSummaryBlock } from "./blocks/CompactSummaryBlock";
 import { MetaFoldBlock } from "./blocks/MetaFoldBlock";
 import { FleetEventBlock } from "./blocks/FleetEventBlock";
 import { ApiErrorActions, type ApiErrorContext } from "./blocks/ApiErrorActions";
-import { classifySyntheticError } from "../../../shared-ts/syntheticError";
+import { classifySyntheticError, rewritableRefusalUuid } from "../../../shared-ts/syntheticError";
 import { groupMetaRuns } from "./metaGrouping";
 import { groupWorkRuns } from "./workRuns";
 import { trailingIndicator, WORKING_STATUSES } from "./trailingIndicator";
@@ -693,6 +693,14 @@ export function MessageList({
     [messages, readOnlyPrefix],
   );
 
+  // The refusal card that may still rewind-and-rewrite, folded into the card
+  // context so every other card keeps the memoised object it already had.
+  const rewritableRefusal = useMemo(() => rewritableRefusalUuid(messages), [messages]);
+  const errorCtx = useMemo<ApiErrorContext | null | undefined>(
+    () => (apiErrorCtx ? { ...apiErrorCtx, rewritableRefusal } : apiErrorCtx),
+    [apiErrorCtx, rewritableRefusal],
+  );
+
   // One `↑ ↓ · model · time` line per turn, on its final assistant row.
   const turnUsage = useMemo(() => turnUsageByRow(displayMsgs), [displayMsgs]);
 
@@ -1086,7 +1094,7 @@ export function MessageList({
               isActiveMatch={globalStart === searchMatchIndex}
               paths={paths}
               turnUsage={turnUsage.get(globalStart) ?? null}
-              apiErrorCtx={globalStart < readOnlyRows ? null : apiErrorCtx}
+              apiErrorCtx={globalStart < readOnlyRows ? null : errorCtx}
             />
           </Fragment>
         );

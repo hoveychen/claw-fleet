@@ -10,7 +10,9 @@ import { t } from "../i18n";
 import type { FleetTransport } from "../relay";
 import { modelChoicesFor, useModelCatalogState } from "../useModelCatalog";
 import {
+  canRewriteRefusal,
   resumeOverRelay,
+  rewriteRefusal,
   runApiErrorAction,
   type ActionOutcome,
   type ApiErrorSession,
@@ -46,6 +48,9 @@ export function ApiErrorCard({
   const [busy, setBusy] = useState<ErrorAction | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [picking, setPicking] = useState(false);
+  const [rewrite, setRewrite] = useState("");
+  const [rewriting, setRewriting] = useState(false);
+  const [rewritten, setRewritten] = useState(false);
   const { catalog, loaded: catalogLoaded } = useModelCatalogState(client ?? null);
   const catalogLoading = !!client && !catalogLoaded;
   const countdown = useCountdown(info);
@@ -65,6 +70,8 @@ export function ApiErrorCard({
     setNote(
       outcome.kind === "resumed"
         ? t("已重新拉起，等任务接上…")
+        : outcome.kind === "rewritten"
+          ? t("已回退到被拦之前并发出新请求，等任务接上…")
         : outcome.kind === "sentLive"
           ? t("已把「继续」送进正在运行的任务…")
           : outcome.kind === "loginStarted"
@@ -99,6 +106,23 @@ export function ApiErrorCard({
       setBusy(null);
     }
   }
+
+  async function sendRewrite() {
+    if (!session || !client || !rewrite.trim()) return;
+    setRewriting(true);
+    setNote(null);
+    try {
+      const out = await rewriteRefusal({ info, session, client }, rewrite);
+      report(out);
+      if (out?.kind === "rewritten") {
+        setRewrite("");
+        setRewritten(true);
+      }
+    } finally {
+      setRewriting(false);
+    }
+  }
+  const showRewrite = !!client && !rewritten && canRewriteRefusal(info, session);
 
   // Never draw a button with nothing behind it — offline, or a transcript with
   // no live session, means the classification renders alone.
@@ -137,6 +161,36 @@ export function ApiErrorCard({
             </button>
           ))}
         </div>
+      )}
+      {showRewrite && (
+        <form
+          className={styles.apiErrorRewrite}
+          data-testid="api-error-rewrite"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void sendRewrite();
+          }}
+        >
+          <div className={styles.apiErrorNote}>
+            {t("回到被拦之前的状态，换个说法重新发出请求（被拦的内容不再带进上下文）")}
+          </div>
+          <textarea
+            className={styles.apiErrorRewriteInput}
+            value={rewrite}
+            rows={3}
+            disabled={rewriting}
+            placeholder={t("改写后的请求…")}
+            onChange={(e) => setRewrite(e.target.value)}
+          />
+          <button
+            type="submit"
+            className={styles.apiErrorPrimary}
+            disabled={rewriting || !rewrite.trim()}
+          >
+            {rewriting && <Spinner size={12} />}
+            {rewriting ? t("处理中…") : t("回退并发送")}
+          </button>
+        </form>
       )}
       {picking && (
         <div className={styles.apiErrorPicker} data-testid="api-error-model-picker">

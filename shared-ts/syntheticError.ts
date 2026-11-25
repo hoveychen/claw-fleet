@@ -415,3 +415,28 @@ export function quotaResetsInMs(quota: QuotaLimits | undefined, now: number): nu
   if (typeof at !== "number" || !Number.isFinite(at) || at <= 0) return null;
   return Math.max(0, at * 1000 - now);
 }
+
+/** The one refusal card that may still offer "rewrite and resend": the last
+ *  refusal in the transcript, and only while no real reply has come after it.
+ *  Once a turn has run past it — the rewrite itself, or the user moving on —
+ *  rewinding from that card would throw away the newer work, so the input
+ *  goes. Older refusal cards never offer it: the newest one already rewinds
+ *  past all of them. Returns the record's uuid, or `null`. */
+export function rewritableRefusalUuid(
+  messages: readonly (SyntheticErrorSource | null | undefined)[],
+): string | null {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (!m || m.type !== "assistant") continue;
+    const info = classifySyntheticError(m);
+    if (info) {
+      if (info.code === "safeguards" && info.refusalUuid) return info.refusalUuid;
+      // Another failure after the refusal: that card is the live one.
+      return null;
+    }
+    // A real model reply (synthetic filler such as "No response requested." is
+    // not one) supersedes every card above it.
+    if (m.message?.model !== "<synthetic>") return null;
+  }
+  return null;
+}

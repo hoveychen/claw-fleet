@@ -14,6 +14,7 @@ import { describe, expect, it } from "vitest";
 import {
   classifySyntheticError,
   quotaResetsInMs,
+  rewritableRefusalUuid,
   type SyntheticErrorSource,
 } from "../../shared-ts/syntheticError";
 
@@ -305,5 +306,36 @@ describe("quotaResetsInMs", () => {
     expect(quotaResetsInMs(undefined, Date.now())).toBeNull();
     expect(quotaResetsInMs({ status: "rejected" }, Date.now())).toBeNull();
     expect(quotaResetsInMs({ resetsAt: 0 }, Date.now())).toBeNull();
+  });
+});
+
+describe("rewritableRefusalUuid", () => {
+  const refusal = (uuid: string): SyntheticErrorSource => ({
+    type: "assistant",
+    uuid,
+    error: "invalid_request",
+    isApiErrorMessage: true,
+    message: { model: "<synthetic>", stop_reason: "refusal", content: "flagged" },
+  });
+  const reply: SyntheticErrorSource = {
+    type: "assistant",
+    message: { model: "claude-opus-5", content: [{ type: "text", text: "ok" }] },
+  };
+  const typed: SyntheticErrorSource = { type: "user", message: { content: "try this instead" } };
+
+  it("offers the newest refusal while nothing has replied after it", () => {
+    expect(rewritableRefusalUuid([reply, refusal("a"), typed, refusal("b"), typed])).toBe("b");
+  });
+
+  it("withdraws it once a real reply follows", () => {
+    expect(rewritableRefusalUuid([refusal("a"), typed, reply])).toBeNull();
+  });
+
+  it("withdraws it when a different failure is the newest card", () => {
+    expect(rewritableRefusalUuid([refusal("a"), AUTH])).toBeNull();
+  });
+
+  it("looks past synthetic filler", () => {
+    expect(rewritableRefusalUuid([refusal("a"), FILLER])).toBe("a");
   });
 });
