@@ -1430,7 +1430,7 @@ export const LIVE_ROUTES: Record<string, (a: Record<string, unknown>) => LiveReq
     method: "POST",
     path: "/resume_session",
     empty: true,
-    body: { sessionId: a.sessionId, workspacePath: a.workspacePath, prompt: a.prompt, model: a.model, effort: a.effort, permissionMode: a.permissionMode, agentSource: a.agentSource },
+    body: { sessionId: a.sessionId, workspacePath: a.workspacePath, prompt: a.prompt, model: a.model, effort: a.effort, permissionMode: a.permissionMode, agentSource: a.agentSource, rewindFromRefusal: a.rewindFromRefusal },
   }),
 
   rotate_mobile_relay_secret: () => ({
