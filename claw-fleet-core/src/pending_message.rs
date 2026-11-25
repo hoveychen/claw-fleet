@@ -629,6 +629,7 @@ pub fn maybe_drain(session: &crate::session::SessionInfo) {
                 effort: effort.map(str::to_string),
                 permission_mode: perm.map(str::to_string),
                 images: Vec::new(),
+                rewind_from_refusal: None,
             },
             crate::session_driver::Driver::answer("pending_message"),
             Box::new(|_| {}),

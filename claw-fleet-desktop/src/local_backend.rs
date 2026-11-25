@@ -2090,6 +2090,7 @@ pub fn resume_session_impl(
     effort: Option<&str>,
     permission_mode: Option<&str>,
     agent_source: &str,
+    rewind_from_refusal: Option<&str>,
 ) -> Result<(), String> {
     // Route by source so a Codex session resumes via `codex exec resume` rather
     // than `claude --resume`. Blank/"claude-code" → claude (normalised inside).
@@ -2104,6 +2105,7 @@ pub fn resume_session_impl(
             effort: effort.map(str::to_string),
             permission_mode: permission_mode.map(str::to_string),
             images: Vec::new(),
+            rewind_from_refusal: rewind_from_refusal.map(str::to_string),
         },
         claw_fleet_core::session_driver::Driver::manual("desktop_resume"),
         Box::new(|_| {}),
@@ -2389,6 +2391,7 @@ impl LocalBackend {
         effort: Option<String>,
         permission_mode: Option<String>,
         agent_source: String,
+        rewind_from_refusal: Option<String>,
     ) -> Result<(), String> {
         // Resuming a task the human marked "done" means it's active again — drop
         // the done mark so it re-surfaces as needs-review, then re-emit so the
@@ -2411,6 +2414,7 @@ impl LocalBackend {
             effort.as_deref(),
             permission_mode.as_deref(),
             &agent_source,
+            rewind_from_refusal.as_deref(),
         )?;
         // Trigger a rescan after a delay so the UI picks up the new turn
         // (which will also clear the RateLimited badge via detect_rate_limit).

@@ -103,6 +103,52 @@ async function click(el: HTMLElement, sel: string) {
 const actionsOf = (el: HTMLElement) =>
   [...el.querySelectorAll("[data-action]")].map((b) => b.getAttribute("data-action"));
 
+const REFUSAL = classifySyntheticError({
+  type: "assistant",
+  uuid: "err-uuid",
+  error: "invalid_request",
+  isApiErrorMessage: true,
+  message: { model: "<synthetic>", stop_reason: "refusal", content: "safeguards flagged this session" },
+})!;
+
+async function typeInto(el: HTMLElement, sel: string, value: string) {
+  const ta = el.querySelector<HTMLTextAreaElement>(sel)!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(ta, value);
+    ta.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+
+describe("ApiErrorActions — refusal rewrite", () => {
+  const ctx = { ...CTX, rewritableRefusal: "err-uuid" };
+
+  it("rewinds past the refusal and sends the rewritten request", async () => {
+    const el = draw({ info: REFUSAL, ctx });
+    expect(actionsOf(el)).toEqual([]);
+    await typeInto(el, "[data-testid=api-error-rewrite] textarea", "  ask it differently ");
+    await act(async () => {
+      el.querySelector<HTMLFormElement>("[data-testid=api-error-rewrite]")!.requestSubmit();
+    });
+    expect(invoke).toHaveBeenCalledWith("resume_rate_limited_session", {
+      sessionId: "sess-1",
+      workspacePath: "/repo",
+      agentSource: "claude-code",
+      prompt: "ask it differently",
+      rewindFromRefusal: "err-uuid",
+    });
+    // Sent once: the input goes away so a second click cannot rewind again.
+    expect(el.querySelector("[data-testid=api-error-rewrite]")).toBeNull();
+    expect(el.querySelector("[data-testid=api-error-done]")).toBeTruthy();
+  });
+
+  it("is not offered while the process runs, once superseded, or on codex", () => {
+    expect(draw({ info: REFUSAL, ctx: { ...ctx, live: true } }).querySelector("[data-testid=api-error-rewrite]")).toBeNull();
+    expect(draw({ info: REFUSAL, ctx: { ...ctx, rewritableRefusal: null } }).querySelector("[data-testid=api-error-rewrite]")).toBeNull();
+    expect(draw({ info: REFUSAL, ctx: { ...ctx, agentSource: "codex" } }).querySelector("[data-testid=api-error-rewrite]")).toBeNull();
+    expect(draw({ info: REFUSAL, ctx }).querySelector("[data-testid=api-error-rewrite]")).toBeTruthy();
+  });
+});
+
 describe("ApiErrorActions", () => {
   it("retries by resuming THIS session, with no prompt", async () => {
     const el = draw({ info: SERVER, ctx: CTX });

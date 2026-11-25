@@ -4016,6 +4016,7 @@ fn serve_resume_session(params: &Value) -> Result<Value, String> {
             effort: req.effort.clone(),
             permission_mode: req.permission_mode.clone(),
             images: Vec::new(),
+            rewind_from_refusal: req.rewind_from_refusal.clone(),
         },
         crate::session_driver::Driver::manual("mobile_resume"),
         Box::new(|_| {}),

@@ -56,6 +56,7 @@ pub(crate) fn route_resume_session(
                     effort: req.effort.clone(),
                     permission_mode: req.permission_mode.clone(),
                     images: Vec::new(),
+                    rewind_from_refusal: req.rewind_from_refusal.clone(),
                 },
                 crate::session_driver::Driver::manual("serve_resume"),
                 Box::new(|_| {}),

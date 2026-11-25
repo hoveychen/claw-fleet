@@ -24,6 +24,9 @@ export interface ApiErrorSession {
    *  main-thread turn leaves it alive while a background subagent runs, and a
    *  resume is then refused by the drive lease. */
   live?: boolean;
+  /** The refusal card that may still rewind-and-rewrite
+   *  (`rewritableRefusalUuid` over the transcript); null when none may. */
+  rewritableRefusal?: string | null;
 }
 
 /** What the card should say afterwards. `null` = nothing to report (the action
@@ -31,6 +34,7 @@ export interface ApiErrorSession {
 export type ActionOutcome =
   | { kind: "resumed" }
   | { kind: "sentLive" }
+  | { kind: "rewritten" }
   | { kind: "loginStarted" }
   | { kind: "failed"; detail: string }
   | null;
@@ -55,7 +59,7 @@ function defaultKey(): string {
  *  model. */
 export async function resumeOverRelay(
   env: ActionEnv,
-  extra: { prompt?: string; model?: string } = {},
+  extra: { prompt?: string; model?: string; rewindFromRefusal?: string } = {},
 ): Promise<ActionOutcome> {
   const { session, client } = env;
   const send = (more: { allowRetired?: boolean } = {}) =>
@@ -90,6 +94,27 @@ export async function resumeOverRelay(
       return { kind: "failed", detail: String(e2) };
     }
   }
+}
+
+/** Whether a card may offer rewind-and-rewrite: a classifier refusal that is
+ *  the newest one with nothing after it, on a stopped Claude Code session. */
+export function canRewriteRefusal(info: SyntheticErrorInfo, session: ApiErrorSession | null | undefined): boolean {
+  return (
+    !!session &&
+    !!info.refusalUuid &&
+    !session.live &&
+    // Only Claude Code can resume from an earlier point of the chain.
+    ["", "claude-code", "claude"].includes(session.agentSource ?? "") &&
+    session.rewritableRefusal === info.refusalUuid
+  );
+}
+
+/** Rewind past the flagged turns and send `text` as the rewritten request. */
+export async function rewriteRefusal(env: ActionEnv, text: string): Promise<ActionOutcome> {
+  const prompt = text.trim();
+  if (!prompt || !env.info.refusalUuid) return null;
+  const out = await resumeOverRelay(env, { prompt, rewindFromRefusal: env.info.refusalUuid });
+  return out?.kind === "resumed" ? { kind: "rewritten" } : out;
 }
 
 /** The question asked before resuming a session `id` has taken over. */

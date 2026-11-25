@@ -106,6 +106,11 @@ export interface SyntheticErrorInfo {
   quota?: QuotaLimits;
   /** The message text as Claude Code wrote it, kept verbatim for the fold. */
   text: string;
+  /** Set on a safety-classifier refusal: the error record's own `uuid`. The
+   *  card offers "rewrite and resend" with it — core walks back from this
+   *  record to the last state the classifier did not flag and resumes there
+   *  (`claude --resume-session-at`). Absent when the record had no uuid. */
+  refusalUuid?: string;
 }
 
 /** The structured quota block Claude Code attaches to `rate_limit` records.
@@ -138,9 +143,13 @@ export interface SyntheticErrorSource {
   apiError?: unknown;
   /** HTTP status of the failed request, when Claude Code recorded one. */
   apiErrorStatus?: unknown;
+  uuid?: unknown;
   message?: {
     model?: string;
     content?: unknown;
+    /** `"refusal"` when the safety classifier stopped the turn. */
+    stop_reason?: unknown;
+    stop_details?: unknown;
   };
 }
 
@@ -214,6 +223,19 @@ function isNetworkEdgeBlock(src: SyntheticErrorSource, code: string): boolean {
   return code === "invalid_request" && src.apiErrorStatus === 403;
 }
 
+/** A turn the safety classifier stopped. Claude Code 2.1.323 stamps these
+ *  `error: "invalid_request"` — the same code as an over-long prompt, so the
+ *  enum alone sent the user to "compress and continue", which re-sends the
+ *  flagged context and cannot help. The tell is on the message itself:
+ *  `stop_reason: "refusal"` and `stop_details.type: "refusal"`. */
+function isRefusal(src: SyntheticErrorSource): boolean {
+  const m = src.message;
+  if (!m) return false;
+  if (m.stop_reason === "refusal") return true;
+  const d = m.stop_details;
+  return !!d && typeof d === "object" && (d as { type?: unknown }).type === "refusal";
+}
+
 /** Classify a transcript record, or return `null` when it is not a synthetic
  *  API error (an ordinary turn, or the "No response requested." filler, which
  *  is synthetic but carries `isApiErrorMessage: false`). */
@@ -230,6 +252,23 @@ export function classifySyntheticError(
   const quota = quotaOf(src);
 
   const base = { code, text, quota } as const;
+  const uuid = typeof src.uuid === "string" && src.uuid ? src.uuid : undefined;
+
+  // A safety-classifier refusal, whatever `error` code it carries. Checked
+  // before everything else: on 2.1.323 it arrives as `invalid_request`, which
+  // every branch below would misread. No buttons — a retry re-sends the same
+  // flagged context — but the card can rewind past the flagged turns and send
+  // a rewritten request (`refusalUuid`).
+  if (isRefusal(src) || code === "safeguards") {
+    return {
+      ...base,
+      code: "safeguards",
+      severity: "fatal",
+      titleKey: "detail.api_error.safeguards",
+      actions: [],
+      refusalUuid: uuid,
+    };
+  }
 
   // Claude Code 2.1.322 moved the network-edge 403 ("Request blocked before it
   // reached Anthropic's API (HTTP 403) · the network this request came from
@@ -346,18 +385,6 @@ export function classifySyntheticError(
         actions: ["switchModel"],
       };
 
-    case "safeguards":
-      // Deliberately actionless. A retry re-sends the same prompt into the same
-      // classifier; a button promising otherwise would be a lie, and the model
-      // switch the prose itself suggests is a decision about *what to ask*, not
-      // one the card can make.
-      return {
-        ...base,
-        severity: "fatal",
-        titleKey: "detail.api_error.safeguards",
-        actions: [],
-      };
-
     case "permission_error":
     case "not_found_error":
     case "tool_use_error":
@@ -387,4 +414,29 @@ export function quotaResetsInMs(quota: QuotaLimits | undefined, now: number): nu
   const at = quota?.resetsAt;
   if (typeof at !== "number" || !Number.isFinite(at) || at <= 0) return null;
   return Math.max(0, at * 1000 - now);
+}
+
+/** The one refusal card that may still offer "rewrite and resend": the last
+ *  refusal in the transcript, and only while no real reply has come after it.
+ *  Once a turn has run past it — the rewrite itself, or the user moving on —
+ *  rewinding from that card would throw away the newer work, so the input
+ *  goes. Older refusal cards never offer it: the newest one already rewinds
+ *  past all of them. Returns the record's uuid, or `null`. */
+export function rewritableRefusalUuid(
+  messages: readonly (SyntheticErrorSource | null | undefined)[],
+): string | null {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (!m || m.type !== "assistant") continue;
+    const info = classifySyntheticError(m);
+    if (info) {
+      if (info.code === "safeguards" && info.refusalUuid) return info.refusalUuid;
+      // Another failure after the refusal: that card is the live one.
+      return null;
+    }
+    // A real model reply (synthetic filler such as "No response requested." is
+    // not one) supersedes every card above it.
+    if (m.message?.model !== "<synthetic>") return null;
+  }
+  return null;
 }

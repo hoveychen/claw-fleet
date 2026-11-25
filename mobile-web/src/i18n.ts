@@ -1132,6 +1132,11 @@ const DICT: Record<string, string> = {
   "没有可切换的模型": "No other models to switch to",
   "处理中…": "Working…",
   "已重新拉起，等任务接上…": "Resumed — waiting for the task to pick up…",
+  "已回退到被拦之前并发出新请求，等任务接上…": "Rewound to before the block and sent the new request — waiting for the task…",
+  "回到被拦之前的状态，换个说法重新发出请求（被拦的内容不再带进上下文）":
+    "Go back to before the block and send the request reworded (the blocked turns stay out of the context)",
+  "改写后的请求…": "Reworded request…",
+  "回退并发送": "Rewind and send",
   "已把「继续」送进正在运行的任务…": "Sent \"carry on\" into the running task…",
   "没能执行：": "Couldn't run it: ",
   "登录已在终端页启动，去那边粘贴授权码": "Login started on the 终端 page — paste the code there",

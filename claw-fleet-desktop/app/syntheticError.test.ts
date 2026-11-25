@@ -14,6 +14,7 @@ import { describe, expect, it } from "vitest";
 import {
   classifySyntheticError,
   quotaResetsInMs,
+  rewritableRefusalUuid,
   type SyntheticErrorSource,
 } from "../../shared-ts/syntheticError";
 
@@ -217,6 +218,39 @@ describe("classifySyntheticError", () => {
     expect(info?.severity).toBe("fatal");
   });
 
+  it("reads a classifier refusal stamped invalid_request as safeguards, not an over-long prompt", () => {
+    // Claude Code 2.1.323's shape (ids and request ids trimmed): the enum says
+    // `invalid_request`, which used to land on "compress and continue"; the
+    // refusal is only visible on `stop_reason` / `stop_details`.
+    const info = classifySyntheticError({
+      type: "assistant",
+      uuid: "err-1",
+      error: "invalid_request",
+      isApiErrorMessage: true,
+      message: {
+        model: "<synthetic>",
+        stop_reason: "refusal",
+        stop_details: { type: "refusal", category: "cyber" },
+        content: [{ type: "text", text: "API Error: Opus 5.5's safeguards flagged this session" }],
+      },
+    });
+    expect(info?.code).toBe("safeguards");
+    expect(info?.titleKey).toBe("detail.api_error.safeguards");
+    expect(info?.actions).toEqual([]);
+    expect(info?.refusalUuid).toBe("err-1");
+  });
+
+  it("recognises a refusal by stop_details alone", () => {
+    const info = classifySyntheticError({
+      type: "assistant",
+      error: "invalid_request",
+      isApiErrorMessage: true,
+      message: { model: "<synthetic>", stop_details: { type: "refusal" }, content: "flagged" },
+    });
+    expect(info?.code).toBe("safeguards");
+    expect(info?.refusalUuid).toBeUndefined();
+  });
+
   it("cards an enum member it has never seen rather than falling back to prose", () => {
     // The regression this guards: Claude Code ships a new `error` value, the
     // switch has no arm for it, and the row silently reverts to a grey bubble.
@@ -272,5 +306,36 @@ describe("quotaResetsInMs", () => {
     expect(quotaResetsInMs(undefined, Date.now())).toBeNull();
     expect(quotaResetsInMs({ status: "rejected" }, Date.now())).toBeNull();
     expect(quotaResetsInMs({ resetsAt: 0 }, Date.now())).toBeNull();
+  });
+});
+
+describe("rewritableRefusalUuid", () => {
+  const refusal = (uuid: string): SyntheticErrorSource => ({
+    type: "assistant",
+    uuid,
+    error: "invalid_request",
+    isApiErrorMessage: true,
+    message: { model: "<synthetic>", stop_reason: "refusal", content: "flagged" },
+  });
+  const reply: SyntheticErrorSource = {
+    type: "assistant",
+    message: { model: "claude-opus-5", content: [{ type: "text", text: "ok" }] },
+  };
+  const typed: SyntheticErrorSource = { type: "user", message: { content: "try this instead" } };
+
+  it("offers the newest refusal while nothing has replied after it", () => {
+    expect(rewritableRefusalUuid([reply, refusal("a"), typed, refusal("b"), typed])).toBe("b");
+  });
+
+  it("withdraws it once a real reply follows", () => {
+    expect(rewritableRefusalUuid([refusal("a"), typed, reply])).toBeNull();
+  });
+
+  it("withdraws it when a different failure is the newest card", () => {
+    expect(rewritableRefusalUuid([refusal("a"), AUTH])).toBeNull();
+  });
+
+  it("looks past synthetic filler", () => {
+    expect(rewritableRefusalUuid([refusal("a"), FILLER])).toBe("a");
   });
 });

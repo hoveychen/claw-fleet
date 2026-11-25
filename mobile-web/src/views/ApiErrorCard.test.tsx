@@ -12,7 +12,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { RETRY_LIVE_PROMPT, classifySyntheticError } from "../../../shared-ts/syntheticError";
 import { ApiErrorCard } from "./ApiErrorCard";
-import { runApiErrorAction, resumeOverRelay, type ActionEnv } from "./apiErrorActions";
+import { rewriteRefusal, runApiErrorAction, resumeOverRelay, type ActionEnv } from "./apiErrorActions";
 
 const SESSION = { id: "s-1", workspacePath: "/repo", agentSource: "claude-code" };
 
@@ -187,5 +187,48 @@ describe("ApiErrorCard (mobile)", () => {
       />,
     );
     expect(html).not.toContain("data-action");
+  });
+});
+
+describe("refusal rewrite (mobile)", () => {
+  const REFUSAL = classifySyntheticError({
+    type: "assistant",
+    uuid: "err-uuid",
+    error: "invalid_request",
+    isApiErrorMessage: true,
+    message: { model: "<synthetic>", stop_reason: "refusal", content: "safeguards flagged this session" },
+  })!;
+  const client = { request: vi.fn(async () => ({})) } as unknown as Parameters<
+    typeof ApiErrorCard
+  >[0]["client"];
+  const draw = (session: Record<string, unknown>) =>
+    renderToStaticMarkup(<ApiErrorCard info={REFUSAL} session={{ ...SESSION, ...session }} client={client} />);
+
+  it("reads a refusal as safeguards rather than an over-long prompt", () => {
+    expect(REFUSAL.code).toBe("safeguards");
+    expect(draw({})).not.toContain('data-action="compact"');
+  });
+
+  it("offers the rewrite box only on the newest refusal of a stopped Claude session", () => {
+    expect(draw({ rewritableRefusal: "err-uuid" })).toContain('data-testid="api-error-rewrite"');
+    expect(draw({ rewritableRefusal: null })).not.toContain("api-error-rewrite");
+    expect(draw({ rewritableRefusal: "err-uuid", live: true })).not.toContain("api-error-rewrite");
+    expect(draw({ rewritableRefusal: "err-uuid", agentSource: "codex" })).not.toContain("api-error-rewrite");
+  });
+
+  it("resumes with the rewritten prompt and the refusal to rewind from", async () => {
+    const request = vi.fn(async (_method: string, _params: Record<string, unknown>) => ({}));
+    expect(await rewriteRefusal(env(request, REFUSAL), "  ask it differently ")).toEqual({ kind: "rewritten" });
+    const [method, params] = request.mock.calls[0];
+    expect(method).toBe("resume_session");
+    expect(params).toMatchObject({
+      sessionId: "s-1",
+      prompt: "ask it differently",
+      rewindFromRefusal: "err-uuid",
+      idempotencyKey: "key-1",
+    });
+    // An empty rewrite sends nothing.
+    expect(await rewriteRefusal(env(request, REFUSAL), "   ")).toBeNull();
+    expect(request).toHaveBeenCalledTimes(1);
   });
 });

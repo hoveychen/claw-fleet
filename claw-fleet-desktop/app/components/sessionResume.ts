@@ -60,6 +60,9 @@ export interface ResumeArgs {
   /** Overrides the model the session launched with — the escape from a
    *  per-model quota. Omitted, the session keeps its own. */
   model?: string;
+  /** Uuid of a safety-classifier refusal record: resume from the last state
+   *  before the flagged turns, with `prompt` as the rewritten request. */
+  rewindFromRefusal?: string;
 }
 
 /** Ask whether to resume a session that `successor` has taken over. */
@@ -77,7 +80,7 @@ function confirmRetired(successor: string): boolean {
  *  [`resumeErrorText`]. A session another one has taken over asks the boss
  *  first, and rejects with a "not resumed" message when they decline. */
 export async function resumeSession(
-  { sessionId, workspacePath, agentSource, prompt, model }: ResumeArgs,
+  { sessionId, workspacePath, agentSource, prompt, model, rewindFromRefusal }: ResumeArgs,
   confirm: (successor: string) => boolean = confirmRetired,
 ): Promise<void> {
   const args = {
@@ -86,6 +89,7 @@ export async function resumeSession(
     agentSource,
     ...(prompt ? { prompt } : {}),
     ...(model ? { model } : {}),
+    ...(rewindFromRefusal ? { rewindFromRefusal } : {}),
   };
   try {
     await invoke("resume_rate_limited_session", args);
