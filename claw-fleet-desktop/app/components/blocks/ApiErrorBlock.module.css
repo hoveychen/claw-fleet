@@ -212,6 +212,14 @@
   border: 1px solid var(--color-border);
   border-radius: var(--radius-sm);
   background: var(--color-bg-secondary);
+  /* The form renders outside `.root`, where `--accent` is undefined: without
+     this the send button had a transparent fill and background-coloured ink,
+     i.e. it was invisible. Uses the app accent, like the wait severity. */
+  --accent: var(--color-accent);
+}
+
+.rewrite .primary {
+  color: var(--color-on-accent, var(--color-bg));
 }
 
 .rewriteHint {
