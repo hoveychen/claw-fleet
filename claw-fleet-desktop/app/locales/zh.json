@@ -2110,7 +2110,7 @@
       "billing": "余额不足",
       "model_not_found": "模型不可用",
       "safeguards": "被安全策略拦下",
-      "rewrite_hint": "回到被拦之前的状态，换个说法重新发出请求（被拦的内容不再带进上下文）",
+      "rewrite_hint": "回到第一次被拦之前，换个说法重新发出请求（连续被拦的几轮和之后打的话会一起退掉，不再带进上下文）",
       "rewrite_placeholder": "改写后的请求…",
       "rewrite_send": "回退并发送",
       "rewritten": "已回退到被拦之前并发出新请求，等会话接上…",

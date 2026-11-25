@@ -224,7 +224,7 @@ export function ApiErrorActions({
           <div className={styles.rewriteHint}>
             {t(
               "detail.api_error.rewrite_hint",
-              "回到被拦之前的状态，换个说法重新发出请求（被拦的内容不再带进上下文）",
+              "回到第一次被拦之前，换个说法重新发出请求（连续被拦的几轮和之后打的话会一起退掉，不再带进上下文）",
             )}
           </div>
           <textarea
