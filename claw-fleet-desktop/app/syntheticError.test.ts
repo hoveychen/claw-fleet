@@ -217,6 +217,39 @@ describe("classifySyntheticError", () => {
     expect(info?.severity).toBe("fatal");
   });
 
+  it("reads a classifier refusal stamped invalid_request as safeguards, not an over-long prompt", () => {
+    // Claude Code 2.1.323's shape (ids and request ids trimmed): the enum says
+    // `invalid_request`, which used to land on "compress and continue"; the
+    // refusal is only visible on `stop_reason` / `stop_details`.
+    const info = classifySyntheticError({
+      type: "assistant",
+      uuid: "err-1",
+      error: "invalid_request",
+      isApiErrorMessage: true,
+      message: {
+        model: "<synthetic>",
+        stop_reason: "refusal",
+        stop_details: { type: "refusal", category: "cyber" },
+        content: [{ type: "text", text: "API Error: Opus 5.5's safeguards flagged this session" }],
+      },
+    });
+    expect(info?.code).toBe("safeguards");
+    expect(info?.titleKey).toBe("detail.api_error.safeguards");
+    expect(info?.actions).toEqual([]);
+    expect(info?.refusalUuid).toBe("err-1");
+  });
+
+  it("recognises a refusal by stop_details alone", () => {
+    const info = classifySyntheticError({
+      type: "assistant",
+      error: "invalid_request",
+      isApiErrorMessage: true,
+      message: { model: "<synthetic>", stop_details: { type: "refusal" }, content: "flagged" },
+    });
+    expect(info?.code).toBe("safeguards");
+    expect(info?.refusalUuid).toBeUndefined();
+  });
+
   it("cards an enum member it has never seen rather than falling back to prose", () => {
     // The regression this guards: Claude Code ships a new `error` value, the
     // switch has no arm for it, and the row silently reverts to a grey bubble.
