@@ -1122,9 +1122,19 @@ pub(crate) fn enrich_sessions_in(dir: &Path, sessions: &mut [crate::session::Ses
 /// `Stuck`) whose whole job is to be visible. A live process likewise wins: a
 /// registering session that is still mid-turn — or one the user resumed by hand
 /// while the watch sits armed — is not waiting on anything.
+///
+/// Except when the process is alive only because the ended turn left
+/// background tasks running: `claude -p` does not exit until its background
+/// shells do, so a session that armed a watch *and* left a poller behind keeps
+/// a live pid at `WaitingInput`/`Idle` for as long as the poller runs. Without
+/// this it fell through to "ready to accept" in the task list while its watch
+/// was still polling.
 fn watch_status_applies(s: &crate::session::SessionInfo) -> bool {
     use crate::session::SessionStatus as St;
-    !s.proc_alive && matches!(s.status, St::Idle | St::WaitingInput)
+    if !matches!(s.status, St::Idle | St::WaitingInput) {
+        return false;
+    }
+    !s.proc_alive || s.background_tasks.iter().any(|t| t.is_running())
 }
 
 pub(crate) fn for_session_in(dir: &Path, session_id: &str) -> Vec<WatchRecord> {
@@ -3354,6 +3364,48 @@ mod tests {
         let mut just_ended = vec![mk("sess-1", St::WaitingInput, false)];
         enrich_sessions_in(d.path(), &mut just_ended);
         assert_eq!(just_ended[0].status, St::Watching);
+    }
+
+    /// A headless process kept alive only by background tasks the ended turn
+    /// left running is still parked on its watch, not finished work.
+    #[test]
+    fn enrich_rescues_a_session_held_alive_by_background_tasks() {
+        use crate::session::SessionStatus as St;
+        let d = dir();
+        make(d.path(), "w1", 1_000); // session_id = sess-1
+
+        let task = |status: &str| crate::bg_guard::BackgroundTask {
+            id: "b1".into(),
+            task_type: "shell".into(),
+            status: status.into(),
+            description: String::new(),
+            command: None,
+        };
+        let mk = |status: St, bg: Vec<crate::bg_guard::BackgroundTask>| {
+            let mut s = crate::session::SessionInfo::default();
+            s.id = "sess-1".to_string();
+            s.status = status;
+            s.proc_alive = true;
+            s.background_tasks = bg;
+            s
+        };
+
+        for status in [St::WaitingInput, St::Idle] {
+            let mut held = vec![mk(status.clone(), vec![task("running")])];
+            enrich_sessions_in(d.path(), &mut held);
+            assert_eq!(held[0].status, St::Watching, "{status:?} held by a poller");
+        }
+
+        // Every background task already finished: the live process is someone
+        // at the prompt, not a parked session.
+        let mut done = vec![mk(St::WaitingInput, vec![task("completed")])];
+        enrich_sessions_in(d.path(), &mut done);
+        assert_eq!(done[0].status, St::WaitingInput);
+
+        // A live turn still outranks the watch, background tasks or not.
+        let mut live = vec![mk(St::Executing, vec![task("running")])];
+        enrich_sessions_in(d.path(), &mut live);
+        assert_eq!(live[0].status, St::Executing);
     }
 
     /// A live turn outranks the override: the session is doing something right
