@@ -1124,15 +1124,28 @@ fn launch(
     })
 }
 
-/// Identity env for a Fleet-launched agy process. Inherited session ids are
-/// cleared first (the spawner may itself be a Fleet session, and its id would
-/// otherwise win in [`crate::codex_launch::resolve_fleet_session_id_from_env`]
-/// inside agy's MCP children). The run id is always set — the conversation id
-/// of a new turn does not exist yet — and a resume also carries the
-/// conversation as `FLEET_SESSION_ID`.
+/// Identity and tool-discovery env for a Fleet-launched agy process.
+///
+/// Inherited session ids are cleared first (the spawner may itself be a Fleet
+/// session, and its id would otherwise win in
+/// [`crate::codex_launch::resolve_fleet_session_id_from_env`] inside agy's MCP
+/// children). `HOME` is pinned and `PATH` is augmented with `~/.fleet/bin`,
+/// Homebrew, and common user tool dirs — matching Claude and Codex launches so
+/// a GUI-launched Fleet app's minimal `PATH` never strands `fleet`, `brew`, or
+/// user-installed tools inside agy turns. The run id is always set — the
+/// conversation id of a new turn does not exist yet — and a resume also carries
+/// the conversation as `FLEET_SESSION_ID`.
 fn apply_launch_env(cmd: &mut std::process::Command, run_id: &str, conversation: Option<&str>) {
     cmd.env_remove("FLEET_SESSION_ID");
     cmd.env_remove("CLAUDE_CODE_SESSION_ID");
+    if let Some(home) = crate::session::real_home_dir() {
+        cmd.env("HOME", home);
+    }
+    let front: Vec<PathBuf> = crate::fleet_cli::fleet_bin_dir().into_iter().collect();
+    cmd.env(
+        "PATH",
+        crate::session_launch::augmented_path_with_front(&front),
+    );
     cmd.env(crate::agy_hooks::RUN_ENV, run_id);
     cmd.env("FLEET_AGENT_SOURCE", SOURCE_NAME);
     if let Some(c) = conversation.map(str::trim).filter(|c| !c.is_empty()) {
@@ -1533,6 +1546,36 @@ mod tests {
         };
         assert_eq!(run(None), "run-1|E|E");
         assert_eq!(run(Some("conv-9")), "run-1|conv-9|E");
+    }
+
+    #[test]
+    fn launch_env_pins_home_and_augments_path() {
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.arg("-c").arg("printf '%s\n%s' \"$HOME\" \"$PATH\"");
+        cmd.env("HOME", "/tmp/polluted-home");
+        cmd.env("PATH", "/usr/bin:/bin");
+        apply_launch_env(&mut cmd, "run-1", None);
+        let out = String::from_utf8(cmd.output().unwrap().stdout).unwrap();
+        let (home, path) = out.split_once('\n').unwrap();
+        if let Some(expected_home) = crate::session::real_home_dir() {
+            assert_eq!(PathBuf::from(home), expected_home);
+        }
+        let entries: Vec<PathBuf> = std::env::split_paths(path).collect();
+        if let Some(fleet_bin) = crate::fleet_cli::fleet_bin_dir() {
+            assert_eq!(
+                entries.first(),
+                Some(&fleet_bin),
+                "~/.fleet/bin must be prepended to agy PATH, got: {path}"
+            );
+        }
+        assert!(
+            entries.contains(&PathBuf::from("/opt/homebrew/bin")),
+            "agy PATH must include /opt/homebrew/bin, got: {path}"
+        );
+        assert!(
+            entries.contains(&PathBuf::from("/usr/local/bin")),
+            "agy PATH must include /usr/local/bin, got: {path}"
+        );
     }
 
     #[test]
