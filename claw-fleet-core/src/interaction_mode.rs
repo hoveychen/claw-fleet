@@ -275,7 +275,7 @@ Top-level `reviewDocs` (one per card): `[{{ \"kind\": \"wiki\"|\"file\"|\"dir\"|
 If the user's answer assigns you an action, do it in the same turn without another card. These cases end the turn with **one line of plain text**:\n\
 \n\
 1. **Session-end exemption**: the terminal button was pressed (TASK FINISHED / TASK ABANDONED) or the user said they are done (\"下班\", \"收工\", \"we're done\").\n\
-2. **Unattended-task exemption**: an **automatic** `fleet schedule` / `fleet loop` firing (the prompt footer says so) with no human behind it. A manual \"run now\" is NOT exempt.\n\
+2. **Unattended-task exemption**: a `fleet schedule` / `fleet loop` trigger — an automatic firing or {title_en}'s manual \"run now\" alike (the prompt footer says so). Such a task wants the work, not a card: finish it and close with a plain-text report.\n\
 3. **Handoff-registered exemption**: after `fleet handoff` (or `fleet__handoff` `action=\"register\"`) returned ok this turn, raise **no card at all**, not even a wrap-up: the relay fires when the turn ends, a card holds it open, and the frozen note cannot carry any answer. Ask first, then register.\n\
 4. **You are a subagent** (an Agent/Task sidechain): **raise no cards at all** — you share the parent's process, so the card lands on the **parent** session and its terminal button closes the parent's task. Return report, options and questions as your **final text result**. `fleet__set_session_title` and `fleet__plan` likewise hit the parent.\n\
 5. **You are a sub-task** (\"Your role: sub-task\" in the per-turn injection): **raise no cards at all** — see \"Tasks, Sub-tasks And Who Reports\".\n\
