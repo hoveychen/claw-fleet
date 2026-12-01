@@ -825,7 +825,7 @@ fn overlay_runs(s: &mut SessionInfo, runs: &[&RunRecord], is_alive: &impl Fn(u32
     if let Some(err) = last.error_text() {
         s.status = SessionStatus::Idle;
         s.last_turn_end = Some(TurnEnd::Failed);
-        s.last_message_preview = Some(format!("agy: {err}"));
+        s.last_message_preview = Some(format_agy_error_preview(&err));
     } else if last.ended() {
         s.last_turn_end = Some(TurnEnd::Clean);
         if let Some(resp) = last.outcome.response.as_deref() {
@@ -854,9 +854,46 @@ fn iso_ms(ms: u64) -> String {
         .unwrap_or_default()
 }
 
+fn is_auth_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("authentication failed")
+        || lower.contains("authentication timed out")
+        || lower.contains("authentication timeout")
+        || lower.contains("authentication required")
+        || lower.contains("unauthenticated")
+        || lower.contains("not logged in")
+}
+
+fn format_agy_error_preview(err: &str) -> String {
+    if is_auth_error(err) {
+        "agy 认证已失效，请运行 agy 重新登录".to_string()
+    } else {
+        format!("agy: {err}")
+    }
+}
+
+fn format_agy_error_detail(err: &str) -> String {
+    if is_auth_error(err) {
+        format!(
+            "agy 认证已失效或超时，请在终端运行 `agy` 完成 Google 账号登录后重试。\n\n原始错误：agy error: {err}"
+        )
+    } else {
+        format!("agy error: {err}")
+    }
+}
+
+fn message_timestamp_ms(m: &Value) -> Option<u64> {
+    let ts = m.get("timestamp").and_then(Value::as_str)?.trim();
+    if ts.is_empty() {
+        return None;
+    }
+    let dt = chrono::DateTime::parse_from_rfc3339(ts).ok()?;
+    u64::try_from(dt.timestamp_millis()).ok()
+}
+
 fn run_result_message(r: &RunRecord) -> Option<Value> {
     let text = match r.error_text() {
-        Some(err) => format!("agy error: {err}"),
+        Some(err) => format_agy_error_detail(&err),
         None => r.outcome.response.clone()?,
     };
     let ts = iso_ms(r.meta.ended_ms.unwrap_or(r.meta.started_ms));
@@ -872,7 +909,8 @@ fn run_result_message(r: &RunRecord) -> Option<Value> {
 /// renders it as-is.
 ///
 /// - With decoded steps (`conv`), they are the transcript; Fleet's run records
-///   only add the raw error of a turn agy failed (those never become steps).
+///   only add the error of a turn agy failed (those never become steps), placed
+///   in timestamp order so an older failure never appears below a newer turn.
 /// - Without steps — a conversation agy refused, or one whose database is
 ///   empty or in a shape the decoder skips — the transcript is rebuilt from
 ///   agy's prompt history plus Fleet's runs (prompt and raw outcome), so the
@@ -886,11 +924,24 @@ pub fn detail_messages(
     let runs: Vec<&RunRecord> = runs.iter().filter(|r| r.session_key() == key).collect();
     if let Some(c) = conv.filter(|c| !c.messages.is_empty()) {
         let mut out = c.messages.clone();
-        out.extend(
-            runs.iter()
-                .filter(|r| r.error_text().is_some())
-                .filter_map(|r| run_result_message(r)),
-        );
+        let mut failed: Vec<(u64, Value)> = runs
+            .iter()
+            .filter(|r| r.error_text().is_some())
+            .filter_map(|r| {
+                let ts = r.meta.ended_ms.unwrap_or(r.meta.started_ms);
+                run_result_message(r).map(|m| (ts, m))
+            })
+            .collect();
+        failed.sort_by_key(|(ts, _)| *ts);
+        for (err_ts, msg) in failed {
+            let pos = out
+                .iter()
+                .position(|m| message_timestamp_ms(m).is_some_and(|t| t > err_ts));
+            match pos {
+                Some(idx) => out.insert(idx, msg),
+                None => out.push(msg),
+            }
+        }
         return out;
     }
 
@@ -1373,6 +1424,9 @@ fn agy_error_verdict(err: &str, exit_code: Option<i32>) -> crate::session_probe:
         || matches!(exit_code, Some(130) | Some(-2))
     {
         return TailVerdict::Interrupted;
+    }
+    if is_auth_error(trimmed) {
+        return TailVerdict::Fatal(crate::process_util::truncate_chars(trimmed, 200));
     }
     if lower.contains("rate limit")
         || lower.contains("429")
@@ -2397,5 +2451,87 @@ mod tests {
         let ids: Vec<&str> = filtered.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, vec!["conv-keep"]);
         let _ = std::fs::remove_dir_all(home.home());
+    }
+
+    #[test]
+    fn failed_run_error_is_inserted_in_timestamp_order_not_appended_at_end() {
+        let conv = crate::agy_conv::Conversation {
+            messages: vec![
+                json!({
+                    "type": "user",
+                    "uuid": "agy:c1:step:1",
+                    "timestamp": iso_ms(1_000),
+                    "message": { "role": "user", "content": "first" },
+                }),
+                json!({
+                    "type": "assistant",
+                    "uuid": "agy:c1:step:2",
+                    "timestamp": iso_ms(2_000),
+                    "message": { "role": "assistant", "content": [{ "type": "text", "text": "ok" }] },
+                }),
+                json!({
+                    "type": "user",
+                    "uuid": "agy:c1:step:3",
+                    "timestamp": iso_ms(5_000),
+                    "message": { "role": "user", "content": "继续" },
+                }),
+            ],
+            ..Default::default()
+        };
+        let failed = RunRecord {
+            meta: RunMeta {
+                run_id: "r-auth".into(),
+                kind: "resume".into(),
+                workspace: "/tmp/ws".into(),
+                prompt: "watch timeout".into(),
+                started_ms: 3_000,
+                ended_ms: Some(4_000),
+                exit_code: Some(1),
+                conversation_id: Some("c1".into()),
+                ..Default::default()
+            },
+            outcome: RunOutcome {
+                status: Some("ERROR".into()),
+                error: Some("authentication failed or timed out".into()),
+                ..Default::default()
+            },
+            stderr_tail: None,
+        };
+
+        let msgs = detail_messages("c1", Some(&conv), &[], &[failed]);
+        let uuids: Vec<&str> = msgs
+            .iter()
+            .filter_map(|m| m["uuid"].as_str())
+            .collect();
+        assert_eq!(
+            uuids,
+            vec![
+                "agy:c1:step:1",
+                "agy:c1:step:2",
+                "agy-run:r-auth:result",
+                "agy:c1:step:3",
+            ]
+        );
+        let err_text = msgs[2]["message"]["content"][0]["text"].as_str().unwrap();
+        assert!(err_text.contains("agy 认证已失效或超时"));
+        assert!(err_text.contains("agy error: authentication failed or timed out"));
+    }
+
+    #[test]
+    fn auth_errors_are_fatal_never_server_error_and_preview_is_clear() {
+        for err in [
+            "authentication failed or timed out",
+            "authentication timeout",
+            "Authentication required",
+        ] {
+            assert!(
+                matches!(
+                    agy_error_verdict(err, Some(1)),
+                    crate::session_probe::TailVerdict::Fatal(_)
+                ),
+                "{err} must be Fatal, not retryable ServerError"
+            );
+            assert!(format_agy_error_preview(err).contains("重新登录"));
+        }
     }
 }
