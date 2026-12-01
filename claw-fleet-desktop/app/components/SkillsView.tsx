@@ -20,7 +20,7 @@ import { SkeletonCard, SkeletonList, SkeletonNumber, SkeletonText, Spinner } fro
 // ── Types ────────────────────────────────────────────────────────────────────
 
 interface SkillItem {
-  source: "claude-code" | "codex" | "dsh" | string;
+  source: "claude-code" | "codex" | "dsh" | "agy" | string;
   scope: "user" | "repo" | "admin" | "system" | string;
   name: string;
   description: string;
@@ -46,8 +46,10 @@ interface SkillSyncEntry {
   canonicalPath: string | null;
   claudePath: string | null;
   codexPath: string | null;
+  agyPath: string | null;
   claudeManaged: boolean;
   codexManaged: boolean;
+  agyManaged: boolean;
 }
 
 interface SkillSyncReport {
@@ -56,12 +58,11 @@ interface SkillSyncReport {
   conflicts: string[];
 }
 
-// `skill_sync` projects Fleet's canonical copy into exactly two runtimes —
-// `SkillSyncEntry` has a claude/codex pair of fields and `compatibility` is a
-// two-runtime enum. dsh's roots are discovered, inspectable and deletable, but
-// nothing projects into them, so a dsh skill is never "managed" and must not be
-// offered adopt/unlink: those would resolve to the wrong target.
-const SYNCABLE_SOURCES = new Set(["claude-code", "codex"]);
+// `skill_sync` projects Fleet's canonical copy into installed runtimes
+// (Claude Code, Codex, and agy). dsh's roots are discovered, inspectable and
+// deletable, but nothing projects into them, so a dsh skill is never "managed"
+// and must not be offered adopt/unlink: those would resolve to the wrong target.
+const SYNCABLE_SOURCES = new Set(["claude-code", "codex", "agy"]);
 
 function isSyncable(skill: SkillItem): boolean {
   return SYNCABLE_SOURCES.has(skill.source);
@@ -69,15 +70,22 @@ function isSyncable(skill: SkillItem): boolean {
 
 function syncManaged(skill: SkillItem, entry: SkillSyncEntry | undefined): boolean {
   if (!isSyncable(skill)) return false;
-  return skill.source === "codex"
-    ? entry?.codexManaged === true
-    : entry?.claudeManaged === true;
+  if (skill.source === "codex") return entry?.codexManaged === true;
+  if (skill.source === "agy") return entry?.agyManaged === true;
+  return entry?.claudeManaged === true;
+}
+
+function syncTargetForSource(source: string): "claude-code" | "codex" | "agy" {
+  if (source === "codex") return "codex";
+  if (source === "agy") return "agy";
+  return "claude-code";
 }
 
 // Short label for the source tag on a skill card.
 function sourceLabel(source: string): string {
   if (source === "codex") return "Codex";
   if (source === "dsh") return "dsh";
+  if (source === "agy") return "Antigravity";
   return "Claude";
 }
 
@@ -151,7 +159,7 @@ export function SkillsView() {
   );
   const updateMainViewState = useUIStore((s) => s.updateMainViewState);
   const setQuery = (value: string) => updateMainViewState("skills", { query: value });
-  const setSourceFilter = (value: "all" | "claude-code" | "codex" | "dsh") =>
+  const setSourceFilter = (value: "all" | "claude-code" | "codex" | "dsh" | "agy") =>
     updateMainViewState("skills", { sourceFilter: value });
   const [syncEntries, setSyncEntries] = useState<SkillSyncEntry[]>([]);
   const [syncing, setSyncing] = useState(false);
@@ -188,6 +196,7 @@ export function SkillsView() {
   const sourceCounts = useMemo(() => ({
     "claude-code": skills.filter((s) => s.source === "claude-code").length,
     codex: skills.filter((s) => s.source === "codex").length,
+    agy: skills.filter((s) => s.source === "agy").length,
     dsh: skills.filter((s) => s.source === "dsh").length,
   }), [skills]);
 
@@ -248,7 +257,7 @@ export function SkillsView() {
     try {
       await invoke("skill_sync_unlink", {
         slug: skill.name,
-        target: skill.source === "codex" ? "codex" : "claude-code",
+        target: syncTargetForSource(skill.source),
       });
       await load();
     } catch (error) {
@@ -361,6 +370,13 @@ export function SkillsView() {
           >
             <span>{t("skills.source_codex")}</span>
             <span className={styles.chip_count}>{loaded ? sourceCounts.codex : <SkeletonNumber width={10} />}</span>
+          </button>
+          <button
+            className={`${styles.chip} ${sourceFilter === "agy" ? styles.chip_active : ""}`}
+            onClick={() => setSourceFilter(sourceFilter === "agy" ? "all" : "agy")}
+          >
+            <span>{t("skills.source_agy")}</span>
+            <span className={styles.chip_count}>{loaded ? sourceCounts.agy : <SkeletonNumber width={10} />}</span>
           </button>
           <button
             className={`${styles.chip} ${sourceFilter === "dsh" ? styles.chip_active : ""}`}
@@ -640,7 +656,7 @@ function SkillDetail({
     try {
       await invoke("skill_sync_unlink", {
         slug: skill.name,
-        target: skill.source === "codex" ? "codex" : "claude-code",
+        target: syncTargetForSource(skill.source),
       });
       await onChanged();
     } catch (error) {

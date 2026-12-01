@@ -39,7 +39,12 @@ pub(crate) fn skill_sync_unlink(
     let target = match target.as_str() {
         "claude-code" => crate::skill_sync::SkillTarget::ClaudeCode,
         "codex" => crate::skill_sync::SkillTarget::Codex,
-        _ => return Err(format!("unknown skill target: {target}")),
+        "agy" => crate::skill_sync::SkillTarget::Agy,
+        _ => {
+            return Err(format!(
+                "unknown skill target: {target} (expected claude-code, codex, or agy)"
+            ))
+        }
     };
     state.backend.skill_sync_unlink(&slug, target)
 }

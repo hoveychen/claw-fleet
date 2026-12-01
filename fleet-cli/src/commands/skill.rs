@@ -145,33 +145,32 @@ fn print_inventory(items: &[SkillSyncEntry], as_json: bool) {
         return;
     }
     println!(
-        "{:<28} {:<12} {:<14} {:<8} {:<8}",
-        "SKILL", "STATE", "COMPATIBILITY", "CLAUDE", "CODEX"
+        "{:<28} {:<12} {:<14} {:<8} {:<8} {:<8}",
+        "SKILL", "STATE", "COMPATIBILITY", "CLAUDE", "CODEX", "AGY"
     );
     for item in items {
         println!(
-            "{:<28} {:<12} {:<14} {:<8} {:<8}",
+            "{:<28} {:<12} {:<14} {:<8} {:<8} {:<8}",
             item.slug,
             enum_label(&item.state),
             enum_label(&item.compatibility),
-            if item.claude_managed {
-                "managed"
-            } else if item.claude_path.is_some() {
-                "native"
-            } else {
-                "-"
-            },
-            if item.codex_managed {
-                "managed"
-            } else if item.codex_path.is_some() {
-                "native"
-            } else {
-                "-"
-            },
+            target_status(item.claude_managed, item.claude_path.as_deref()),
+            target_status(item.codex_managed, item.codex_path.as_deref()),
+            target_status(item.agy_managed, item.agy_path.as_deref()),
         );
         for warning in &item.warnings {
             println!("  {}! {}{}", c_dim(), warning, c_reset());
         }
+    }
+}
+
+fn target_status(managed: bool, path: Option<&str>) -> &'static str {
+    if managed {
+        "managed"
+    } else if path.is_some() {
+        "native"
+    } else {
+        "-"
     }
 }
 

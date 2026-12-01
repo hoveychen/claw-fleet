@@ -147,6 +147,22 @@ pub fn scan_all_skills_for_workspaces(workspaces: &[String]) -> Vec<SkillItem> {
         );
     }
 
+    // agy reads global user skills from `~/.gemini/skills` (directory-based
+    // `<name>/SKILL.md` only), gated on `~/.gemini/antigravity-cli` presence.
+    if crate::agy_source::agy_home().is_some_and(|dir| dir.is_dir()) {
+        if let Some(home) = crate::session::real_home_dir() {
+            scan_skill_root(
+                &home.join(".gemini").join("skills"),
+                "agy",
+                "user",
+                true,
+                false,
+                &mut seen_roots,
+                &mut results,
+            );
+        }
+    }
+
     for workspace in workspaces {
         for root in repo_skill_roots(Path::new(workspace), ".agents") {
             scan_skill_root(
@@ -524,6 +540,11 @@ fn allowed_skill_root(path: &Path) -> Option<(PathBuf, bool)> {
     if let Some(dsh_home) = dsh_home_dir() {
         candidates.push((dsh_home.join("skills"), true));
     }
+    if crate::agy_source::agy_home().is_some_and(|dir| dir.is_dir()) {
+        if let Some(home) = crate::session::real_home_dir() {
+            candidates.push((home.join(".gemini").join("skills"), true));
+        }
+    }
     candidates.push((PathBuf::from("/etc/codex/skills"), false));
 
     for (root, can_delete) in candidates {
@@ -815,6 +836,9 @@ mod tests {
     fn managed_projections_are_inspectable_but_not_deletable() {
         let tmp = tempfile::TempDir::new().unwrap();
         let _override = crate::paths::fleet_home_guard(tmp.path());
+        let codex_home = tmp.path().join(".codex");
+        fs::create_dir_all(&codex_home).unwrap();
+        let _codex = CodexHomeOverride::new(&codex_home);
         let source = tmp.path().join(".claude/skills/shared");
         fs::create_dir_all(&source).unwrap();
         fs::write(
@@ -834,5 +858,49 @@ mod tests {
         assert!(delete_skill(&projections[0].path)
             .unwrap_err()
             .contains("cannot be deleted"));
+    }
+
+    #[test]
+    fn scans_agy_user_skills_only_when_agy_home_present() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let _override = crate::paths::fleet_home_guard(tmp.path());
+        let _codex = CodexHomeOverride::new(&tmp.path().join(".codex"));
+
+        let agy_skill_dir = tmp.path().join(".gemini/skills/agy-demo");
+        fs::create_dir_all(&agy_skill_dir).unwrap();
+        fs::write(
+            agy_skill_dir.join("SKILL.md"),
+            "---\nname: agy-demo\ndescription: agy user skill\n---\nBody",
+        )
+        .unwrap();
+        // Flat `.md` files must be ignored for agy (`allow_flat: false`).
+        fs::write(
+            tmp.path().join(".gemini/skills/flat-ignored.md"),
+            "---\nname: flat-ignored\ndescription: ignored\n---\n",
+        )
+        .unwrap();
+
+        // Without `~/.gemini/antigravity-cli`, nothing is scanned as `agy`.
+        let before = scan_all_skills();
+        assert!(!before.iter().any(|item| item.source == "agy"));
+
+        // Once `~/.gemini/antigravity-cli` exists, directory-based skills appear.
+        fs::create_dir_all(tmp.path().join(".gemini/antigravity-cli")).unwrap();
+        let after = scan_all_skills();
+        let agy_items: Vec<_> = after.iter().filter(|item| item.source == "agy").collect();
+        assert_eq!(agy_items.len(), 1);
+        let demo = agy_items[0];
+        assert_eq!(demo.name, "agy-demo");
+        assert_eq!(demo.scope, "user");
+        assert!(demo.can_delete);
+        assert!(!after.iter().any(|item| item.name == "flat-ignored"));
+
+        // Unmanaged agy skill is readable, listable, and deletable.
+        assert!(read_skill_file(&demo.path)
+            .unwrap()
+            .contains("agy user skill"));
+        assert!(!list_skill_files(&demo.path).unwrap().is_empty());
+        delete_skill(&demo.path).unwrap();
+        assert!(!agy_skill_dir.exists());
     }
 }

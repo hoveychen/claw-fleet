@@ -395,7 +395,7 @@ impl LocalBackend {
 
         step!("memory watch paths registered");
 
-        // Watch the two runtime skill roots so Fleet can auto-reconcile
+        // Watch the installed runtime skill roots so Fleet can auto-reconcile
         // cross-runtime skills (opt-in; see `skill_sync::auto_reconcile`). Only
         // the process that *owns* the skill files — the desktop LocalBackend —
         // runs this; remote auto-reconcile is deliberately out of scope for the
@@ -408,6 +408,13 @@ impl LocalBackend {
         // `~/.codex/skills`), not the legacy `~/.agents/skills`.
         if let Some(codex) = crate::session::get_codex_dir() {
             skills_watch_dirs.push(codex.join("skills"));
+        }
+        // agy reads global user skills from `~/.gemini/skills` when installed
+        // (`~/.gemini/antigravity-cli` exists).
+        if claw_fleet_core::agy_source::agy_home().is_some_and(|d| d.is_dir()) {
+            if let Some(home) = crate::session::real_home_dir() {
+                skills_watch_dirs.push(home.join(".gemini").join("skills"));
+            }
         }
         for dir in &skills_watch_dirs {
             if dir.is_dir() && !watched_dirs.contains(dir) {
@@ -701,10 +708,10 @@ impl LocalBackend {
                 }
 
                 // Flush the batched cross-runtime skill reconcile. Opt-in
-                // (`auto_sync_enabled`) and gated on both runtimes being present,
-                // so single-runtime users and users who never opted in are
-                // untouched. `auto_reconcile` is idempotent, so the watch events
-                // its own writes produce are no-ops on the next pass.
+                // (`auto_sync_enabled`) and gated on at least two runtimes being
+                // present, so single-runtime users and users who never opted in
+                // are untouched. `auto_reconcile` is idempotent, so the watch
+                // events its own writes produce are no-ops on the next pass.
                 if pending_skills_reconcile
                     && last_skills_reconcile.elapsed() >= skills_reconcile_interval
                 {

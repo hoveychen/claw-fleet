@@ -640,7 +640,7 @@ pub(crate) enum SkillCommands {
         #[arg(long)]
         json: bool,
     },
-    /// Adopt one global Claude or Codex user skill and share it with both
+    /// Adopt one global Claude, Codex, or agy user skill and share it across installed runtimes
     Adopt {
         path: std::path::PathBuf,
         #[arg(long)]
@@ -660,6 +660,7 @@ pub(crate) enum SkillCommands {
 pub(crate) enum SkillRuntime {
     Claude,
     Codex,
+    Agy,
 }
 
 impl From<SkillRuntime> for claw_fleet_core::skill_sync::SkillTarget {
@@ -667,6 +668,7 @@ impl From<SkillRuntime> for claw_fleet_core::skill_sync::SkillTarget {
         match value {
             SkillRuntime::Claude => Self::ClaudeCode,
             SkillRuntime::Codex => Self::Codex,
+            SkillRuntime::Agy => Self::Agy,
         }
     }
 }

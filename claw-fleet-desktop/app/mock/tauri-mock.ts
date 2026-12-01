@@ -634,8 +634,10 @@ async function handleIPC(
         canonicalPath: null,
         claudePath: skill.path,
         codexPath: null,
+        agyPath: null,
         claudeManaged: false,
         codexManaged: false,
+        agyManaged: false,
       }));
     case "skill_sync_apply":
     case "skill_sync_adopt":

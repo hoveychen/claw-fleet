@@ -1,8 +1,9 @@
-//! Cross-runtime user-skill management for Claude Code and Codex.
+//! Cross-runtime user-skill management for Claude Code, Codex, and agy.
 //!
 //! Fleet keeps an authoritative copy under `~/.fleet/skills/<slug>` and
-//! projects it into each runtime's native discovery root. Existing unmanaged
-//! skills are never overwritten: callers must explicitly adopt one first.
+//! projects it into each installed runtime's native discovery root. Existing
+//! unmanaged skills are never overwritten: callers must explicitly adopt one
+//! first.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -10,7 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::session::{get_claude_dir, get_codex_dir, get_fleet_dir};
+use crate::agy_source::agy_home;
+use crate::session::{get_claude_dir, get_codex_dir, get_fleet_dir, real_home_dir};
 
 const SKILL_FILE: &str = "SKILL.md";
 const COPY_MARKER: &str = ".fleet-managed.json";
@@ -22,6 +24,7 @@ const AUTOSYNC_CONFIG_FILE: &str = "skill-autosync.json";
 pub enum SkillTarget {
     ClaudeCode,
     Codex,
+    Agy,
 }
 
 impl SkillTarget {
@@ -29,6 +32,7 @@ impl SkillTarget {
         match self {
             Self::ClaudeCode => "claude-code",
             Self::Codex => "codex",
+            Self::Agy => "agy",
         }
     }
 
@@ -38,41 +42,32 @@ impl SkillTarget {
         match self {
             Self::ClaudeCode => "Claude Code",
             Self::Codex => "Codex",
+            Self::Agy => "Gemini CLI",
         }
     }
 }
 
-/// Every runtime this slug is *supposed* to be projected into.
+/// Every installed runtime this slug is *supposed* to be projected into.
 ///
-/// Normally both: a user's skill belongs everywhere they work. But a skill
-/// Fleet bundles may deliberately skip a runtime that already ships an
-/// equivalent — `image-generation` skips Codex, which has its own `imagegen`.
+/// Only runtimes actually installed on this machine (per [`present_targets`])
+/// are included, and a skill Fleet bundles may deliberately skip a runtime that
+/// already ships an equivalent — `image-generation` skips Codex, which has its
+/// own `imagegen`.
 ///
 /// This has to be consulted in three places, not one. Projecting is the obvious
 /// place; the subtle ones are the state classifier and the reconciler, which
-/// otherwise read a deliberately-absent projection as a *damaged* one. Before
-/// this existed, `image-generation` was adopted, projected into Codex anyway,
-/// and — had the projection been removed by hand — would then have been
-/// classified `Partial` and deleted outright, canonical copy and all.
-fn expected_targets(slug: &str) -> &'static [SkillTarget] {
-    const BOTH: &[SkillTarget] = &[SkillTarget::ClaudeCode, SkillTarget::Codex];
-    const CLAUDE_ONLY: &[SkillTarget] = &[SkillTarget::ClaudeCode];
-    const CODEX_ONLY: &[SkillTarget] = &[SkillTarget::Codex];
-
+/// otherwise read an uninstalled or deliberately-absent runtime as a *damaged*
+/// projection (`Partial`) and would delete the skill outright, canonical copy
+/// and all.
+fn expected_targets(slug: &str) -> Vec<SkillTarget> {
+    let present = present_targets();
     let Some(bundled) = crate::BUNDLED_SKILLS.iter().find(|s| s.name == slug) else {
-        return BOTH;
+        return present;
     };
-    match (
-        bundled.applies_to(SkillTarget::ClaudeCode.display_name()),
-        bundled.applies_to(SkillTarget::Codex.display_name()),
-    ) {
-        (true, true) => BOTH,
-        (true, false) => CLAUDE_ONLY,
-        (false, true) => CODEX_ONLY,
-        // A bundled skill that goes nowhere would be dead weight; treat it as
-        // unmanaged rather than inventing an empty-projection state.
-        (false, false) => &[],
-    }
+    present
+        .into_iter()
+        .filter(|target| bundled.applies_to(target.display_name()))
+        .collect()
 }
 
 /// Is this runtime expected to hold a projection of `slug`?
@@ -108,8 +103,12 @@ pub struct SkillSyncEntry {
     pub canonical_path: Option<String>,
     pub claude_path: Option<String>,
     pub codex_path: Option<String>,
+    #[serde(default)]
+    pub agy_path: Option<String>,
     pub claude_managed: bool,
     pub codex_managed: bool,
+    #[serde(default)]
+    pub agy_managed: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -141,12 +140,16 @@ struct Roots {
     canonical: PathBuf,
     claude: PathBuf,
     codex: PathBuf,
+    agy: PathBuf,
+    agy_home: PathBuf,
 }
 
 fn roots() -> Result<Roots, String> {
     let claude = get_claude_dir().ok_or_else(|| "cannot determine Claude directory".to_string())?;
     let fleet = get_fleet_dir().ok_or_else(|| "cannot determine Fleet directory".to_string())?;
     let codex = get_codex_dir().ok_or_else(|| "cannot determine Codex directory".to_string())?;
+    let home = real_home_dir().ok_or_else(|| "cannot determine home directory".to_string())?;
+    let agy_dir = agy_home().ok_or_else(|| "cannot determine agy directory".to_string())?;
     Ok(Roots {
         canonical: fleet.join("skills"),
         claude: claude.join("skills"),
@@ -154,6 +157,9 @@ fn roots() -> Result<Roots, String> {
         // `~/.codex/skills`) — per Codex's own skill-installer — NOT the legacy
         // `~/.agents/skills`.
         codex: codex.join("skills"),
+        // agy reads global user skills from `~/.gemini/skills`.
+        agy: home.join(".gemini").join("skills"),
+        agy_home: agy_dir,
     })
 }
 
@@ -169,6 +175,7 @@ fn target_path(roots: &Roots, slug: &str, target: SkillTarget) -> PathBuf {
     match target {
         SkillTarget::ClaudeCode => roots.claude.join(slug),
         SkillTarget::Codex => roots.codex.join(slug),
+        SkillTarget::Agy => roots.agy.join(slug),
     }
 }
 
@@ -452,10 +459,19 @@ pub fn inventory() -> Result<Vec<SkillSyncEntry>, String> {
     let canonical = scan_skill_dirs(&roots.canonical, false);
     let claude = scan_skill_dirs(&roots.claude, true);
     let codex = scan_skill_dirs(&roots.codex, false);
+    // Only scan `~/.gemini/skills` when agy is installed (`~/.gemini/antigravity-cli`
+    // exists), so a Gemini CLI-only machine without agy does not get unmanaged
+    // `~/.gemini/skills` entries swept into Fleet auto-reconcile.
+    let agy = if roots.agy_home.is_dir() {
+        scan_skill_dirs(&roots.agy, false)
+    } else {
+        BTreeMap::new()
+    };
     let slugs: BTreeSet<_> = canonical
         .keys()
         .chain(claude.keys())
         .chain(codex.keys())
+        .chain(agy.keys())
         .cloned()
         .collect();
     let mut entries = Vec::new();
@@ -463,22 +479,31 @@ pub fn inventory() -> Result<Vec<SkillSyncEntry>, String> {
         let canonical_path = canonical.get(&slug);
         let claude_path = claude.get(&slug);
         let codex_path = codex.get(&slug);
+        let agy_path = agy.get(&slug);
         let claude_managed = canonical_path
             .zip(claude_path)
             .is_some_and(|(canonical, path)| points_to(path, canonical));
         let codex_managed = canonical_path
             .zip(codex_path)
             .is_some_and(|(canonical, path)| points_to(path, canonical));
-        // A runtime this skill deliberately skips counts as satisfied: absence
-        // there is the goal, not damage to repair.
-        let claude_ok = claude_managed || !is_expected(&slug, SkillTarget::ClaudeCode);
-        let codex_ok = codex_managed || !is_expected(&slug, SkillTarget::Codex);
+        let agy_managed = canonical_path
+            .zip(agy_path)
+            .is_some_and(|(canonical, path)| points_to(path, canonical));
+        // A runtime that is not installed or that this skill deliberately skips
+        // counts as satisfied: absence there is the goal, not damage to repair.
+        let claude_expected = is_expected(&slug, SkillTarget::ClaudeCode);
+        let codex_expected = is_expected(&slug, SkillTarget::Codex);
+        let agy_expected = is_expected(&slug, SkillTarget::Agy);
+        let claude_ok = claude_managed || !claude_expected;
+        let codex_ok = codex_managed || !codex_expected;
+        let agy_ok = agy_managed || !agy_expected;
         let state = if canonical_path.is_none() {
             SkillSyncState::Unmanaged
-        } else if claude_ok && codex_ok {
+        } else if claude_ok && codex_ok && agy_ok {
             SkillSyncState::Shared
-        } else if (claude_path.is_some() && !claude_managed)
-            || (codex_path.is_some() && !codex_managed)
+        } else if (claude_expected && claude_path.is_some() && !claude_managed)
+            || (codex_expected && codex_path.is_some() && !codex_managed)
+            || (agy_expected && agy_path.is_some() && !agy_managed)
         {
             SkillSyncState::Conflict
         } else {
@@ -487,6 +512,7 @@ pub fn inventory() -> Result<Vec<SkillSyncEntry>, String> {
         let inspect = canonical_path
             .or(claude_path)
             .or(codex_path)
+            .or(agy_path)
             .expect("slug came from one inventory");
         let (compatibility, warnings) = compatibility(inspect);
         entries.push(SkillSyncEntry {
@@ -497,8 +523,10 @@ pub fn inventory() -> Result<Vec<SkillSyncEntry>, String> {
             canonical_path: canonical_path.map(|p| p.to_string_lossy().to_string()),
             claude_path: claude_path.map(|p| p.to_string_lossy().to_string()),
             codex_path: codex_path.map(|p| p.to_string_lossy().to_string()),
+            agy_path: agy_path.map(|p| p.to_string_lossy().to_string()),
             claude_managed,
             codex_managed,
+            agy_managed,
         });
     }
     Ok(entries)
@@ -522,12 +550,16 @@ pub fn sync(apply: bool) -> Result<SkillSyncReport, String> {
     Ok(report)
 }
 
-fn source_location(path: &Path, roots: &Roots) -> Result<(String, PathBuf), String> {
+fn source_location(path: &Path, roots: &Roots) -> Result<(String, PathBuf, SkillTarget), String> {
     let path = path
         .canonicalize()
         .map_err(|e| format!("canonicalize {}: {e}", path.display()))?;
-    let candidates = [(&roots.claude, true), (&roots.codex, false)];
-    for (root, allow_flat) in candidates {
+    let candidates = [
+        (&roots.claude, true, SkillTarget::ClaudeCode),
+        (&roots.codex, false, SkillTarget::Codex),
+        (&roots.agy, false, SkillTarget::Agy),
+    ];
+    for (root, allow_flat, target) in candidates {
         let Ok(canonical_root) = root.canonicalize() else {
             continue;
         };
@@ -550,7 +582,7 @@ fn source_location(path: &Path, roots: &Roots) -> Result<(String, PathBuf), Stri
                 .file_stem()
                 .and_then(|v| v.to_str())
                 .ok_or_else(|| "invalid skill filename".to_string())?;
-            return Ok((slug.to_string(), logical));
+            return Ok((slug.to_string(), logical, target));
         }
         if !logical.join(SKILL_FILE).is_file() {
             return Err("skill directory has no SKILL.md".to_string());
@@ -559,9 +591,9 @@ fn source_location(path: &Path, roots: &Roots) -> Result<(String, PathBuf), Stri
             .file_name()
             .and_then(|v| v.to_str())
             .ok_or_else(|| "invalid skill directory".to_string())?;
-        return Ok((slug.to_string(), logical));
+        return Ok((slug.to_string(), logical, target));
     }
-    Err("only global Claude or Codex user skills can be adopted".to_string())
+    Err("only global Claude, Codex, or agy user skills can be adopted".to_string())
 }
 
 fn replace_source_with_projection(
@@ -607,10 +639,10 @@ fn replace_source_with_projection(
     }
 }
 
-/// Adopt one existing global user skill and project it to both runtimes.
+/// Adopt one existing global user skill and project it to all installed runtimes.
 pub fn adopt(path: &Path) -> Result<SkillSyncReport, String> {
     let roots = roots()?;
-    let (slug, source) = source_location(path, &roots)?;
+    let (slug, source, source_target) = source_location(path, &roots)?;
     if !valid_slug(&slug) {
         return Err(format!("invalid skill slug: {slug}"));
     }
@@ -633,11 +665,6 @@ pub fn adopt(path: &Path) -> Result<SkillSyncReport, String> {
         fs::rename(&staging, &canonical).map_err(|e| e.to_string())?;
     }
 
-    let source_target = if source.starts_with(&roots.claude) {
-        SkillTarget::ClaudeCode
-    } else {
-        SkillTarget::Codex
-    };
     let destination = target_path(&roots, &slug, source_target);
     if !points_to(&destination, &canonical) {
         replace_source_with_projection(&source, &destination, &canonical)?;
@@ -747,31 +774,47 @@ pub fn set_auto_sync_enabled(enabled: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// Are both Claude Code and Codex present on this machine?
+/// Every supported runtime currently installed on this machine.
 ///
 /// Purely filesystem-based so it stays deterministic under a redirected
-/// `FLEET_HOME` (tests) and matches interop semantics: Codex discovers skills
-/// from `$CODEX_HOME/skills` (default `~/.codex/skills`), so a Codex install
-/// with no home directory has nowhere to sync. We therefore key off directory
-/// presence ([`get_claude_dir`] and [`get_codex_dir`]) rather than
-/// `which codex` — the latter would escape the test home and spawn a process on
-/// every reconcile.
-pub fn both_runtimes_present() -> bool {
-    let claude = get_claude_dir().is_some_and(|dir| dir.is_dir());
-    let codex = get_codex_dir().is_some_and(|dir| dir.is_dir());
-    claude && codex
+/// `FLEET_HOME` (tests) and matches interop semantics:
+/// - Claude Code: [`get_claude_dir`] exists
+/// - Codex: [`get_codex_dir`] exists
+/// - agy: [`crate::agy_source::agy_home`] (`~/.gemini/antigravity-cli`) exists
+pub fn present_targets() -> Vec<SkillTarget> {
+    let mut targets = Vec::new();
+    if get_claude_dir().is_some_and(|dir| dir.is_dir()) {
+        targets.push(SkillTarget::ClaudeCode);
+    }
+    if get_codex_dir().is_some_and(|dir| dir.is_dir()) {
+        targets.push(SkillTarget::Codex);
+    }
+    if agy_home().is_some_and(|dir| dir.is_dir()) {
+        targets.push(SkillTarget::Agy);
+    }
+    targets
 }
 
-/// Converge both runtimes to a single shared skill set.
+/// Are at least two supported runtimes present on this machine?
 ///
-/// Hard-gated on [`both_runtimes_present`]: a single-runtime machine returns an
-/// empty report untouched. For every inventory entry:
+/// Kept under its historical name for backwards compatibility with existing
+/// callers; returns `true` whenever two or more of Claude Code, Codex, and agy
+/// are installed (see [`present_targets`]).
+pub fn both_runtimes_present() -> bool {
+    present_targets().len() >= 2
+}
+
+/// Converge all installed runtimes to a single shared skill set.
+///
+/// Hard-gated on [`both_runtimes_present`] (at least two installed runtimes): a
+/// single-runtime machine returns an empty report untouched. For every
+/// inventory entry:
 ///
 /// - **Unmanaged** (present in a runtime root, no canonical copy) → *new
 ///   install* → [`adopt`] it (fully automatic, even when
 ///   [`SkillCompatibility::Incompatible`]; the `warnings` stay visible on the
 ///   returned items).
-/// - **Partial** (a managed skill lost one of its projections) → *deletion* →
+/// - **Partial** (a managed skill lost an expected projection) → *deletion* →
 ///   propagate the removal: unlink the surviving projection(s) and delete the
 ///   canonical copy.
 /// - **Conflict** (differing content across runtimes) → left untouched for
@@ -791,8 +834,12 @@ pub fn auto_reconcile() -> Result<SkillSyncReport, String> {
         match entry.state {
             SkillSyncState::Unmanaged => {
                 // New install dropped into a runtime root — adopt from wherever
-                // it appeared (prefer Claude's copy when both have it).
-                let source = entry.claude_path.as_deref().or(entry.codex_path.as_deref());
+                // it appeared (prefer Claude → Codex → agy when multiple have it).
+                let source = entry
+                    .claude_path
+                    .as_deref()
+                    .or(entry.codex_path.as_deref())
+                    .or(entry.agy_path.as_deref());
                 let Some(source) = source else { continue };
                 match adopt(Path::new(source)) {
                     Ok(result) => {
@@ -803,8 +850,9 @@ pub fn auto_reconcile() -> Result<SkillSyncReport, String> {
                 }
             }
             SkillSyncState::Partial => {
-                // A managed skill lost a projection → propagate the deletion:
-                // remove the surviving projection(s) and the canonical copy.
+                // A managed skill lost an expected projection → propagate the
+                // deletion: remove the surviving projection(s) and the
+                // canonical copy.
                 if entry.claude_managed {
                     if let Ok(action) = unlink(&entry.slug, SkillTarget::ClaudeCode) {
                         report.actions.push(action);
@@ -812,6 +860,11 @@ pub fn auto_reconcile() -> Result<SkillSyncReport, String> {
                 }
                 if entry.codex_managed {
                     if let Ok(action) = unlink(&entry.slug, SkillTarget::Codex) {
+                        report.actions.push(action);
+                    }
+                }
+                if entry.agy_managed {
+                    if let Ok(action) = unlink(&entry.slug, SkillTarget::Agy) {
                         report.actions.push(action);
                     }
                 }
@@ -889,6 +942,7 @@ mod tests {
     fn adopt_projects_to_both_runtimes() {
         let temp = tempfile::tempdir().unwrap();
         let _guard = HomeGuard::new(temp.path());
+        mark_codex_present(temp.path());
         let source = write_skill(
             &temp.path().join(".claude/skills"),
             "portable",
@@ -903,6 +957,7 @@ mod tests {
         assert_eq!(item.state, SkillSyncState::Shared);
         assert!(item.claude_managed);
         assert!(item.codex_managed);
+        assert!(!item.agy_managed);
         assert!(temp
             .path()
             .join(".fleet/skills/portable/SKILL.md")
@@ -913,6 +968,7 @@ mod tests {
     fn sync_reports_conflict_without_overwriting() {
         let temp = tempfile::tempdir().unwrap();
         let _guard = HomeGuard::new(temp.path());
+        mark_claude_present(temp.path());
         write_skill(
             &temp.path().join(".fleet/skills"),
             "same-name",
@@ -969,6 +1025,7 @@ mod tests {
     fn adopt_normalizes_a_flat_claude_skill() {
         let temp = tempfile::tempdir().unwrap();
         let _guard = HomeGuard::new(temp.path());
+        mark_codex_present(temp.path());
         let flat = temp.path().join(".claude/skills/flat.md");
         fs::create_dir_all(flat.parent().unwrap()).unwrap();
         fs::write(&flat, "---\nname: flat\ndescription: flat skill\n---\nBody").unwrap();
@@ -985,9 +1042,18 @@ mod tests {
         assert!(temp.path().join(".codex/skills/flat/SKILL.md").is_file());
     }
 
-    /// Mark Codex as present so `both_runtimes_present()` is satisfied.
+    fn mark_claude_present(home: &Path) {
+        fs::create_dir_all(home.join(".claude")).unwrap();
+    }
+
+    /// Mark Codex as present.
     fn mark_codex_present(home: &Path) {
         fs::create_dir_all(home.join(".codex")).unwrap();
+    }
+
+    /// Mark agy as present (`~/.gemini/antigravity-cli`).
+    fn mark_agy_present(home: &Path) {
+        fs::create_dir_all(home.join(".gemini/antigravity-cli")).unwrap();
     }
 
     #[test]
@@ -1097,20 +1163,65 @@ mod tests {
     }
 
     #[test]
-    fn expected_targets_defaults_to_both_for_a_user_skill() {
-        assert_eq!(
-            expected_targets("some-user-skill"),
-            &[SkillTarget::ClaudeCode, SkillTarget::Codex]
-        );
-        assert_eq!(
-            expected_targets("image-generation"),
-            &[SkillTarget::ClaudeCode]
-        );
-        // The fleet skill is bundled but skips nothing.
-        assert_eq!(
-            expected_targets("fleet"),
-            &[SkillTarget::ClaudeCode, SkillTarget::Codex]
-        );
+    fn expected_targets_defaults_to_installed_runtimes_and_honors_skip_targets() {
+        // Claude + Codex only
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let _guard = HomeGuard::new(temp.path());
+            mark_claude_present(temp.path());
+            mark_codex_present(temp.path());
+            assert_eq!(
+                expected_targets("some-user-skill"),
+                vec![SkillTarget::ClaudeCode, SkillTarget::Codex]
+            );
+            assert_eq!(
+                expected_targets("image-generation"),
+                vec![SkillTarget::ClaudeCode]
+            );
+            assert_eq!(
+                expected_targets("fleet"),
+                vec![SkillTarget::ClaudeCode, SkillTarget::Codex]
+            );
+        }
+        // Claude + agy only
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let _guard = HomeGuard::new(temp.path());
+            mark_claude_present(temp.path());
+            mark_agy_present(temp.path());
+            assert_eq!(
+                expected_targets("some-user-skill"),
+                vec![SkillTarget::ClaudeCode, SkillTarget::Agy]
+            );
+            assert_eq!(
+                expected_targets("image-generation"),
+                vec![SkillTarget::ClaudeCode, SkillTarget::Agy]
+            );
+            assert_eq!(
+                expected_targets("fleet"),
+                vec![SkillTarget::ClaudeCode, SkillTarget::Agy]
+            );
+        }
+        // All three runtimes
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let _guard = HomeGuard::new(temp.path());
+            mark_claude_present(temp.path());
+            mark_codex_present(temp.path());
+            mark_agy_present(temp.path());
+            assert_eq!(
+                expected_targets("some-user-skill"),
+                vec![SkillTarget::ClaudeCode, SkillTarget::Codex, SkillTarget::Agy]
+            );
+            assert_eq!(
+                expected_targets("image-generation"),
+                vec![SkillTarget::ClaudeCode, SkillTarget::Agy]
+            );
+            assert_eq!(
+                expected_targets("fleet"),
+                vec![SkillTarget::ClaudeCode, SkillTarget::Codex, SkillTarget::Agy]
+            );
+        }
     }
 
     #[test]
@@ -1254,5 +1365,258 @@ mod tests {
                 .is_file(),
             "enabling auto-sync should adopt the pre-existing skill immediately"
         );
+    }
+
+    // ── Three-runtime & agy tests ───────────────────────────────────────────
+
+    #[test]
+    fn present_targets_and_gate_across_all_combinations() {
+        // Single runtime: agy only → gate closed.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let _guard = HomeGuard::new(temp.path());
+            mark_agy_present(temp.path());
+            assert_eq!(present_targets(), vec![SkillTarget::Agy]);
+            assert!(!both_runtimes_present());
+        }
+        // Claude + agy → gate open.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let _guard = HomeGuard::new(temp.path());
+            mark_claude_present(temp.path());
+            mark_agy_present(temp.path());
+            assert_eq!(
+                present_targets(),
+                vec![SkillTarget::ClaudeCode, SkillTarget::Agy]
+            );
+            assert!(both_runtimes_present());
+        }
+        // Codex + agy → gate open.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let _guard = HomeGuard::new(temp.path());
+            mark_codex_present(temp.path());
+            mark_agy_present(temp.path());
+            assert_eq!(
+                present_targets(),
+                vec![SkillTarget::Codex, SkillTarget::Agy]
+            );
+            assert!(both_runtimes_present());
+        }
+        // All three → gate open.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let _guard = HomeGuard::new(temp.path());
+            mark_claude_present(temp.path());
+            mark_codex_present(temp.path());
+            mark_agy_present(temp.path());
+            assert_eq!(
+                present_targets(),
+                vec![SkillTarget::ClaudeCode, SkillTarget::Codex, SkillTarget::Agy]
+            );
+            assert!(both_runtimes_present());
+        }
+    }
+
+    #[test]
+    fn claude_plus_codex_without_agy_never_misclassifies_partial_or_touches_gemini() {
+        let temp = tempfile::tempdir().unwrap();
+        let _guard = HomeGuard::new(temp.path());
+        mark_codex_present(temp.path());
+        write_skill(
+            &temp.path().join(".claude/skills"),
+            "cc-codex-only",
+            "---\nname: cc-codex-only\ndescription: x\n---\nBody",
+        );
+        // Simulate a Gemini CLI user without agy (`~/.gemini/antigravity-cli`
+        // absent): `~/.gemini/skills/gemini-only` must not be swept in.
+        write_skill(
+            &temp.path().join(".gemini/skills"),
+            "gemini-only",
+            "---\nname: gemini-only\ndescription: stray\n---\nBody",
+        );
+
+        let report = auto_reconcile().unwrap();
+        assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
+        let item = report
+            .items
+            .iter()
+            .find(|i| i.slug == "cc-codex-only")
+            .unwrap();
+        assert_eq!(item.state, SkillSyncState::Shared);
+        assert!(item.claude_managed);
+        assert!(item.codex_managed);
+        assert!(!item.agy_managed);
+        assert!(item.agy_path.is_none());
+        assert!(!temp.path().join(".gemini/skills/cc-codex-only").exists());
+        assert!(
+            !report.items.iter().any(|i| i.slug == "gemini-only"),
+            "must not inventory ~/.gemini/skills when agy is not installed"
+        );
+        assert!(!temp.path().join(".fleet/skills/gemini-only").exists());
+
+        // Second pass must NOT misclassify as Partial and delete.
+        let second = auto_reconcile().unwrap();
+        assert!(second.actions.is_empty());
+        assert!(temp
+            .path()
+            .join(".fleet/skills/cc-codex-only/SKILL.md")
+            .is_file());
+        assert!(temp
+            .path()
+            .join(".claude/skills/cc-codex-only/SKILL.md")
+            .is_file());
+        assert!(temp
+            .path()
+            .join(".codex/skills/cc-codex-only/SKILL.md")
+            .is_file());
+    }
+
+    #[test]
+    fn claude_plus_agy_without_codex_adopts_syncs_unlinks_and_reconciles_safely() {
+        let temp = tempfile::tempdir().unwrap();
+        let _guard = HomeGuard::new(temp.path());
+        mark_claude_present(temp.path());
+        mark_agy_present(temp.path());
+
+        // Adopt a skill originating from `~/.gemini/skills/`.
+        let agy_skill = write_skill(
+            &temp.path().join(".gemini/skills"),
+            "from-agy",
+            "---\nname: from-agy\ndescription: agy origin\n---\nBody",
+        );
+        let report = adopt(&agy_skill.join(SKILL_FILE)).unwrap();
+        let item = report.items.iter().find(|i| i.slug == "from-agy").unwrap();
+        assert_eq!(item.state, SkillSyncState::Shared);
+        assert!(item.claude_managed);
+        assert!(item.agy_managed);
+        assert!(!item.codex_managed);
+        assert!(item.agy_path.is_some());
+        assert!(
+            !temp.path().join(".codex").exists(),
+            "must not project into uninstalled Codex"
+        );
+
+        // Auto-reconcile must NOT treat absent Codex as Partial and delete.
+        let second = auto_reconcile().unwrap();
+        assert!(second.actions.is_empty(), "{:?}", second.actions);
+        assert!(temp.path().join(".fleet/skills/from-agy/SKILL.md").is_file());
+        assert!(temp
+            .path()
+            .join(".claude/skills/from-agy/SKILL.md")
+            .is_file());
+        assert!(temp
+            .path()
+            .join(".gemini/skills/from-agy/SKILL.md")
+            .is_file());
+
+        // Also verify `image-generation` projects to both Claude and agy.
+        write_skill(
+            &temp.path().join(".claude/skills"),
+            "image-generation",
+            crate::IMAGE_SKILL_MD,
+        );
+        auto_reconcile().unwrap();
+        let img = inventory()
+            .unwrap()
+            .into_iter()
+            .find(|i| i.slug == "image-generation")
+            .unwrap();
+        assert_eq!(img.state, SkillSyncState::Shared);
+        assert!(img.claude_managed);
+        assert!(img.agy_managed);
+        assert!(!temp.path().join(".codex").exists());
+
+        // Unlinking agy turns `from-agy` into Partial, and reconcile propagates
+        // deletion to Claude + canonical.
+        let unlinked = unlink("from-agy", SkillTarget::Agy).unwrap();
+        assert_eq!(unlinked.target, "agy");
+        assert_eq!(unlinked.action, "unlinked");
+        let after_unlink = inventory()
+            .unwrap()
+            .into_iter()
+            .find(|i| i.slug == "from-agy")
+            .unwrap();
+        assert_eq!(after_unlink.state, SkillSyncState::Partial);
+
+        let cleaned = auto_reconcile().unwrap();
+        assert!(cleaned.actions.iter().any(|a| a.action == "removed"));
+        assert!(!temp.path().join(".claude/skills/from-agy").exists());
+        assert!(!temp.path().join(".gemini/skills/from-agy").exists());
+        assert!(!temp.path().join(".fleet/skills/from-agy").exists());
+    }
+
+    #[test]
+    fn all_three_runtimes_reconcile_adopt_priority_and_deletion() {
+        let temp = tempfile::tempdir().unwrap();
+        let _guard = HomeGuard::new(temp.path());
+        mark_claude_present(temp.path());
+        mark_codex_present(temp.path());
+        mark_agy_present(temp.path());
+
+        // 1) Skill dropped only in agy → adopted to all 3 runtimes.
+        write_skill(
+            &temp.path().join(".gemini/skills"),
+            "tri-skill",
+            "---\nname: tri-skill\ndescription: from agy\n---\nBody",
+        );
+        let report = auto_reconcile().unwrap();
+        assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
+        let item = report
+            .items
+            .iter()
+            .find(|i| i.slug == "tri-skill")
+            .unwrap();
+        assert_eq!(item.state, SkillSyncState::Shared);
+        assert!(item.claude_managed);
+        assert!(item.codex_managed);
+        assert!(item.agy_managed);
+
+        // 2) Removing the agy projection propagates deletion across all 3 + canonical.
+        fs::remove_dir_all(temp.path().join(".gemini/skills/tri-skill")).unwrap();
+        let cleaned = auto_reconcile().unwrap();
+        assert!(cleaned.actions.iter().any(|a| a.action == "removed"));
+        assert!(!temp.path().join(".claude/skills/tri-skill").exists());
+        assert!(!temp.path().join(".codex/skills/tri-skill").exists());
+        assert!(!temp.path().join(".gemini/skills/tri-skill").exists());
+        assert!(!temp.path().join(".fleet/skills/tri-skill").exists());
+
+        // 3) Unmanaged source priority: Codex beats agy when both hold an
+        // unmanaged skill with different bodies (Claude absent).
+        write_skill(
+            &temp.path().join(".codex/skills"),
+            "prio-codex",
+            "---\nname: prio-codex\ndescription: codex-wins\n---\nCodex body",
+        );
+        write_skill(
+            &temp.path().join(".gemini/skills"),
+            "prio-codex",
+            "---\nname: prio-codex\ndescription: agy-loses\n---\nAgy body",
+        );
+        auto_reconcile().unwrap();
+        let canonical_body =
+            fs::read_to_string(temp.path().join(".fleet/skills/prio-codex/SKILL.md")).unwrap();
+        assert!(
+            canonical_body.contains("codex-wins"),
+            "Codex must take precedence over agy: {canonical_body}"
+        );
+    }
+
+    #[test]
+    fn skill_sync_entry_deserializes_without_agy_fields() {
+        let legacy = r#"{
+            "slug": "demo",
+            "state": "shared",
+            "compatibility": "both",
+            "warnings": [],
+            "canonicalPath": "/tmp/.fleet/skills/demo",
+            "claudePath": "/tmp/.claude/skills/demo",
+            "codexPath": "/tmp/.codex/skills/demo",
+            "claudeManaged": true,
+            "codexManaged": true
+        }"#;
+        let entry: SkillSyncEntry = serde_json::from_str(legacy).unwrap();
+        assert_eq!(entry.agy_path, None);
+        assert!(!entry.agy_managed);
     }
 }
