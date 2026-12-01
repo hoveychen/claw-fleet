@@ -190,6 +190,7 @@ pub fn resolve_id(needle: &str) -> Result<String, String> {
         crate::launch_spec::get(id).is_some()
             || crate::session::find_session_jsonl(id).is_some()
             || crate::codex_source::find_codex_rollout(id).is_some()
+            || crate::agy_source::is_known_session(id)
     };
     if known(needle) {
         return Ok(needle.to_string());
@@ -254,7 +255,7 @@ pub fn gather(target_id: &str) -> Facts {
         .and_then(|s| s.transcript.as_deref())
         .map(PathBuf::from)
         .filter(|p| p.exists());
-    if transcript.is_none() && source.as_deref() != Some("dsh") {
+    if transcript.is_none() && !matches!(source.as_deref(), Some("dsh") | Some("agy")) {
         if source.as_deref() != Some("codex") {
             if let Some(p) = crate::session::find_session_jsonl(&effective) {
                 transcript = Some(p);
@@ -268,7 +269,16 @@ pub fn gather(target_id: &str) -> Facts {
             }
         }
     }
-    if transcript.is_none() && matches!(source.as_deref(), None | Some("dsh")) {
+    if transcript.is_none() && matches!(source.as_deref(), None | Some("agy")) {
+        if let Some(agy) = crate::agy_source::probe_session(&effective) {
+            source = Some(crate::agy_source::SOURCE_NAME.to_string());
+            f.located = true;
+            f.proc_alive = agy.running;
+            f.tail = Some(agy.tail);
+            f.tail_mtime_ms = agy.mtime_ms;
+        }
+    }
+    if transcript.is_none() && !f.located && matches!(source.as_deref(), None | Some("dsh")) {
         match crate::dsh_source::session_running(&effective) {
             Ok(Some(running)) => {
                 f.dsh_running = Some(running);
@@ -288,7 +298,7 @@ pub fn gather(target_id: &str) -> Facts {
     }
 
     if f.source.as_deref() != Some("dsh") {
-        f.proc_alive = crate::parked::session_alive(&effective);
+        f.proc_alive = f.proc_alive || crate::parked::session_alive(&effective);
     }
     if f.proc_alive {
         f.background_running = crate::idle::read_idle(&effective)

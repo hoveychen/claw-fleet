@@ -199,6 +199,50 @@ pub fn read_summaries(db: &Path) -> Result<Vec<SummaryRow>, String> {
         .collect())
 }
 
+/// Read one row of `conversation_summaries` by primary key.
+fn read_summary_row(db: &Path, conversation_id: &str) -> Option<SummaryRow> {
+    let meta = std::fs::metadata(db).ok()?;
+    if meta.len() == 0 {
+        return None;
+    }
+    let conn = rusqlite::Connection::open_with_flags(
+        db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let _ = conn.busy_timeout(Duration::from_millis(250));
+    conn.query_row(
+        "SELECT conversation_id, title, preview, step_count, \
+         CAST(last_modified_time AS TEXT), workspace_uris, status, \
+         parent_conversation_id, nesting_depth, agent_name, killed \
+         FROM conversation_summaries WHERE conversation_id = ?1",
+        rusqlite::params![conversation_id],
+        |r| {
+            Ok(SummaryRow {
+                conversation_id: r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                title: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                preview: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                step_count: r.get::<_, Option<i64>>(3)?.unwrap_or(0),
+                last_modified_ms: r
+                    .get::<_, Option<String>>(4)?
+                    .as_deref()
+                    .and_then(parse_agy_time),
+                workspace_path: r
+                    .get::<_, Option<String>>(5)?
+                    .as_deref()
+                    .and_then(first_workspace_path),
+                status: r.get::<_, Option<String>>(6)?.unwrap_or_default(),
+                parent_conversation_id: r.get::<_, Option<String>>(7)?.unwrap_or_default(),
+                nesting_depth: r.get::<_, Option<i64>>(8).ok().flatten().unwrap_or(0),
+                agent_name: r.get::<_, Option<String>>(9).ok().flatten().unwrap_or_default(),
+                killed: r.get::<_, Option<i64>>(10).ok().flatten().unwrap_or(0) != 0,
+            })
+        },
+    )
+    .ok()
+    .filter(|r| !r.conversation_id.is_empty())
+}
+
 /// Parse agy's `datetime` text (`2026-11-19 21:14:05.123+00:00`). Go's zero
 /// time and anything before 2000 read as "unknown".
 pub fn parse_agy_time(text: &str) -> Option<u64> {
@@ -1237,6 +1281,214 @@ fn live_turn_pid_in(
         .find(|pid| is_alive(*pid))
 }
 
+/// Probe result for a single agy session, consumed by [`crate::session_probe`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgyProbe {
+    /// Whether the session has a turn currently in flight (a live Fleet run pid
+    /// or agy's summary table reporting `RUNNING` and not killed).
+    pub running: bool,
+    /// How the latest turn ended (or `InFlight` while still running / crashed).
+    pub tail: crate::session_probe::TailVerdict,
+    /// Epoch ms of the latest activity / turn end.
+    pub mtime_ms: Option<u64>,
+}
+
+/// Whether `session_id` names a known agy session (either a Fleet-launched run
+/// or a conversation on disk under `~/.gemini/antigravity-cli`).
+pub fn is_known_session(session_id: &str) -> bool {
+    let id = session_id.trim();
+    if id.is_empty() || id.contains(['/', '\\']) || id.contains("..") {
+        return false;
+    }
+    if agy_home().is_some_and(|h| {
+        h.join("conversations").join(format!("{id}.db")).is_file()
+            || read_summary_row(&h.join("conversation_summaries.db"), id).is_some()
+    }) {
+        return true;
+    }
+    runs_dir().is_some_and(|d| !load_runs_for_session(&d, id).is_empty())
+}
+
+/// Probe one agy session without running a full scan. Returns `None` when
+/// `session_id` does not belong to agy.
+pub fn probe_session(session_id: &str) -> Option<AgyProbe> {
+    let id = session_id.trim();
+    if id.is_empty() || id.contains(['/', '\\']) || id.contains("..") {
+        return None;
+    }
+    probe_session_in(
+        id,
+        runs_dir().as_deref(),
+        agy_home().as_deref(),
+        &crate::session::is_process_alive,
+    )
+}
+
+fn load_runs_for_session(dir: &Path, session_id: &str) -> Vec<(RunRecord, Option<u64>)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut matched: Vec<(RunRecord, Option<u64>)> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .filter_map(|p| {
+            let meta: RunMeta = serde_json::from_slice(&std::fs::read(&p).ok()?).ok()?;
+            // Skip runs whose meta already names a *different* conversation so
+            // we don't read unrelated `.out` files on every poll.
+            if let Some(conv) = meta.conversation_id.as_deref().filter(|s| !s.is_empty()) {
+                if conv != session_id {
+                    return None;
+                }
+            }
+            let out_path = p.with_extension("out");
+            let out = std::fs::read_to_string(&out_path).unwrap_or_default();
+            let outcome = parse_run_output(&out);
+            let record = RunRecord {
+                meta,
+                outcome,
+                stderr_tail: None,
+            };
+            if record.session_key() != session_id {
+                return None;
+            }
+            let err = std::fs::read_to_string(p.with_extension("err")).unwrap_or_default();
+            let mut record = record;
+            record.stderr_tail = last_non_empty_line(&err);
+            Some((record, mtime_ms(&out_path)))
+        })
+        .collect();
+    matched.sort_by_key(|(r, _)| r.meta.started_ms);
+    matched
+}
+
+fn agy_error_verdict(err: &str, exit_code: Option<i32>) -> crate::session_probe::TailVerdict {
+    use crate::session_probe::TailVerdict;
+    let trimmed = err.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("interrupt")
+        || lower.contains("cancelled")
+        || lower.contains("canceled")
+        || lower.contains("sigint")
+        || matches!(exit_code, Some(130) | Some(-2))
+    {
+        return TailVerdict::Interrupted;
+    }
+    if lower.contains("rate limit")
+        || lower.contains("429")
+        || lower.contains("resource_exhausted")
+        || lower.contains("quota")
+    {
+        return TailVerdict::RateLimited;
+    }
+    if lower.contains("500")
+        || lower.contains("502")
+        || lower.contains("503")
+        || lower.contains("504")
+        || lower.contains("overloaded")
+        || lower.contains("unavailable")
+        || lower.contains("timeout")
+        || lower.contains("deadline exceeded")
+        || lower.contains("stream closed")
+        || lower.contains("connection reset")
+    {
+        return TailVerdict::ServerError;
+    }
+    TailVerdict::Fatal(crate::process_util::truncate_chars(trimmed, 200))
+}
+
+fn probe_session_in(
+    session_id: &str,
+    runs_dir: Option<&Path>,
+    home: Option<&Path>,
+    is_alive: &impl Fn(u32) -> bool,
+) -> Option<AgyProbe> {
+    use crate::session_probe::TailVerdict;
+
+    let matched_runs = runs_dir
+        .map(|d| load_runs_for_session(d, session_id))
+        .unwrap_or_default();
+    let summary = home.and_then(|h| read_summary_row(&h.join("conversation_summaries.db"), session_id));
+    let db_path = home
+        .map(|h| h.join("conversations").join(format!("{session_id}.db")))
+        .filter(|p| p.is_file());
+    let db_mtime = db_path.as_deref().and_then(|p| {
+        let wal = p.with_extension("db-wal");
+        mtime_ms(p).max(mtime_ms(&wal))
+    });
+
+    if let Some((last, out_mtime)) = matched_runs.last() {
+        let running = !last.ended() && last.meta.pid.is_some_and(is_alive);
+        if running {
+            return Some(AgyProbe {
+                running: true,
+                tail: TailVerdict::InFlight,
+                mtime_ms: out_mtime.or(Some(last.meta.started_ms)),
+            });
+        }
+        let run_mtime = last
+            .meta
+            .ended_ms
+            .or(*out_mtime)
+            .or(Some(last.meta.started_ms));
+        // If the user later continued this conversation in agy's own TUI and it
+        // is actively running now, respect the newer summary state.
+        if let Some(row) = summary.as_ref() {
+            let summary_running = row.status.contains("RUNNING") && !row.killed;
+            let summary_mtime = row.last_modified_ms.max(db_mtime);
+            if summary_running && summary_mtime > run_mtime {
+                return Some(AgyProbe {
+                    running: true,
+                    tail: TailVerdict::InFlight,
+                    mtime_ms: summary_mtime,
+                });
+            }
+        }
+        if let Some(err) = last.error_text() {
+            return Some(AgyProbe {
+                running: false,
+                tail: agy_error_verdict(&err, last.meta.exit_code),
+                mtime_ms: run_mtime,
+            });
+        }
+        if last.ended() {
+            return Some(AgyProbe {
+                running: false,
+                tail: TailVerdict::Ended,
+                mtime_ms: run_mtime,
+            });
+        }
+        // Not ended and pid is gone: the turn died mid-flight without writing a result.
+        return Some(AgyProbe {
+            running: false,
+            tail: TailVerdict::InFlight,
+            mtime_ms: run_mtime,
+        });
+    }
+
+    // No Fleet run records (expired or started in agy's own TUI): fall back to
+    // agy's conversation database and summary index.
+    if summary.is_none() && db_path.is_none() {
+        return None;
+    }
+    let summary_running = summary
+        .as_ref()
+        .is_some_and(|r| r.status.contains("RUNNING") && !r.killed);
+    let mtime = summary
+        .as_ref()
+        .and_then(|r| r.last_modified_ms)
+        .max(db_mtime);
+    Some(AgyProbe {
+        running: summary_running,
+        tail: if summary_running {
+            TailVerdict::InFlight
+        } else {
+            TailVerdict::Ended
+        },
+        mtime_ms: mtime,
+    })
+}
+
 /// Close out run records whose process is gone but whose end was never
 /// written. The reaper thread lives in the process that launched the turn, so a
 /// turn started by a short-lived `fleet` CLI loses its reaper the moment the CLI
@@ -1976,5 +2228,133 @@ mod tests {
         assert_eq!(sub.parent_session_id.as_deref(), Some("main-1"));
         assert_eq!(sub.agent_type.as_deref(), Some("research"));
         assert!(matches!(sub.status, SessionStatus::Active));
+    }
+
+    #[test]
+    fn probe_session_covers_fleet_runs_and_tui_summaries() {
+        use crate::session_probe::{classify, Facts, Phase, TailVerdict};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let runs_dir = tmp.path().join("agy-runs");
+        let agy_home = tmp.path().join("agy-home");
+        std::fs::create_dir_all(&runs_dir).unwrap();
+        std::fs::create_dir_all(agy_home.join("conversations")).unwrap();
+
+        // 1. Running Fleet-launched agy subtask (pid alive, no result yet).
+        let meta_running = RunMeta {
+            run_id: "r-run".into(),
+            kind: "new".into(),
+            workspace: "/tmp/ws".into(),
+            prompt: "step 1".into(),
+            started_ms: 1_000,
+            pid: Some(4242),
+            ..Default::default()
+        };
+        write_meta(&runs_dir, &meta_running).unwrap();
+        std::fs::write(
+            runs_dir.join("r-run.out"),
+            r#"{"event":"init","conversation_id":"conv-running"}"#,
+        )
+        .unwrap();
+
+        let p = probe_session_in("conv-running", Some(&runs_dir), Some(&agy_home), &|pid| pid == 4242)
+            .expect("running agy run should be located");
+        assert!(p.running);
+        assert_eq!(p.tail, TailVerdict::InFlight);
+
+        // 2. Completed Fleet-launched agy subtask (SUCCESS result, pid gone).
+        let meta_done = RunMeta {
+            run_id: "r-done".into(),
+            kind: "new".into(),
+            workspace: "/tmp/ws".into(),
+            prompt: "step 1".into(),
+            started_ms: 1_000,
+            ended_ms: Some(5_000),
+            exit_code: Some(0),
+            pid: Some(5151),
+            conversation_id: Some("conv-done".into()),
+            ..Default::default()
+        };
+        write_meta(&runs_dir, &meta_done).unwrap();
+        std::fs::write(
+            runs_dir.join("r-done.out"),
+            concat!(
+                r#"{"event":"init","conversation_id":"conv-done"}"#,
+                "\n",
+                r#"{"event":"result","result":{"conversation_id":"conv-done","status":"SUCCESS","response":"all done"}}"#,
+            ),
+        )
+        .unwrap();
+
+        let p = probe_session_in("conv-done", Some(&runs_dir), Some(&agy_home), &|_| false)
+            .expect("completed agy run should be located");
+        assert!(!p.running);
+        assert_eq!(p.tail, TailVerdict::Ended);
+        let probe = classify(
+            &Facts {
+                target_id: "conv-done".into(),
+                effective_id: "conv-done".into(),
+                source: Some(SOURCE_NAME.into()),
+                located: true,
+                proc_alive: p.running,
+                tail: Some(p.tail),
+                tail_mtime_ms: p.mtime_ms,
+                ..Default::default()
+            },
+            10_000,
+        );
+        assert_eq!(probe.phase, Phase::Done);
+
+        // 3. Crashed mid-turn (no result, no ended_ms, pid dead) -> InFlight.
+        let p = probe_session_in("conv-running", Some(&runs_dir), Some(&agy_home), &|_| false)
+            .expect("crashed agy run should be located");
+        assert!(!p.running);
+        assert_eq!(p.tail, TailVerdict::InFlight);
+
+        // 4. Error classification.
+        assert_eq!(
+            agy_error_verdict("HTTP 429 RESOURCE_EXHAUSTED", Some(1)),
+            TailVerdict::RateLimited
+        );
+        assert_eq!(
+            agy_error_verdict("503 Service Unavailable", Some(1)),
+            TailVerdict::ServerError
+        );
+        assert_eq!(
+            agy_error_verdict("killed by signal", Some(130)),
+            TailVerdict::Interrupted
+        );
+        assert!(matches!(
+            agy_error_verdict("Account ineligible", Some(1)),
+            TailVerdict::Fatal(_)
+        ));
+
+        // 5. External TUI conversation via conversation_summaries.db.
+        let db = fixture_db(
+            &agy_home,
+            &[
+                ("tui-idle", "Idle conv", "2026-12-01 10:00:00+00:00", "file:///ws"),
+                ("tui-run", "Run conv", "2026-12-01 10:05:00+00:00", "file:///ws"),
+            ],
+        );
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_RUNNING' WHERE conversation_id = 'tui-run'",
+            [],
+        )
+        .unwrap();
+
+        let idle = probe_session_in("tui-idle", Some(&runs_dir), Some(&agy_home), &|_| false)
+            .expect("tui idle should be located");
+        assert!(!idle.running);
+        assert_eq!(idle.tail, TailVerdict::Ended);
+
+        let run = probe_session_in("tui-run", Some(&runs_dir), Some(&agy_home), &|_| false)
+            .expect("tui running should be located");
+        assert!(run.running);
+        assert_eq!(run.tail, TailVerdict::InFlight);
+
+        // 6. Unknown session returns None.
+        assert!(probe_session_in("no-such-conv", Some(&runs_dir), Some(&agy_home), &|_| false).is_none());
     }
 }
