@@ -815,7 +815,7 @@ pub fn decode_steps(conv: &str, steps: &[StepRow]) -> Vec<Value> {
                 // so the result has something to attach to.
                 let block = match call {
                     Some(c) => tool_use_block(c, &id, tool.name),
-                    None => json!({ "type": "tool_use", "id": id, "name": tool.name, "input": tool.input }),
+                    None => canonical_tool_use_block(&id, tool.name, tool.input),
                 };
                 out.push(assistant(format!("{base}:call"), &ts, vec![block]));
                 announced.insert(id.clone());
@@ -908,7 +908,302 @@ fn tool_use_block(call: &[u8], id: &str, fallback_name: &str) -> Value {
     let input = text(call, f::CALL_ARGS)
         .map(|a| serde_json::from_str::<Value>(a).unwrap_or_else(|_| json!({ "raw": a })))
         .unwrap_or_else(|| json!({}));
+    canonical_tool_use_block(id, name, input)
+}
+
+fn canonical_tool_use_block(id: &str, raw_name: &str, raw_input: Value) -> Value {
+    let (name, input) = normalize_tool_use(raw_name, raw_input);
     json!({ "type": "tool_use", "id": id, "name": name, "input": input })
+}
+
+/// Normalize an agy tool call into Claude's `tool_use` naming and argument
+/// conventions (same seam as `dsh_messages::canonical_tool_name` /
+/// `rekeyed_tool_call`).
+///
+/// Downstream desktop, mobile, audit, and relay tables all key off Claude's
+/// tool names (`Read`, `Edit`, `Write`, `Bash`, `Agent`, `mcp__<srv>__<tool>`)
+/// and lowercase argument keys (`file_path`, `command`, `description`,
+/// `old_string`, `new_string`). Without this translation every agy call falls
+/// back to a generic wrench icon above raw PascalCase JSON, and lazy MCP calls
+/// wrapped in `call_mcp_tool` fail to match `DecisionToolCard` / `FleetToolCard`.
+fn normalize_tool_use(raw_name: &str, raw_input: Value) -> (String, Value) {
+    let obj = raw_input.as_object();
+    let get_str = |keys: &[&str]| -> Option<&str> {
+        let map = obj?;
+        keys.iter()
+            .find_map(|k| map.get(*k).and_then(Value::as_str))
+            .filter(|s| !s.is_empty())
+    };
+    let get_u64 = |keys: &[&str]| -> Option<u64> {
+        let map = obj?;
+        keys.iter().find_map(|k| {
+            map.get(*k).and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+            })
+        })
+    };
+
+    match raw_name {
+        "run_command" => {
+            let mut out = serde_json::Map::new();
+            if let Some(cmd) = get_str(&["CommandLine", "command"]) {
+                out.insert("command".into(), Value::String(cmd.to_string()));
+            }
+            if let Some(desc) = get_str(&["toolSummary", "description"]) {
+                out.insert("description".into(), Value::String(desc.to_string()));
+            }
+            if let Some(cwd) = get_str(&["cwd", "Cwd"]) {
+                out.insert("cwd".into(), Value::String(cwd.to_string()));
+            }
+            if let Some(map) = obj {
+                for (k, v) in map {
+                    if !matches!(
+                        k.as_str(),
+                        "CommandLine" | "command" | "toolSummary" | "description" | "cwd" | "Cwd"
+                    ) && !v.is_null()
+                    {
+                        out.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            ("Bash".to_string(), Value::Object(out))
+        }
+        "read_file" | "view_file" => {
+            let mut out = serde_json::Map::new();
+            if let Some(path) = get_str(&["Path", "path", "file_path"]) {
+                out.insert("file_path".into(), Value::String(path.to_string()));
+            }
+            let start = get_u64(&["StartLine", "start_line", "offset"]);
+            let end = get_u64(&["EndLine", "end_line"]);
+            if let Some(s) = start {
+                out.insert("offset".into(), json!(s));
+            }
+            if let Some(e) = end {
+                if let Some(s) = start.filter(|&s| e >= s) {
+                    out.insert("limit".into(), json!(e - s + 1));
+                } else {
+                    out.insert("end_line".into(), json!(e));
+                }
+            }
+            if let Some(bo) = get_u64(&["ByteOffset", "byte_offset"]) {
+                out.insert("byte_offset".into(), json!(bo));
+            }
+            ("Read".to_string(), Value::Object(out))
+        }
+        "edit_file" | "file_change" => {
+            let mut out = serde_json::Map::new();
+            if let Some(path) = get_str(&["Path", "path", "file_path"]) {
+                out.insert("file_path".into(), Value::String(path.to_string()));
+            }
+            if let Some(map) = obj {
+                if let Some(v) = map.get("Target").or_else(|| map.get("old_string")) {
+                    out.insert("old_string".into(), v.clone());
+                }
+                if let Some(v) = map.get("Replacement").or_else(|| map.get("new_string")) {
+                    out.insert("new_string".into(), v.clone());
+                }
+                if let Some(v) = map.get("instruction").filter(|v| !v.is_null()) {
+                    out.insert("instruction".into(), v.clone());
+                }
+            }
+            ("Edit".to_string(), Value::Object(out))
+        }
+        "write_file" | "write_to_file" => {
+            let mut out = serde_json::Map::new();
+            if let Some(path) = get_str(&["Path", "path", "file_path"]) {
+                out.insert("file_path".into(), Value::String(path.to_string()));
+            }
+            if let Some(map) = obj {
+                if let Some(v) = map.get("Content").or_else(|| map.get("content")) {
+                    out.insert("content".into(), v.clone());
+                }
+                if let Some(v) = map.get("Overwrite").or_else(|| map.get("overwrite")) {
+                    out.insert("overwrite".into(), v.clone());
+                }
+                if let Some(v) = map.get("Append").or_else(|| map.get("append")) {
+                    out.insert("append".into(), v.clone());
+                }
+            }
+            ("Write".to_string(), Value::Object(out))
+        }
+        "call_mcp_tool" | "mcp_tool" => {
+            let server = get_str(&["ServerName", "server"]);
+            let tool = get_str(&["ToolName", "tool"]);
+            match (server, tool) {
+                (Some(srv), Some(t)) => {
+                    let wire_name = if t.starts_with("mcp__") {
+                        t.to_string()
+                    } else {
+                        format!("mcp__{srv}__{t}")
+                    };
+                    let args_val = obj
+                        .and_then(|m| m.get("Arguments").or_else(|| m.get("arguments")))
+                        .cloned();
+                    let unwrapped = match args_val {
+                        Some(Value::Object(m)) => Value::Object(m),
+                        Some(Value::String(s)) => serde_json::from_str::<Value>(&s)
+                            .ok()
+                            .filter(Value::is_object)
+                            .unwrap_or_else(|| json!({ "raw": s })),
+                        Some(Value::Null) | None => json!({}),
+                        Some(other) => json!({ "value": other }),
+                    };
+                    (wire_name, unwrapped)
+                }
+                _ => (raw_name.to_string(), raw_input),
+            }
+        }
+        "manage_task" => {
+            let mut out = serde_json::Map::new();
+            if let Some(act) = get_str(&["Action", "action"]) {
+                out.insert("action".into(), Value::String(act.to_string()));
+            }
+            if let Some(tid) = get_str(&["TaskId", "task_id"]) {
+                out.insert("task_id".into(), Value::String(tid.to_string()));
+            }
+            if let Some(inp) = get_str(&["Input", "input"]) {
+                out.insert("input".into(), Value::String(inp.to_string()));
+            }
+            (raw_name.to_string(), Value::Object(out))
+        }
+        "search_web" => ("WebSearch".to_string(), raw_input),
+        "read_url_content" => ("WebFetch".to_string(), raw_input),
+        "grep_search" => {
+            let mut out = serde_json::Map::new();
+            if let Some(q) = get_str(&["query", "pattern"]) {
+                out.insert("pattern".into(), Value::String(q.to_string()));
+            }
+            if let Some(p) = get_str(&["path", "Path"]) {
+                out.insert("path".into(), Value::String(p.to_string()));
+            }
+            ("Grep".to_string(), Value::Object(out))
+        }
+        "find" => {
+            let mut out = serde_json::Map::new();
+            if let Some(pat) = get_str(&["pattern", "Pattern"]) {
+                out.insert("pattern".into(), Value::String(pat.to_string()));
+            }
+            if let Some(dir) = get_str(&["directory", "path", "Path"]) {
+                out.insert("path".into(), Value::String(dir.to_string()));
+            }
+            ("Glob".to_string(), Value::Object(out))
+        }
+        "invoke_subagent" => {
+            let mut out = serde_json::Map::new();
+            if let Some(role) = get_str(&["Role", "description"]) {
+                out.insert("description".into(), Value::String(role.to_string()));
+            }
+            if let Some(prompt) = get_str(&["Prompt", "prompt"]) {
+                out.insert("prompt".into(), Value::String(prompt.to_string()));
+            }
+            if let Some(ty) = get_str(&["TypeName", "subagent", "subagent_type"]) {
+                out.insert("subagent_type".into(), Value::String(ty.to_string()));
+            }
+            if let Some(model) = get_str(&["Model", "model"]) {
+                out.insert("model".into(), Value::String(model.to_string()));
+            }
+            if let Some(ws) = get_str(&["Workspace", "workspace"]) {
+                out.insert("workspace".into(), Value::String(ws.to_string()));
+            }
+            ("Agent".to_string(), Value::Object(out))
+        }
+        "ask_question" => {
+            let Some(questions) = obj.and_then(|m| m.get("questions")).and_then(Value::as_array)
+            else {
+                return ("AskUserQuestion".to_string(), raw_input);
+            };
+            let mapped: Vec<Value> = questions
+                .iter()
+                .map(|q| {
+                    let Some(qm) = q.as_object() else {
+                        return q.clone();
+                    };
+                    let mut nq = serde_json::Map::new();
+                    if let Some(v) = qm.get("question") {
+                        nq.insert("question".into(), v.clone());
+                    }
+                    if let Some(v) = qm.get("header") {
+                        nq.insert("header".into(), v.clone());
+                    }
+                    if let Some(v) = qm.get("multiSelect").or_else(|| qm.get("is_multi_select")) {
+                        nq.insert("multiSelect".into(), v.clone());
+                    }
+                    if let Some(opts) = qm.get("options").and_then(Value::as_array) {
+                        let mapped_opts: Vec<Value> = opts
+                            .iter()
+                            .map(|o| match o.as_str() {
+                                Some(s) => json!({ "label": s, "description": "" }),
+                                None => o.clone(),
+                            })
+                            .collect();
+                        nq.insert("options".into(), Value::Array(mapped_opts));
+                    }
+                    Value::Object(nq)
+                })
+                .collect();
+            ("AskUserQuestion".to_string(), json!({ "questions": mapped }))
+        }
+        "run_workflow" => {
+            let mut out = serde_json::Map::new();
+            if let Some(desc) = get_str(&["Description", "description"]) {
+                out.insert("description".into(), Value::String(desc.to_string()));
+            }
+            if let Some(script) = get_str(&["Script", "script"]) {
+                out.insert("script".into(), Value::String(script.to_string()));
+            }
+            if let Some(sp) = get_str(&["ScriptPath", "script_path"]) {
+                out.insert("script_path".into(), Value::String(sp.to_string()));
+            }
+            if let Some(cwd) = get_str(&["Cwd", "cwd"]) {
+                out.insert("cwd".into(), Value::String(cwd.to_string()));
+            }
+            if let Some(args) = obj.and_then(|m| m.get("Args").or_else(|| m.get("args"))) {
+                out.insert("args".into(), args.clone());
+            }
+            ("workflow".to_string(), Value::Object(out))
+        }
+        "schedule" => {
+            let mut out = serde_json::Map::new();
+            if let Some(prompt) = get_str(&["Prompt", "prompt"]) {
+                out.insert("prompt".into(), Value::String(prompt.to_string()));
+            }
+            if let Some(cron) = get_str(&["CronExpression", "cron_expression"]) {
+                out.insert("cron_expression".into(), Value::String(cron.to_string()));
+            }
+            if let Some(dur) = get_u64(&["DurationSeconds", "duration_seconds"]) {
+                out.insert("duration_seconds".into(), json!(dur));
+            }
+            if let Some(map) = obj {
+                for (k, v) in map {
+                    if !matches!(
+                        k.as_str(),
+                        "Prompt"
+                            | "prompt"
+                            | "CronExpression"
+                            | "cron_expression"
+                            | "DurationSeconds"
+                            | "duration_seconds"
+                    ) && !v.is_null()
+                    {
+                        out.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            ("schedule_create".to_string(), Value::Object(out))
+        }
+        "read_resource" => {
+            let mut out = serde_json::Map::new();
+            if let Some(srv) = get_str(&["ServerName", "server"]) {
+                out.insert("server".into(), Value::String(srv.to_string()));
+            }
+            if let Some(uri) = get_str(&["Uri", "uri", "url"]) {
+                out.insert("url".into(), Value::String(uri.to_string()));
+            }
+            (raw_name.to_string(), Value::Object(out))
+        }
+        other => (other.to_string(), raw_input),
+    }
 }
 
 // ── gen_metadata (usage) ─────────────────────────────────────────────────────
@@ -1356,7 +1651,8 @@ mod tests {
         assert_eq!(blocks[1]["text"], "Listing.");
         assert_eq!(blocks[2]["type"], "tool_use");
         assert_eq!(blocks[2]["id"], "call-1");
-        assert_eq!(blocks[2]["input"]["CommandLine"], "ls");
+        assert_eq!(blocks[2]["name"], "Bash");
+        assert_eq!(blocks[2]["input"]["command"], "ls");
         let result = &m[2]["message"]["content"][0];
         assert_eq!(result["type"], "tool_result");
         assert_eq!(result["tool_use_id"], "call-1");
@@ -1403,9 +1699,9 @@ mod tests {
         assert!(r["content"].as_str().unwrap().contains("a.txt"), "{r}");
 
         // Without the announcing planner step, the synthetic tool_use carries
-        // the step's own arguments.
+        // the step's own normalized name.
         let alone = decode_steps("c", &[StepRow { idx: 2, status: DONE, payload: run, ..Default::default() }]);
-        assert_eq!(alone[0]["message"]["content"][0]["name"], "run_command");
+        assert_eq!(alone[0]["message"]["content"][0]["name"], "Bash");
     }
 
     #[test]
@@ -1422,7 +1718,7 @@ mod tests {
         let msgs = decode_steps("c", &[StepRow { idx: 5, status: 7, payload: with_err, ..Default::default() }]);
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0]["message"]["content"][0]["type"], "tool_use");
-        assert_eq!(msgs[0]["message"]["content"][0]["name"], "run_command");
+        assert_eq!(msgs[0]["message"]["content"][0]["name"], "Bash");
         assert_eq!(msgs[0]["message"]["content"][0]["input"]["command"], "false");
         let r = &msgs[1]["message"]["content"][0];
         assert_eq!(r["tool_use_id"], "agy:c:step:5:call");
@@ -1641,6 +1937,122 @@ mod tests {
         assert_eq!(r2.len(), 2);
         assert_eq!(r2[0], json!({ "type": "text", "text": "ok" }));
         assert_eq!(r2[1]["source"]["data"], expected_b64);
+    }
+
+    #[test]
+    fn agy_tool_calls_are_canonicalised_and_mcp_unwrapped() {
+        // run_command -> Bash
+        let (name, input) = normalize_tool_use(
+            "run_command",
+            json!({ "CommandLine": "git status", "toolSummary": "Git status check", "WaitMsBeforeAsync": 5000 }),
+        );
+        assert_eq!(name, "Bash");
+        assert_eq!(input["command"], "git status");
+        assert_eq!(input["description"], "Git status check");
+        assert!(input.get("CommandLine").is_none());
+
+        // read_file -> Read
+        let (name, input) = normalize_tool_use(
+            "read_file",
+            json!({ "Path": "/ws/foo.rs", "StartLine": 10, "EndLine": 59 }),
+        );
+        assert_eq!(name, "Read");
+        assert_eq!(input["file_path"], "/ws/foo.rs");
+        assert_eq!(input["offset"], 10);
+        assert_eq!(input["limit"], 50);
+
+        // edit_file -> Edit
+        let (name, input) = normalize_tool_use(
+            "edit_file",
+            json!({ "Path": "/ws/foo.rs", "Target": "old", "Replacement": "new" }),
+        );
+        assert_eq!(name, "Edit");
+        assert_eq!(input["file_path"], "/ws/foo.rs");
+        assert_eq!(input["old_string"], "old");
+        assert_eq!(input["new_string"], "new");
+
+        // write_file -> Write
+        let (name, input) = normalize_tool_use(
+            "write_file",
+            json!({ "Path": "/ws/bar.rs", "Content": "fn main() {}", "Overwrite": true }),
+        );
+        assert_eq!(name, "Write");
+        assert_eq!(input["file_path"], "/ws/bar.rs");
+        assert_eq!(input["content"], "fn main() {}");
+        assert_eq!(input["overwrite"], true);
+
+        // call_mcp_tool -> mcp__<server>__<tool> with unwrapped Arguments
+        let (name, input) = normalize_tool_use(
+            "call_mcp_tool",
+            json!({
+                "ServerName": "fleet",
+                "ToolName": "fleet__ask",
+                "Arguments": { "questions": [{ "header": "模型", "question": "q" }] }
+            }),
+        );
+        assert_eq!(name, "mcp__fleet__fleet__ask");
+        assert_eq!(input["questions"][0]["header"], "模型");
+
+        // call_mcp_tool with JSON-encoded string Arguments
+        let (name, input) = normalize_tool_use(
+            "call_mcp_tool",
+            json!({
+                "ServerName": "fleet",
+                "ToolName": "fleet__plan",
+                "Arguments": r#"{"action":"list"}"#
+            }),
+        );
+        assert_eq!(name, "mcp__fleet__fleet__plan");
+        assert_eq!(input["action"], "list");
+
+        // incomplete call_mcp_tool stays honest
+        let (name, input) = normalize_tool_use("call_mcp_tool", json!({ "Arguments": {} }));
+        assert_eq!(name, "call_mcp_tool");
+        assert!(input.get("Arguments").is_some());
+
+        // manage_task
+        let (name, input) = normalize_tool_use(
+            "manage_task",
+            json!({ "Action": "status", "TaskId": "t-1" }),
+        );
+        assert_eq!(name, "manage_task");
+        assert_eq!(input["action"], "status");
+        assert_eq!(input["task_id"], "t-1");
+
+        // invoke_subagent -> Agent
+        let (name, input) = normalize_tool_use(
+            "invoke_subagent",
+            json!({ "TypeName": "research", "Role": "Codebase Researcher", "Prompt": "check x" }),
+        );
+        assert_eq!(name, "Agent");
+        assert_eq!(input["description"], "Codebase Researcher");
+        assert_eq!(input["prompt"], "check x");
+        assert_eq!(input["subagent_type"], "research");
+
+        // ask_question -> AskUserQuestion
+        let (name, input) = normalize_tool_use(
+            "ask_question",
+            json!({ "questions": [{ "question": "Pick one", "is_multi_select": true, "options": ["A", "B"] }] }),
+        );
+        assert_eq!(name, "AskUserQuestion");
+        assert_eq!(input["questions"][0]["multiSelect"], true);
+        assert_eq!(input["questions"][0]["options"][0]["label"], "A");
+
+        // search_web, run_workflow, schedule, read_resource, legacy grep_search/find/read_url_content
+        assert_eq!(normalize_tool_use("search_web", json!({ "query": "rust" })).0, "WebSearch");
+        assert_eq!(normalize_tool_use("run_workflow", json!({ "Description": "fan out" })).0, "workflow");
+        assert_eq!(normalize_tool_use("schedule", json!({ "Prompt": "ping", "DurationSeconds": 60 })).0, "schedule_create");
+        let (name, input) = normalize_tool_use("read_resource", json!({ "ServerName": "s", "Uri": "file:///a" }));
+        assert_eq!(name, "read_resource");
+        assert_eq!(input["url"], "file:///a");
+        assert_eq!(normalize_tool_use("grep_search", json!({ "query": "foo", "path": "src" })).0, "Grep");
+        assert_eq!(normalize_tool_use("find", json!({ "pattern": "*.rs", "directory": "src" })).0, "Glob");
+        assert_eq!(normalize_tool_use("read_url_content", json!({ "url": "https://x" })).0, "WebFetch");
+
+        // unmapped tool passes through untouched
+        let (name, input) = normalize_tool_use("swarm", json!({ "action": "status" }));
+        assert_eq!(name, "swarm");
+        assert_eq!(input["action"], "status");
     }
 
     #[test]
