@@ -68,16 +68,18 @@ pub struct GenerateImageResult {
 
 /// Where one handle's images live.
 ///
-/// Two stores behind one lookup, routed on the handle's shape:
+/// Three stores behind one lookup, routed on the handle's shape:
 ///
 /// - `img-<uuid>` — minted by [`crate::image_api::new_handle`] for a native
 ///   Images API call, stored under Fleet's own directory.
+/// - `agy-<conversation_id>` — produced by [`crate::agy_image`], stored in
+///   `<agy_home>/brain/<conversation_id>`.
 /// - anything else — a Codex thread id, stored where the built-in `image_gen`
 ///   tool put it: `$CODEX_HOME/generated_images/<thread_id>`.
 ///
 /// Routing here rather than at each call site is what lets the desktop's
 /// `fleet-genimage://` protocol, both `fleet serve` routes and the thumbnail
-/// strip serve pictures from either era without knowing which is which.
+/// strip serve pictures from any backend without knowing which is which.
 pub fn thread_images_dir(thread_id: &str) -> Option<PathBuf> {
     let thread_id = thread_id.trim();
     if thread_id.is_empty() {
@@ -85,6 +87,9 @@ pub fn thread_images_dir(thread_id: &str) -> Option<PathBuf> {
     }
     if crate::image_api::is_native_handle(thread_id) {
         return crate::image_api::handle_dir(thread_id);
+    }
+    if crate::agy_image::is_agy_handle(thread_id) {
+        return crate::agy_image::handle_dir(thread_id);
     }
     crate::codex_launch::codex_home().map(|h| h.join("generated_images").join(thread_id))
 }
@@ -95,7 +100,7 @@ pub fn thread_images_dir(thread_id: &str) -> Option<PathBuf> {
 /// several variants writes them within the same second, which makes mtime a
 /// coin flip; size is at least stable across reads. Non-image files (the skill
 /// leaves none today, but it is not a promise) are skipped.
-fn collect_images_in(dir: &Path) -> Vec<GeneratedImage> {
+pub(crate) fn collect_images_in(dir: &Path) -> Vec<GeneratedImage> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -141,7 +146,7 @@ pub fn list_thread_images(id: &str) -> Vec<GeneratedImage> {
     let mut out = thread_images_dir(id)
         .map(|d| collect_images_in(&d))
         .unwrap_or_default();
-    if !crate::image_api::is_native_handle(id) {
+    if !crate::image_api::is_native_handle(id) && !crate::agy_image::is_agy_handle(id) {
         out.extend(crate::image_api::images_owned_by_session(id));
     }
     out.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
@@ -953,6 +958,18 @@ mod tests {
     fn thread_images_dir_rejects_blank_id() {
         assert!(thread_images_dir("").is_none());
         assert!(thread_images_dir("   ").is_none());
+    }
+
+    #[test]
+    fn thread_images_dir_routes_agy_handles_to_agy_brain() {
+        let dir = thread_images_dir("agy-conv-123")
+            .expect("agy home resolvable in test env");
+        let s = dir.to_string_lossy();
+        assert!(s.contains("antigravity-cli"), "got {s}");
+        assert!(
+            s.ends_with("brain/conv-123") || s.ends_with("brain\\conv-123"),
+            "must land under agy brain/<conv_id>, got {s}"
+        );
     }
 
     #[test]

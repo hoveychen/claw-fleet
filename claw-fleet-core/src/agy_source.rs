@@ -1557,6 +1557,15 @@ fn key_of(path: &str) -> &str {
     path.strip_prefix(URI_PREFIX).unwrap_or(path)
 }
 
+/// Drop conversations Fleet created internally (e.g. `agy_image` turns) so they
+/// do not pollute the regular `agy` session list.
+fn drop_internal_conversations(sessions: Vec<SessionInfo>) -> Vec<SessionInfo> {
+    sessions
+        .into_iter()
+        .filter(|s| !crate::agy_image::is_internal_conversation(&s.id))
+        .collect()
+}
+
 impl AgentSource for AgySource {
     fn name(&self) -> &'static str {
         SOURCE_NAME
@@ -1588,12 +1597,12 @@ impl AgentSource for AgySource {
             None => Vec::new(),
         };
         let conversations = home.map(|h| h.join("conversations"));
-        build_sessions(
+        drop_internal_conversations(build_sessions(
             &summaries,
             conversations.as_deref(),
             &runs,
             crate::session::is_process_alive,
-        )
+        ))
     }
 
     fn get_messages(&self, path: &str) -> Result<Vec<Value>, String> {
@@ -1818,6 +1827,7 @@ mod tests {
 
     #[test]
     fn launch_env_pins_home_and_augments_path() {
+        let _lock = crate::paths::fleet_home_lock();
         let mut cmd = std::process::Command::new("/bin/sh");
         cmd.arg("-c").arg("printf '%s\n%s' \"$HOME\" \"$PATH\"");
         cmd.env("HOME", "/tmp/polluted-home");
@@ -2356,5 +2366,36 @@ mod tests {
 
         // 6. Unknown session returns None.
         assert!(probe_session_in("no-such-conv", Some(&runs_dir), Some(&agy_home), &|_| false).is_none());
+    }
+
+    #[test]
+    fn internal_image_conversations_are_dropped_from_session_list() {
+        let home = crate::paths::fleet_home_guard_with(|| {
+            let dir = std::env::temp_dir().join(format!(
+                "fleet-agy-src-filter-{}-{}",
+                std::process::id(),
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        });
+        let rows = vec![
+            SummaryRow {
+                conversation_id: "conv-keep".into(),
+                title: "real session".into(),
+                ..Default::default()
+            },
+            SummaryRow {
+                conversation_id: "conv-img".into(),
+                title: "internal image turn".into(),
+                ..Default::default()
+            },
+        ];
+        crate::agy_image::mark_internal_conversation("conv-img");
+        let built = build_sessions(&rows, None, &[], |_| false);
+        let filtered = drop_internal_conversations(built);
+        let ids: Vec<&str> = filtered.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["conv-keep"]);
+        let _ = std::fs::remove_dir_all(home.home());
     }
 }
