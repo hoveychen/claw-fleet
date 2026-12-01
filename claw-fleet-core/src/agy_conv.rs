@@ -27,11 +27,14 @@
 //!   reading tokscale's current Antigravity parser uses). The self-check is
 //!   symmetric in `#9`/`#10`, so it is unaffected.
 //!
-//! **None of this has been exercised against a real, non-empty agy
-//! conversation**: the only account available while writing it is refused by
-//! agy's region eligibility check, so every local conversation has zero steps.
-//! The tests build fixtures from the descriptor, not from captured data. Treat
-//! a mismatch on a real database as a schema drift, not a Fleet bug in disguise.
+//! First written without any real conversation to check against (the account
+//! then available was refused by agy's region check). On 2026-12-01 it was
+//! checked against a real agy 1.5.12 conversation (30 steps, 10 gen rows):
+//! usage rows pass the `#3 == #9 + #10` self-check and decode as written, user
+//! input / planner thinking / tool calls decode as written, and the generic
+//! tool step (#140) layout — which most tools use — was read off that data.
+//! The test fixtures are still built by hand, not captured. Treat a mismatch on
+//! a real database as a schema drift, not a Fleet bug in disguise.
 //!
 //! # Reading discipline
 //!
@@ -506,11 +509,23 @@ fn tool_step(step: &[u8]) -> Option<ToolStep> {
                 .unwrap_or_default(),
         });
     }
-    if msg(step, f::GENERIC).is_some() {
+    if let Some(m) = msg(step, f::GENERIC) {
+        // Layout read off real agy 1.5.12 conversations (run_command,
+        // read_file, …): `#1` repeats `{1: arg name, 2: arg value}`, `#2.#1` is
+        // the tool output as agy showed it to the model.
+        let mut input = serde_json::Map::new();
+        for kv in msgs(m, 1) {
+            if let Some(k) = text(kv, 1) {
+                let v = msg(kv, 2)
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                    .unwrap_or("");
+                input.insert(k.to_string(), Value::String(v.to_string()));
+            }
+        }
         return Some(ToolStep {
             name: "generic",
-            input: json!({}),
-            output: String::new(),
+            input: Value::Object(input),
+            output: msg(m, 2).and_then(|r| text(r, 1)).unwrap_or("").to_string(),
         });
     }
     if msg(step, f::ASK_QUESTION).is_some() {
@@ -1116,6 +1131,48 @@ mod tests {
         assert!(result["content"].as_str().unwrap().contains("[exit code 0]"));
         assert_eq!(result["is_error"], false);
         assert_eq!(m[3]["message"]["content"][0]["text"], "Two files.");
+    }
+
+    /// agy 1.5.12 runs most tools (run_command, read_file, …) as a generic
+    /// step (#140); this mirrors the layout of a captured run_command step.
+    #[test]
+    fn generic_tool_steps_carry_their_arguments_and_output() {
+        let kv = |k: &str, v: &str| lf(1, &cat(&[sf(1, k), sf(2, v)]));
+        let body = cat(&[
+            kv("CommandLine", "ls -la"),
+            kv("WaitMsBeforeAsync", "5000"),
+            lf(
+                2,
+                &cat(&[
+                    sf(1, "Command exited with code 0.\n\nCommand output:\na.txt\n"),
+                    lf(3, &cat(&[sf(5, "Ran"), sf(6, "terminal")])),
+                ]),
+            ),
+        ]);
+        let planner = step(
+            DONE,
+            1_795_000_001_000,
+            20,
+            &lf(7, &tool_call("call_1", "run_command", r#"{"CommandLine":"ls -la"}"#)),
+            &[],
+        );
+        let run = step(DONE, 1_795_000_002_000, 140, &body, &lf(4, &tool_call("call_1", "run_command", "{}")));
+        let msgs = decode_steps(
+            "c",
+            &[
+                StepRow { idx: 1, status: DONE, payload: planner, ..Default::default() },
+                StepRow { idx: 2, status: DONE, payload: run.clone(), ..Default::default() },
+            ],
+        );
+        assert_eq!(msgs.len(), 2, "{msgs:#?}");
+        let r = &msgs[1]["message"]["content"][0];
+        assert_eq!(r["tool_use_id"], "call_1");
+        assert!(r["content"].as_str().unwrap().contains("a.txt"), "{r}");
+
+        // Without the announcing planner step, the synthetic tool_use carries
+        // the step's own arguments.
+        let alone = decode_steps("c", &[StepRow { idx: 2, status: DONE, payload: run, ..Default::default() }]);
+        assert_eq!(alone[0]["message"]["content"][0]["name"], "run_command");
     }
 
     #[test]

@@ -22,8 +22,10 @@
 //!   answering with a `result` whose `conversation_id` is empty — still gets a
 //!   session row (`agy-run-<run_id>`) that carries the raw error.
 //!
-//! Out of scope: auto-resume and rate-limit handling (agy exposes no quota
-//! surface Fleet can read).
+//! - **Quota, credits and account** from agy's `/usage` and `/credits` print-mode
+//!   commands, in [`crate::agy_usage`].
+//!
+//! Out of scope: auto-resume and rate-limit handling.
 
 use std::collections::HashMap;
 use std::io::{BufRead as _, Write as _};
@@ -1255,6 +1257,16 @@ impl AgentSource for AgySource {
 
     fn resolve_file_path(&self, _path: &str) -> Option<PathBuf> {
         None
+    }
+
+    /// Quota windows, G1 credits and the signed-in account, from agy's own
+    /// `/usage` and `/credits` commands — see [`crate::agy_usage`].
+    fn fetch_usage(&self) -> Result<Value, String> {
+        serde_json::to_value(crate::agy_usage::summary()?).map_err(|e| e.to_string())
+    }
+
+    fn usage_summary(&self) -> Option<crate::ui_types::SourceUsageSummary> {
+        crate::agy_usage::summary().ok()
     }
 
     fn kill_pid(&self, pid: u32) -> Result<(), String> {

@@ -996,6 +996,19 @@ async function handleIPC(
     case "get_source_usage": {
       const source = args.source as string;
       if (source === "codex") return MOCK_CODEX_USAGE;
+      if (source === "agy")
+        return {
+          source: "agy",
+          plan: null,
+          email: "dev@example.com",
+          bars: [
+            { label: "Gemini · 7d", utilization: 0.31, resetsAt: new Date(Date.now() + 6 * 86400_000).toISOString() },
+            { label: "Gemini · 5h", utilization: 0.72, resetsAt: new Date(Date.now() + 3 * 3600_000).toISOString() },
+            { label: "Claude/GPT · 7d", utilization: 0, resetsAt: null },
+            { label: "Claude/GPT · 5h", utilization: 0, resetsAt: null },
+          ],
+          balances: [{ label: "G1 credits", amount: 0, currency: null }],
+        };
       return null;
     }
     case "list_loops":

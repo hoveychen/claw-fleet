@@ -101,7 +101,26 @@ export interface DshUsageItem {
   balances: DshProviderBalance[];
 }
 
-export type UsageSourceKey = "claude" | "codex" | "dsh";
+/** One quota window of `get_source_usage { source: "agy" }`. */
+export interface AgyUsageBar {
+  label: string;
+  /** 0–1 share of the window already used. */
+  utilization: number;
+  /** ISO time; null for a window nothing has been charged to yet. */
+  resetsAt: string | null;
+}
+
+/** `get_source_usage { source: "agy" }` — core's `SourceUsageSummary`, read
+ *  from agy's own `/usage` and `/credits` commands. */
+export interface AgyUsageItem {
+  source: string;
+  plan: string | null;
+  bars: AgyUsageBar[];
+  balances?: { label: string; amount: number; currency: string | null }[];
+  email: string | null;
+}
+
+export type UsageSourceKey = "claude" | "codex" | "dsh" | "agy";
 
 export interface SourceState<T> {
   data: T | null;
@@ -115,6 +134,7 @@ interface UsageStoreState {
   claude: SourceState<AccountInfoData>;
   codex: SourceState<CodexUsageItem>;
   dsh: SourceState<DshUsageItem>;
+  agy: SourceState<AgyUsageItem>;
   load: (source: UsageSourceKey) => Promise<void>;
   setAutoRefresh: (source: UsageSourceKey, enabled: boolean) => void;
 }
@@ -155,12 +175,14 @@ const timers: Record<UsageSourceKey, ReturnType<typeof setInterval> | null> = {
   claude: null,
   codex: null,
   dsh: null,
+  agy: null,
 };
 
 const inflight: Record<UsageSourceKey, Promise<void> | null> = {
   claude: null,
   codex: null,
   dsh: null,
+  agy: null,
 };
 
 async function fetchOne(source: UsageSourceKey): Promise<unknown> {
@@ -189,6 +211,7 @@ export const useUsageStore = create<UsageStoreState>((set, get) => ({
   claude: initialSource<AccountInfoData>("claude"),
   codex: initialSource<CodexUsageItem>("codex"),
   dsh: initialSource<DshUsageItem>("dsh"),
+  agy: initialSource<AgyUsageItem>("agy"),
 
   load: (source) => {
     if (inflight[source]) return inflight[source]!;
@@ -246,7 +269,7 @@ export const useUsageStore = create<UsageStoreState>((set, get) => ({
 // Respects the per-source toggle persisted in storage.ts (defaults to on).
 // Claude is special-cased: its cadence is always on and adapts to
 // usage_source (foxy=10s / anthropic=5m) — see armClaudeTimer.
-const SOURCES: UsageSourceKey[] = ["claude", "codex", "dsh"];
+const SOURCES: UsageSourceKey[] = ["claude", "codex", "dsh", "agy"];
 for (const src of SOURCES) {
   const store = useUsageStore.getState();
   store.load(src);
