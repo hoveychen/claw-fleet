@@ -47,6 +47,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, UNIX_EPOCH};
 
+use base64::Engine as _;
 use serde_json::{json, Value};
 
 // ── protobuf wire reader (ported from agent-walker) ──────────────────────────
@@ -237,6 +238,30 @@ mod f {
 
     // CortexTrajectoryMetadata
     pub const TRAJ_CREATED_AT: u64 = 2;
+
+    // Image / media fields on steps (agy 1.5.12 embedded descriptors)
+    // CortexStepUserInput
+    pub const USER_IMAGES: u64 = 5; // repeated exa.codeium_common_pb.ImageData
+    pub const USER_MEDIA: u64 = 9; // repeated exa.codeium_common_pb.Media
+    // CortexStepViewFile
+    pub const VIEW_BINARY_DATA: u64 = 14; // optional exa.codeium_common_pb.ImageData
+    pub const VIEW_MEDIA_DATA: u64 = 15; // optional exa.codeium_common_pb.Media
+    // CortexStepMcpTool
+    pub const MCP_IMAGES: u64 = 5; // repeated exa.codeium_common_pb.ImageData
+    pub const MCP_MEDIA: u64 = 6; // repeated exa.codeium_common_pb.Media
+    // GenericStepResult (CortexStepGeneric.#2)
+    pub const GENERIC_RESULT_MEDIA: u64 = 4; // repeated exa.codeium_common_pb.Media
+
+    // exa.codeium_common_pb.ImageData
+    pub const IMAGE_BASE64: u64 = 1;
+    pub const IMAGE_MIME: u64 = 2;
+    pub const IMAGE_URI: u64 = 4;
+
+    // exa.codeium_common_pb.Media
+    pub const MEDIA_MIME: u64 = 1;
+    pub const MEDIA_INLINE_DATA: u64 = 2;
+    pub const MEDIA_URI: u64 = 5;
+    pub const MEDIA_THUMBNAIL: u64 = 6;
 }
 
 /// CortexStepStatus values for a step that is still being produced. Such a
@@ -254,6 +279,9 @@ const STATUS_CANCELED: u64 = 6;
 
 /// Tool output kept per tool_result, in chars. Transport trims further.
 const TOOL_OUTPUT_CAP: usize = 50_000;
+
+/// Max raw bytes decoded into a single base64 image block (8 MiB).
+const IMAGE_BYTES_CAP: usize = 8 * 1024 * 1024;
 
 // ── opening ──────────────────────────────────────────────────────────────────
 
@@ -370,11 +398,137 @@ fn error_details_text(err: &[u8]) -> Option<String> {
 }
 
 /// A tool step: its display name, the arguments shown when agy's own tool call
-/// record is missing, and the output text.
+/// record is missing, the output text, and any decoded image blocks.
 struct ToolStep {
     name: &'static str,
     input: Value,
     output: String,
+    images: Vec<Value>,
+}
+
+fn is_image_mime(mime: &str) -> bool {
+    mime.trim().to_ascii_lowercase().starts_with("image/")
+}
+
+fn local_path_from_uri(uri: &str) -> Option<&Path> {
+    let trimmed = uri.trim();
+    if let Some(rest) = trimmed.strip_prefix("file://") {
+        let path = rest.strip_prefix("localhost").unwrap_or(rest);
+        if path.starts_with('/') {
+            return Some(Path::new(path));
+        }
+        return None;
+    }
+    if trimmed.starts_with('/') {
+        return Some(Path::new(trimmed));
+    }
+    None
+}
+
+fn infer_image_mime_from_uri(uri: &str) -> Option<&'static str> {
+    let path = local_path_from_uri(uri)?;
+    let mime = crate::wiki::mime_for_path(path);
+    mime.starts_with("image/").then_some(mime)
+}
+
+fn read_local_image_base64(uri: &str) -> Option<String> {
+    let path = local_path_from_uri(uri)?;
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > IMAGE_BYTES_CAP as u64 {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.is_empty() || bytes.len() > IMAGE_BYTES_CAP {
+        return None;
+    }
+    Some(base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+fn image_block(media_type: &str, data: String) -> Value {
+    json!({
+        "type": "image",
+        "source": {
+            "type": "base64",
+            "media_type": media_type,
+            "data": data,
+        },
+    })
+}
+
+/// Decode an `exa.codeium_common_pb.Media` message into a Claude-shaped
+/// `{ type: "image", source: { type: "base64", ... } }` block when it carries
+/// an image. Non-image media (PDF, audio, video) returns `None`.
+fn decode_media_image(m: &[u8]) -> Option<Value> {
+    let mime = text(m, f::MEDIA_MIME);
+    let uri = text(m, f::MEDIA_URI);
+    let media_type = match mime {
+        Some(mt) if is_image_mime(mt) => mt.trim(),
+        Some(_) => return None,
+        None => uri.and_then(infer_image_mime_from_uri)?,
+    };
+    let encode_raw = |field: u64| -> Option<String> {
+        let bytes = msg(m, field)?;
+        if bytes.is_empty() || bytes.len() > IMAGE_BYTES_CAP {
+            return None;
+        }
+        Some(base64::engine::general_purpose::STANDARD.encode(bytes))
+    };
+    let data = encode_raw(f::MEDIA_INLINE_DATA)
+        .or_else(|| encode_raw(f::MEDIA_THUMBNAIL))
+        .or_else(|| uri.and_then(read_local_image_base64))?;
+    Some(image_block(media_type, data))
+}
+
+/// Decode an `exa.codeium_common_pb.ImageData` message into a Claude-shaped
+/// image block.
+fn decode_image_data(m: &[u8]) -> Option<Value> {
+    let mime = text(m, f::IMAGE_MIME);
+    let uri = text(m, f::IMAGE_URI);
+    let raw_b64 = text(m, f::IMAGE_BASE64);
+    let media_type = match mime {
+        Some(mt) if is_image_mime(mt) => mt.trim(),
+        Some(_) => return None,
+        None => uri
+            .and_then(infer_image_mime_from_uri)
+            .or_else(|| raw_b64.map(|_| "image/png"))?,
+    };
+    let max_b64_len = (IMAGE_BYTES_CAP / 3 + 1) * 4;
+    let data = raw_b64
+        .map(|s| {
+            let trimmed = s.trim();
+            if let Some(rest) = trimmed.strip_prefix("data:") {
+                rest.split_once(";base64,").map(|(_, b)| b).unwrap_or(trimmed)
+            } else {
+                trimmed
+            }
+        })
+        .filter(|s| !s.is_empty() && s.len() <= max_b64_len)
+        .map(str::to_string)
+        .or_else(|| uri.and_then(read_local_image_base64))?;
+    Some(image_block(media_type, data))
+}
+
+fn collect_step_images(
+    buf: &[u8],
+    image_data_field: Option<u64>,
+    media_field: Option<u64>,
+) -> Vec<Value> {
+    let mut out = Vec::new();
+    if let Some(field) = image_data_field {
+        for item in msgs(buf, field) {
+            if let Some(b) = decode_image_data(item) {
+                out.push(b);
+            }
+        }
+    }
+    if let Some(field) = media_field {
+        for item in msgs(buf, field) {
+            if let Some(b) = decode_media_image(item) {
+                out.push(b);
+            }
+        }
+    }
+    out
 }
 
 fn join_nonempty(parts: &[Option<&str>]) -> String {
@@ -401,6 +555,7 @@ fn tool_step(step: &[u8]) -> Option<ToolStep> {
             name: "run_command",
             input: json!({ "command": text(m, 23).unwrap_or(""), "cwd": text(m, 2) }),
             output,
+            images: Vec::new(),
         });
     }
     if let Some(m) = msg(step, f::COMMAND_STATUS) {
@@ -414,6 +569,7 @@ fn tool_step(step: &[u8]) -> Option<ToolStep> {
             name: "command_status",
             input: json!({ "command_id": text(m, 1) }),
             output,
+            images: Vec::new(),
         });
     }
     if let Some(m) = msg(step, f::VIEW_FILE) {
@@ -421,6 +577,7 @@ fn tool_step(step: &[u8]) -> Option<ToolStep> {
             name: "view_file",
             input: json!({ "path": text(m, 1), "start_line": varint(m, 2), "end_line": varint(m, 3) }),
             output: text(m, 4).or_else(|| text(m, 9)).unwrap_or("").to_string(),
+            images: collect_step_images(m, Some(f::VIEW_BINARY_DATA), Some(f::VIEW_MEDIA_DATA)),
         });
     }
     if let Some(m) = msg(step, f::WRITE_TO_FILE) {
@@ -432,6 +589,7 @@ fn tool_step(step: &[u8]) -> Option<ToolStep> {
             name: "write_to_file",
             input: json!({ "path": text(m, 1), "content": code.join("\n") }),
             output: if varint(m, 4) == Some(1) { "file created" } else { "file written" }.to_string(),
+            images: Vec::new(),
         });
     }
     if let Some(m) = msg(step, f::FILE_CHANGE) {
@@ -439,6 +597,7 @@ fn tool_step(step: &[u8]) -> Option<ToolStep> {
             name: "file_change",
             input: json!({ "path": text(m, 1), "instruction": text(m, 5) }),
             output: String::new(),
+            images: Vec::new(),
         });
     }
     if let Some(m) = msg(step, f::GREP_SEARCH) {
@@ -446,6 +605,7 @@ fn tool_step(step: &[u8]) -> Option<ToolStep> {
             name: "grep_search",
             input: json!({ "query": text(m, 1), "path": text(m, 11) }),
             output: text(m, 3).or_else(|| text(m, 5)).unwrap_or("").to_string(),
+            images: Vec::new(),
         });
     }
     if let Some(m) = msg(step, f::FIND) {
@@ -457,6 +617,7 @@ fn tool_step(step: &[u8]) -> Option<ToolStep> {
                 .or_else(|| text(m, 8))
                 .unwrap_or("")
                 .to_string(),
+            images: Vec::new(),
         });
     }
     if let Some(m) = msg(step, f::LIST_DIRECTORY) {
@@ -468,6 +629,7 @@ fn tool_step(step: &[u8]) -> Option<ToolStep> {
             name: "list_directory",
             input: json!({ "path": text(m, 1) }),
             output: children.join("\n"),
+            images: Vec::new(),
         });
     }
     if let Some(m) = msg(step, f::SEARCH_WEB) {
@@ -475,6 +637,7 @@ fn tool_step(step: &[u8]) -> Option<ToolStep> {
             name: "search_web",
             input: json!({ "query": text(m, 1), "domain": text(m, 3) }),
             output: text(m, 5).unwrap_or("").to_string(),
+            images: Vec::new(),
         });
     }
     if let Some(m) = msg(step, f::READ_URL_CONTENT) {
@@ -482,6 +645,7 @@ fn tool_step(step: &[u8]) -> Option<ToolStep> {
             name: "read_url_content",
             input: json!({ "url": text(m, 1) }),
             output: text(m, 3).unwrap_or("").to_string(),
+            images: Vec::new(),
         });
     }
     if let Some(m) = msg(step, f::MCP_TOOL) {
@@ -498,6 +662,7 @@ fn tool_step(step: &[u8]) -> Option<ToolStep> {
                 "arguments": args,
             }),
             output: text(m, 3).or_else(|| text(m, 8)).unwrap_or("").to_string(),
+            images: collect_step_images(m, Some(f::MCP_IMAGES), Some(f::MCP_MEDIA)),
         });
     }
     if let Some(m) = msg(step, f::INVOKE_SUBAGENT) {
@@ -507,12 +672,14 @@ fn tool_step(step: &[u8]) -> Option<ToolStep> {
             output: text(m, 5)
                 .map(|c| format!("subagent conversation {c}"))
                 .unwrap_or_default(),
+            images: Vec::new(),
         });
     }
     if let Some(m) = msg(step, f::GENERIC) {
         // Layout read off real agy 1.5.12 conversations (run_command,
         // read_file, …): `#1` repeats `{1: arg name, 2: arg value}`, `#2.#1` is
-        // the tool output as agy showed it to the model.
+        // the tool output as agy showed it to the model, and `#2.#4` repeats
+        // attached `Media` (e.g. images read by `read_file`).
         let mut input = serde_json::Map::new();
         for kv in msgs(m, 1) {
             if let Some(k) = text(kv, 1) {
@@ -522,10 +689,14 @@ fn tool_step(step: &[u8]) -> Option<ToolStep> {
                 input.insert(k.to_string(), Value::String(v.to_string()));
             }
         }
+        let result = msg(m, 2);
         return Some(ToolStep {
             name: "generic",
             input: Value::Object(input),
-            output: msg(m, 2).and_then(|r| text(r, 1)).unwrap_or("").to_string(),
+            output: result.and_then(|r| text(r, 1)).unwrap_or("").to_string(),
+            images: result
+                .map(|r| collect_step_images(r, None, Some(f::GENERIC_RESULT_MEDIA)))
+                .unwrap_or_default(),
         });
     }
     if msg(step, f::ASK_QUESTION).is_some() {
@@ -533,6 +704,7 @@ fn tool_step(step: &[u8]) -> Option<ToolStep> {
             name: "ask_question",
             input: json!({}),
             output: String::new(),
+            images: Vec::new(),
         });
     }
     None
@@ -581,12 +753,28 @@ pub fn decode_steps(conv: &str, steps: &[StepRow]) -> Vec<Value> {
         let base = format!("agy:{conv}:step:{}", row.idx);
 
         if let Some(m) = msg(step, f::USER_INPUT) {
-            if let Some(t) = user_text(m) {
+            let text_opt = user_text(m);
+            let images = collect_step_images(m, Some(f::USER_IMAGES), Some(f::USER_MEDIA));
+            if images.is_empty() {
+                if let Some(t) = text_opt {
+                    out.push(json!({
+                        "type": "user",
+                        "uuid": base,
+                        "timestamp": ts,
+                        "message": { "role": "user", "content": t },
+                    }));
+                }
+            } else {
+                let mut blocks = Vec::with_capacity(images.len() + usize::from(text_opt.is_some()));
+                if let Some(t) = text_opt {
+                    blocks.push(json!({ "type": "text", "text": t }));
+                }
+                blocks.extend(images);
                 out.push(json!({
                     "type": "user",
                     "uuid": base,
                     "timestamp": ts,
-                    "message": { "role": "user", "content": t },
+                    "message": { "role": "user", "content": blocks },
                 }));
             }
             continue;
@@ -639,6 +827,16 @@ pub fn decode_steps(conv: &str, steps: &[StepRow]) -> Vec<Value> {
             } else if status == STATUS_CANCELED && output.is_empty() {
                 output = "canceled".to_string();
             }
+            let tool_content = if tool.images.is_empty() {
+                Value::String(cap(&output))
+            } else {
+                let mut blocks = Vec::with_capacity(tool.images.len() + 1);
+                if !output.is_empty() {
+                    blocks.push(json!({ "type": "text", "text": cap(&output) }));
+                }
+                blocks.extend(tool.images);
+                Value::Array(blocks)
+            };
             out.push(json!({
                 "type": "user",
                 "uuid": base,
@@ -648,7 +846,7 @@ pub fn decode_steps(conv: &str, steps: &[StepRow]) -> Vec<Value> {
                     "content": [{
                         "type": "tool_result",
                         "tool_use_id": id,
-                        "content": cap(&output),
+                        "content": tool_content,
                         "is_error": failed,
                     }],
                 },
@@ -1337,6 +1535,112 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("[exit code -1]"));
+    }
+
+    #[test]
+    fn user_input_decodes_media_and_image_data_blocks() {
+        let png_bytes: &[u8] = &[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+        let expected_b64 = base64::engine::general_purpose::STANDARD.encode(png_bytes);
+
+        let img_data = cat(&[
+            sf(f::IMAGE_BASE64, &format!("data:image/jpeg;base64,{expected_b64}")),
+            sf(f::IMAGE_MIME, "image/jpeg"),
+        ]);
+        let media_png = cat(&[sf(f::MEDIA_MIME, "image/png"), lf(f::MEDIA_INLINE_DATA, png_bytes)]);
+        let media_pdf = cat(&[sf(f::MEDIA_MIME, "application/pdf"), lf(f::MEDIA_INLINE_DATA, b"%PDF")]);
+
+        // Text + ImageData + image Media + non-image Media (ignored).
+        let with_text = cat(&[
+            sf(1, "look at this"),
+            lf(f::USER_IMAGES, &img_data),
+            lf(f::USER_MEDIA, &media_png),
+            lf(f::USER_MEDIA, &media_pdf),
+        ]);
+        // Image-only user input (no text).
+        let image_only = cat(&[lf(f::USER_MEDIA, &media_png)]);
+
+        let rows = vec![
+            StepRow { idx: 0, payload: step(DONE, 1, f::USER_INPUT, &with_text, &[]), ..Default::default() },
+            StepRow { idx: 1, payload: step(DONE, 2, f::USER_INPUT, &image_only, &[]), ..Default::default() },
+        ];
+        let out = decode_steps("c", &rows);
+        assert_eq!(out.len(), 2);
+
+        let c0 = out[0]["message"]["content"].as_array().unwrap();
+        assert_eq!(c0.len(), 3, "non-image PDF media must be skipped: {c0:?}");
+        assert_eq!(c0[0], json!({ "type": "text", "text": "look at this" }));
+        assert_eq!(c0[1]["type"], "image");
+        assert_eq!(c0[1]["source"]["media_type"], "image/jpeg");
+        assert_eq!(c0[1]["source"]["data"], expected_b64);
+        assert_eq!(c0[2]["type"], "image");
+        assert_eq!(c0[2]["source"]["media_type"], "image/png");
+        assert_eq!(c0[2]["source"]["data"], expected_b64);
+
+        let c1 = out[1]["message"]["content"].as_array().unwrap();
+        assert_eq!(c1.len(), 1);
+        assert_eq!(c1[0]["type"], "image");
+        assert_eq!(c1[0]["source"]["data"], expected_b64);
+    }
+
+    #[test]
+    fn generic_view_file_and_mcp_tool_results_decode_images() {
+        let tmp = tempfile::tempdir().unwrap();
+        let disk_png = tmp.path().join("shot.png");
+        let png_bytes: &[u8] = &[0x89, 0x50, 0x4e, 0x47, 0x01, 0x02];
+        std::fs::write(&disk_png, png_bytes).unwrap();
+        let expected_b64 = base64::engine::general_purpose::STANDARD.encode(png_bytes);
+
+        // 1. Generic step (read_file) returning text + inline media + uri-only media.
+        let inline_media = cat(&[sf(f::MEDIA_MIME, "image/png"), lf(f::MEDIA_INLINE_DATA, png_bytes)]);
+        let uri_media = cat(&[sf(f::MEDIA_URI, &format!("file://{}", disk_png.display()))]);
+        let generic_result = cat(&[
+            sf(1, "Read image"),
+            lf(f::GENERIC_RESULT_MEDIA, &inline_media),
+            lf(f::GENERIC_RESULT_MEDIA, &uri_media),
+        ]);
+        let generic_body = cat(&[
+            lf(1, &cat(&[sf(1, "Path"), sf(2, &disk_png.display().to_string())])),
+            lf(2, &generic_result),
+        ]);
+
+        // 2. Legacy VIEW_FILE step returning #14 binary_data.
+        let view_body = cat(&[
+            sf(1, "/tmp/a.png"),
+            lf(f::VIEW_BINARY_DATA, &cat(&[sf(f::IMAGE_BASE64, &expected_b64)])),
+        ]);
+
+        // 3. MCP tool step returning #6 media.
+        let mcp_body = cat(&[
+            sf(1, "fleet"),
+            sf(3, "ok"),
+            lf(f::MCP_MEDIA, &inline_media),
+        ]);
+
+        let rows = vec![
+            StepRow { idx: 0, payload: step(DONE, 1, f::GENERIC, &generic_body, &[]), ..Default::default() },
+            StepRow { idx: 1, payload: step(DONE, 2, f::VIEW_FILE, &view_body, &[]), ..Default::default() },
+            StepRow { idx: 2, payload: step(DONE, 3, f::MCP_TOOL, &mcp_body, &[]), ..Default::default() },
+        ];
+        let out = decode_steps("c", &rows);
+        // Each unannounced tool step emits [synthesized assistant tool_use, user tool_result].
+        assert_eq!(out.len(), 6);
+
+        let r0 = out[1]["message"]["content"][0]["content"].as_array().unwrap();
+        assert_eq!(r0.len(), 3);
+        assert_eq!(r0[0], json!({ "type": "text", "text": "Read image" }));
+        assert_eq!(r0[1]["source"]["data"], expected_b64);
+        assert_eq!(r0[2]["source"]["media_type"], "image/png");
+        assert_eq!(r0[2]["source"]["data"], expected_b64);
+
+        let r1 = out[3]["message"]["content"][0]["content"].as_array().unwrap();
+        assert_eq!(r1.len(), 1);
+        assert_eq!(r1[0]["source"]["media_type"], "image/png");
+        assert_eq!(r1[0]["source"]["data"], expected_b64);
+
+        let r2 = out[5]["message"]["content"][0]["content"].as_array().unwrap();
+        assert_eq!(r2.len(), 2);
+        assert_eq!(r2[0], json!({ "type": "text", "text": "ok" }));
+        assert_eq!(r2[1]["source"]["data"], expected_b64);
     }
 
     #[test]
