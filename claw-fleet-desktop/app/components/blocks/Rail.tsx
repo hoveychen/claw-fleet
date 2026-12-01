@@ -48,7 +48,7 @@ const EDIT_TOOLS = new Set(["Edit", "MultiEdit", "Write", "NotebookEdit", "apply
 // a background job are both "the agent ran something", so they take Terminal.
 const SHELL_TOOLS = new Set([
   "Bash", "PowerShell", "exec", "exec_command", "write_stdin",
-  "job_output", "job_kill", "job_list", "run_code",
+  "job_output", "job_kill", "job_list", "run_code", "manage_task",
   "terminal_open", "terminal_list", "terminal_read", "terminal_send",
   "terminal_close", "terminal_signal",
 ]);
