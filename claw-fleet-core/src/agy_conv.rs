@@ -806,6 +806,14 @@ pub fn decode_steps(conv: &str, steps: &[StepRow]) -> Vec<Value> {
 
         if let Some(tool) = tool_step(step) {
             let call = msg(meta, f::META_TOOL_CALL);
+            let raw_name = call
+                .and_then(|c| text(c, f::CALL_NAME))
+                .unwrap_or(tool.name);
+            let subagent_args = (raw_name == "invoke_subagent").then(|| {
+                call.and_then(|c| text(c, f::CALL_ARGS))
+                    .and_then(|a| serde_json::from_str::<Value>(a).ok())
+                    .unwrap_or_else(|| tool.input.clone())
+            });
             let id = call
                 .and_then(|c| text(c, f::CALL_ID))
                 .map(str::to_string)
@@ -837,7 +845,7 @@ pub fn decode_steps(conv: &str, steps: &[StepRow]) -> Vec<Value> {
                 blocks.extend(tool.images);
                 Value::Array(blocks)
             };
-            out.push(json!({
+            let mut record = json!({
                 "type": "user",
                 "uuid": base,
                 "timestamp": ts,
@@ -850,7 +858,11 @@ pub fn decode_steps(conv: &str, steps: &[StepRow]) -> Vec<Value> {
                         "is_error": failed,
                     }],
                 },
-            }));
+            });
+            if let Some(args) = subagent_args {
+                record["toolUseResult"] = subagent_tool_use_result(&args, &output, failed);
+            }
+            out.push(record);
             continue;
         }
 
@@ -914,6 +926,85 @@ fn tool_use_block(call: &[u8], id: &str, fallback_name: &str) -> Value {
 fn canonical_tool_use_block(id: &str, raw_name: &str, raw_input: Value) -> Value {
     let (name, input) = normalize_tool_use(raw_name, raw_input);
     json!({ "type": "tool_use", "id": id, "name": name, "input": input })
+}
+
+/// Extract the child conversation id from an `invoke_subagent` tool output:
+/// either the JSON object agy emits on `GENERIC` steps (`{"conversationId": …}`)
+/// or the `"subagent conversation <id>"` text from `INVOKE_SUBAGENT` steps.
+fn extract_subagent_conversation_id(output: &str) -> Option<String> {
+    if let Some(pos) = output.find("\"conversationId\"") {
+        let start = output[..pos].rfind('{')?;
+        let rest = &output[start..];
+        let mut depth = 0usize;
+        let mut in_str = false;
+        let mut escaped = false;
+        for (i, ch) in rest.char_indices() {
+            if in_str {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_str = false;
+                }
+                continue;
+            }
+            match ch {
+                '"' => in_str = true,
+                '{' => depth += 1,
+                '}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        if let Ok(v) = serde_json::from_str::<Value>(&rest[..=i]) {
+                            if let Some(id) = v
+                                .get("conversationId")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                return Some(id.to_string());
+                            }
+                        }
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    output
+        .trim()
+        .strip_prefix("subagent conversation ")
+        .and_then(|s| s.split_whitespace().next())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Build the Claude-shaped `toolUseResult` sidecar that desktop `AgentBody`
+/// reads to render status chips and the "open subagent →" navigation button.
+fn subagent_tool_use_result(raw_input: &Value, output: &str, failed: bool) -> Value {
+    let mut out = json!({
+        "status": if failed { "error" } else { "completed" },
+        "content": cap(output),
+    });
+    if let Some(id) = extract_subagent_conversation_id(output) {
+        out["agentId"] = Value::String(id);
+    }
+    if let Some(obj) = raw_input.as_object() {
+        let get_str = |keys: &[&str]| {
+            keys.iter()
+                .find_map(|k| obj.get(*k).and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        };
+        if let Some(ty) = get_str(&["TypeName", "subagent", "subagent_type"]) {
+            out["agentType"] = Value::String(ty.to_string());
+        }
+        if let Some(prompt) = get_str(&["Prompt", "prompt"]) {
+            out["prompt"] = Value::String(prompt.to_string());
+        }
+    }
+    out
 }
 
 /// Normalize an agy tool call into Claude's `tool_use` naming and argument
@@ -2067,5 +2158,47 @@ mod tests {
             parse_gen(&[0x0a, 0x05, 0x22], 0, "c", 0, &HashMap::new(), &[]),
             ParseGen::Empty
         ));
+    }
+
+    #[test]
+    fn invoke_subagent_tool_result_populates_agent_id_for_navigation() {
+        let generic_output = "Created the following subagent:\n{\n  \"conversationId\":  \"17131358-c23a-450a-baf4-2bc405bbfe9c\",\n  \"workspaceUris\": [\"file:///tmp/ws\"]\n}\nThe subagent will send you a message.";
+        assert_eq!(
+            extract_subagent_conversation_id(generic_output).as_deref(),
+            Some("17131358-c23a-450a-baf4-2bc405bbfe9c")
+        );
+        assert_eq!(
+            extract_subagent_conversation_id("subagent conversation sub-42").as_deref(),
+            Some("sub-42")
+        );
+
+        // End-to-end step decode for a GENERIC invoke_subagent step.
+        let args_json = r#"{"TypeName":"research","Role":"Probe","Prompt":"check db"}"#;
+        let call = [
+            sf(f::CALL_ID, "call-sub-1"),
+            sf(f::CALL_NAME, "invoke_subagent"),
+            sf(f::CALL_ARGS, args_json),
+        ]
+        .concat();
+        let meta = lf(f::META_TOOL_CALL, &call);
+        let gen_out = sf(1, generic_output);
+        let generic = lf(2, &gen_out);
+        let step = [
+            vf(f::STEP_STATUS, 3), // DONE
+            lf(f::STEP_METADATA, &meta),
+            lf(f::GENERIC, &generic),
+        ]
+        .concat();
+        let rows = vec![StepRow { idx: 0, payload: step, ..Default::default() }];
+        let msgs = decode_steps("main-conv", &rows);
+        let result_msg = msgs
+            .iter()
+            .find(|m| m["type"] == "user" && m["message"]["content"][0]["type"] == "tool_result")
+            .expect("tool_result record");
+        let tur = &result_msg["toolUseResult"];
+        assert_eq!(tur["status"], "completed");
+        assert_eq!(tur["agentId"], "17131358-c23a-450a-baf4-2bc405bbfe9c");
+        assert_eq!(tur["agentType"], "research");
+        assert_eq!(tur["prompt"], "check db");
     }
 }
