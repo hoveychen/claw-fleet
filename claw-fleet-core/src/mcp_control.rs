@@ -752,6 +752,12 @@ fn handle_job(args: &Value, sid: Option<&str>, cwd: &Path) -> Result<String, Str
                 Some(v) => return Err(format!("`timeout` must be > 0, got {v}")),
                 None => job::MAX_WAIT_SECS,
             };
+            // agy cuts a tool call at 3 minutes; return a still-running status
+            // under that, whose footer already says to wait again.
+            let secs = match crate::ask_preempt::client_call_ceiling() {
+                Some(c) => secs.min(c.as_secs()),
+                None => secs,
+            };
             // Give way to a message injected into this session's turn, the same
             // way a waiting fleet__ask card does: while this call blocks, the
             // CLI cannot absorb the message, and the boss sees it queued.
