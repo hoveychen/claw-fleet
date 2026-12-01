@@ -820,7 +820,118 @@ fn result_thumbnails(result: &crate::codex_image::GenerateImageResult) -> Vec<Va
         .collect()
 }
 
-/// Bridge `fleet__image` to [`crate::codex_image::generate_image`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImageBackendChoice {
+    Auto,
+    OpenAi,
+    Agy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResolvedImageBackend {
+    ImageApi,
+    Codex,
+    Agy,
+}
+
+fn parse_image_backend(args: &Value) -> Result<ImageBackendChoice, JsonRpcError> {
+    let Some(raw) = args.get("backend") else {
+        return Ok(ImageBackendChoice::Auto);
+    };
+    if raw.is_null() {
+        return Ok(ImageBackendChoice::Auto);
+    }
+    let Some(s) = raw.as_str() else {
+        return Err(JsonRpcError {
+            code: -32602,
+            message: "`backend` must be one of: \"auto\", \"openai\", \"agy\"".into(),
+        });
+    };
+    match s.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => Ok(ImageBackendChoice::Auto),
+        "openai" => Ok(ImageBackendChoice::OpenAi),
+        "agy" => Ok(ImageBackendChoice::Agy),
+        other => Err(JsonRpcError {
+            code: -32602,
+            message: format!(
+                "Invalid `backend` value '{other}'; expected one of: \"auto\", \"openai\", \"agy\""
+            ),
+        }),
+    }
+}
+
+fn env_wants_codex(env_backend: Option<&str>, model: Option<&str>) -> bool {
+    if env_backend.is_some_and(|v| v.trim().eq_ignore_ascii_case("codex")) {
+        return true;
+    }
+    model.is_some_and(|m| !m.trim().starts_with("gpt-image"))
+}
+
+/// Decide which image generation backend should handle a `fleet__image` call.
+///
+/// Rules:
+/// - Explicit `backend == "agy"` → `Agy`, or an explicit error in incognito mode
+///   (`agy -p` persists conversations under `~/.gemini/antigravity-cli/`).
+/// - Explicit `backend == "openai"` → OpenAI Images API (or legacy Codex when
+///   selected by model/env and not incognito), never falling back to `agy`.
+/// - `backend == "auto"` (default):
+///   - `FLEET_IMAGE_BACKEND=agy` (when not incognito) → `Agy`.
+///   - Legacy Codex routing (when not incognito) → `Codex`.
+///   - Otherwise prefer `ImageApi`; when not incognito, no OpenAI/Codex auth is
+///     available, and the local `agy` binary exists, fall back to `Agy`.
+fn resolve_image_backend(
+    choice: ImageBackendChoice,
+    env_backend: Option<&str>,
+    model: Option<&str>,
+    incognito: bool,
+    has_openai_auth: bool,
+    has_agy_binary: bool,
+) -> Result<ResolvedImageBackend, String> {
+    match choice {
+        ImageBackendChoice::Agy => {
+            if incognito {
+                return Err(
+                    "backend=\"agy\" is not allowed in incognito mode (agy writes conversation state to ~/.gemini/antigravity-cli)"
+                        .to_string(),
+                );
+            }
+            Ok(ResolvedImageBackend::Agy)
+        }
+        ImageBackendChoice::OpenAi => {
+            if incognito || !env_wants_codex(env_backend, model) {
+                Ok(ResolvedImageBackend::ImageApi)
+            } else {
+                Ok(ResolvedImageBackend::Codex)
+            }
+        }
+        ImageBackendChoice::Auto => {
+            if !incognito && env_backend.is_some_and(|v| v.trim().eq_ignore_ascii_case("agy")) {
+                return Ok(ResolvedImageBackend::Agy);
+            }
+            if !incognito && env_wants_codex(env_backend, model) {
+                return Ok(ResolvedImageBackend::Codex);
+            }
+            if !incognito && !has_openai_auth && has_agy_binary {
+                return Ok(ResolvedImageBackend::Agy);
+            }
+            Ok(ResolvedImageBackend::ImageApi)
+        }
+    }
+}
+
+fn agy_image_options_from_args(args: &Value) -> crate::agy_image::AgyImageOptions {
+    let req = image_request_from_args("", args);
+    crate::agy_image::AgyImageOptions {
+        size: req.size,
+        quality: req.quality,
+        background: req.background,
+        output_format: req.output_format,
+        n: req.n,
+        model: req.model,
+    }
+}
+
+/// Bridge `fleet__image` to the configured image generation backend.
 ///
 /// Deliberately **not** gated on `session_is_fleet_owned()`, unlike the control
 /// tools: those are gated because a non-Fleet session has an equivalent `fleet`
@@ -830,44 +941,87 @@ fn result_thumbnails(result: &crate::codex_image::GenerateImageResult) -> Vec<Va
 fn handle_image_call(params: &Value) -> Result<Value, JsonRpcError> {
     let args = params.get("arguments").cloned().unwrap_or(Value::Null);
     let description = required_str(&args, "description")?;
+    let backend_choice = parse_image_backend(&args)?;
     let (images, model, workspace) = image_common_args(&args);
 
-    // Native by default. The Codex path stays reachable for two callers: one
-    // that pinned FLEET_IMAGE_BACKEND=codex, and one still passing a routing
-    // model like `gpt-5.6-luna` — which is what every caller written against
-    // the old tool passes.
-    // An incognito session never takes the Codex path: `codex exec` records
-    // the prompt in its own session store under `~/.codex`.
     let incognito = crate::incognito::current_is_incognito(None);
-    if incognito || !crate::image_api::wants_codex_backend(model.as_deref()) {
-        let mut req = image_request_from_args(&description, &args);
-        req.images = images.iter().map(std::path::PathBuf::from).collect();
-        if req.model.as_deref().is_some_and(|m| !m.trim().starts_with("gpt-image")) {
-            req.model = None;
+    let env_backend = std::env::var(crate::image_api::BACKEND_ENV).ok();
+    // Only probe OpenAI auth / `agy` binary when auto fallback could need them.
+    let needs_auto_probe = backend_choice == ImageBackendChoice::Auto
+        && !incognito
+        && !env_backend
+            .as_deref()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("agy"))
+        && !env_wants_codex(env_backend.as_deref(), model.as_deref());
+    let has_openai_auth = if needs_auto_probe {
+        crate::image_api::load_auth(None).is_ok()
+    } else {
+        true
+    };
+    let has_agy_binary = if needs_auto_probe && !has_openai_auth {
+        crate::agy_image::is_available()
+    } else {
+        false
+    };
+
+    let resolved = match resolve_image_backend(
+        backend_choice,
+        env_backend.as_deref(),
+        model.as_deref(),
+        incognito,
+        has_openai_auth,
+        has_agy_binary,
+    ) {
+        Ok(b) => b,
+        Err(e) => return Ok(tool_error(e)),
+    };
+
+    match resolved {
+        ResolvedImageBackend::ImageApi => {
+            let mut req = image_request_from_args(&description, &args);
+            req.images = images.iter().map(std::path::PathBuf::from).collect();
+            if req
+                .model
+                .as_deref()
+                .is_some_and(|m| !m.trim().starts_with("gpt-image"))
+            {
+                req.model = None;
+            }
+            let owner = current_session_id();
+            match crate::image_api::run(&req, Some(owner.as_str())) {
+                Ok(result) => Ok(render_image_result(&result)),
+                Err(e) => Ok(tool_error(e)),
+            }
         }
-        let owner = current_session_id();
-        return match crate::image_api::run(&req, Some(owner.as_str())) {
+        ResolvedImageBackend::Codex => match crate::codex_image::generate_image(
+            &workspace.to_string_lossy(),
+            &description,
+            &images,
+            model.as_deref(),
+        ) {
             Ok(result) => Ok(render_image_result(&result)),
             Err(e) => Ok(tool_error(e)),
-        };
-    }
-
-    match crate::codex_image::generate_image(
-        &workspace.to_string_lossy(),
-        &description,
-        &images,
-        model.as_deref(),
-    ) {
-        Ok(result) => Ok(render_image_result(&result)),
-        Err(e) => Ok(tool_error(e)),
+        },
+        ResolvedImageBackend::Agy => {
+            let opts = agy_image_options_from_args(&args);
+            match crate::agy_image::generate_image(
+                &workspace.to_string_lossy(),
+                &description,
+                &images,
+                &opts,
+            ) {
+                Ok(result) => Ok(render_image_result(&result)),
+                Err(e) => Ok(tool_error(e)),
+            }
+        }
     }
 }
 
 /// Bridge `fleet__image_edit` to whichever backend owns this handle.
 ///
 /// Routing is by handle shape, not by preference: an `img-` handle came from
-/// the native store and has no Codex thread to resume, and a bare UUID is a
-/// Codex thread whose previous image the native path cannot see.
+/// the native store, an `agy-` handle came from Antigravity CLI, and a bare
+/// UUID is a Codex thread whose previous image the other paths cannot see.
 fn handle_image_edit_call(params: &Value) -> Result<Value, JsonRpcError> {
     let args = params.get("arguments").cloned().unwrap_or(Value::Null);
     let thread_id = required_str(&args, "thread_id")?;
@@ -894,6 +1048,21 @@ fn handle_image_edit_call(params: &Value) -> Result<Value, JsonRpcError> {
             "'{thread_id}' is not an image this incognito session generated; pass the thread_id fleet__image returned"
         )));
     }
+
+    if crate::agy_image::is_agy_handle(&thread_id) {
+        let opts = agy_image_options_from_args(&args);
+        return match crate::agy_image::edit_image(
+            &workspace.to_string_lossy(),
+            &thread_id,
+            &instruction,
+            &images,
+            &opts,
+        ) {
+            Ok(result) => Ok(render_image_result(&result)),
+            Err(e) => Ok(tool_error(e)),
+        };
+    }
+
     match crate::codex_image::edit_image(
         &workspace.to_string_lossy(),
         &thread_id,
@@ -983,9 +1152,14 @@ fn image_tool_def() -> Value {
         "type": "string",
         "description": "What to draw. Be specific about subject, style, composition, and any verbatim text; state the exact pixel size if it matters."
     });
+    properties["backend"] = json!({
+        "type": "string",
+        "enum": ["auto", "openai", "agy"],
+        "description": "Image generation backend. `auto` (default) prefers the OpenAI Images API (OPENAI_API_KEY or Codex ChatGPT session) and automatically falls back to local Antigravity CLI (`agy`) when neither OpenAI credential is available; `openai` forces the OpenAI/Codex path with no `agy` fallback; `agy` forces Antigravity CLI (not allowed in incognito mode). Can also be pinned with FLEET_IMAGE_BACKEND=agy."
+    });
     json!({
         "name": "fleet__image",
-        "description": "Generate a NEW raster image (illustration, sprite, mockup, hero image, texture) through the OpenAI Images API — `gpt-image-2.5-flare` by default, with `quality`, `size`, `background` and `n` under your control. Authenticates with OPENAI_API_KEY when one is set, otherwise with the local Codex ChatGPT session (plan quota). Use this instead of hand-writing SVG/HTML/CSS when the deliverable is genuinely a bitmap; prefer editing repo-native vectors when extending an existing icon or logo system. Returns a `thread_id` plus absolute paths on this machine — keep it and call fleet__image_edit to revise instead of regenerating from scratch. The file stays put, so pass the path to fleet__ask `images` to show it, fleet__artifact to hand it over, or copy it into the repo yourself. Blocks for tens of seconds, longer at high quality or 4K.",
+        "description": "Generate a NEW raster image (illustration, sprite, mockup, hero image, texture) through the OpenAI Images API (`gpt-image-2.5-flare` by default, with `quality`, `size`, `background` and `n` under your control) or Antigravity CLI (`agy`). Authenticates with OPENAI_API_KEY when one is set, otherwise with the local Codex ChatGPT session (plan quota), or falls back to local `agy` in `auto` mode when neither OpenAI credential is available (pass `backend: \"agy\"` or set FLEET_IMAGE_BACKEND=agy to choose `agy` explicitly). Use this instead of hand-writing SVG/HTML/CSS when the deliverable is genuinely a bitmap; prefer editing repo-native vectors when extending an existing icon or logo system. Returns a `thread_id` plus absolute paths on this machine — keep it and call fleet__image_edit to revise instead of regenerating from scratch. The file stays put, so pass the path to fleet__ask `images` to show it, fleet__artifact to hand it over, or copy it into the repo yourself. Blocks for tens of seconds, longer at high quality or 4K.",
         "inputSchema": {
             "type": "object",
             "properties": properties,
@@ -2879,6 +3053,120 @@ mod tests {
         let err = handle_image_call(&json!({ "arguments": { "description": "   " } }))
             .expect_err("blank description must be a protocol error");
         assert_eq!(err.code, -32602);
+    }
+
+    #[test]
+    fn image_tool_schema_declares_optional_backend_enum() {
+        let def = image_tool_def();
+        let backend = &def["inputSchema"]["properties"]["backend"];
+        assert_eq!(backend["type"], "string");
+        assert_eq!(backend["enum"], json!(["auto", "openai", "agy"]));
+        let required = def["inputSchema"]["required"].as_array().unwrap();
+        assert!(!required.contains(&json!("backend")));
+    }
+
+    #[test]
+    fn image_call_rejects_invalid_backend_value() {
+        let err = handle_image_call(&json!({
+            "arguments": { "description": "a cat", "backend": "midjourney" }
+        }))
+        .expect_err("unknown backend must be a protocol error");
+        assert_eq!(err.code, -32602);
+    }
+
+    #[test]
+    fn resolve_image_backend_honors_explicit_auto_fallback_and_incognito_rules() {
+        // Explicit `agy`
+        assert_eq!(
+            resolve_image_backend(ImageBackendChoice::Agy, None, None, false, true, true),
+            Ok(ResolvedImageBackend::Agy)
+        );
+        // Explicit `agy` in incognito returns an explicit error.
+        let err = resolve_image_backend(ImageBackendChoice::Agy, None, None, true, false, true)
+            .unwrap_err();
+        assert!(err.contains("incognito"), "{err}");
+
+        // Explicit `openai` never falls back to `agy`, even with FLEET_IMAGE_BACKEND=agy.
+        assert_eq!(
+            resolve_image_backend(
+                ImageBackendChoice::OpenAi,
+                Some("agy"),
+                None,
+                false,
+                false,
+                true
+            ),
+            Ok(ResolvedImageBackend::ImageApi)
+        );
+        assert_eq!(
+            resolve_image_backend(
+                ImageBackendChoice::OpenAi,
+                Some("codex"),
+                None,
+                false,
+                false,
+                true
+            ),
+            Ok(ResolvedImageBackend::Codex)
+        );
+
+        // `auto` + FLEET_IMAGE_BACKEND=agy
+        assert_eq!(
+            resolve_image_backend(
+                ImageBackendChoice::Auto,
+                Some("agy"),
+                None,
+                false,
+                true,
+                true
+            ),
+            Ok(ResolvedImageBackend::Agy)
+        );
+        // `auto` + FLEET_IMAGE_BACKEND=agy in incognito never routes to `agy`.
+        assert_eq!(
+            resolve_image_backend(
+                ImageBackendChoice::Auto,
+                Some("agy"),
+                None,
+                true,
+                false,
+                true
+            ),
+            Ok(ResolvedImageBackend::ImageApi)
+        );
+
+        // `auto` prefers OpenAI when auth exists.
+        assert_eq!(
+            resolve_image_backend(ImageBackendChoice::Auto, None, None, false, true, true),
+            Ok(ResolvedImageBackend::ImageApi)
+        );
+        // `auto` falls back to `agy` when no OpenAI auth and `agy` binary exists.
+        assert_eq!(
+            resolve_image_backend(ImageBackendChoice::Auto, None, None, false, false, true),
+            Ok(ResolvedImageBackend::Agy)
+        );
+        // `auto` never falls back to `agy` in incognito mode.
+        assert_eq!(
+            resolve_image_backend(ImageBackendChoice::Auto, None, None, true, false, true),
+            Ok(ResolvedImageBackend::ImageApi)
+        );
+        // `auto` stays on Codex when a routing model or FLEET_IMAGE_BACKEND=codex is requested.
+        assert_eq!(
+            resolve_image_backend(
+                ImageBackendChoice::Auto,
+                None,
+                Some("gpt-5.6-luna"),
+                false,
+                false,
+                true
+            ),
+            Ok(ResolvedImageBackend::Codex)
+        );
+        // `auto` without OpenAI auth and without `agy` stays on ImageApi so its auth error surfaces.
+        assert_eq!(
+            resolve_image_backend(ImageBackendChoice::Auto, None, None, false, false, false),
+            Ok(ResolvedImageBackend::ImageApi)
+        );
     }
 
     /// v3 splits `cancelled` into three meanings. The agent must be able to

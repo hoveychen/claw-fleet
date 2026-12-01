@@ -793,7 +793,8 @@ pub fn save_images(
 // keep speaking one shape no matter which backend produced the picture.
 
 /// Force a backend from the environment. `codex` sends the call back through
-/// the old agent-driven path; anything else is ignored.
+/// the old agent-driven path; `agy` routes to [`crate::agy_image`] (when not
+/// incognito); anything else is ignored.
 pub const BACKEND_ENV: &str = "FLEET_IMAGE_BACKEND";
 
 /// Should this call go through the legacy Codex path instead?

@@ -5,6 +5,7 @@ pub mod agent_slots;
 pub mod agent_source;
 pub mod agy_conv;
 pub mod agy_hooks;
+pub mod agy_image;
 pub mod agy_source;
 pub mod agy_usage;
 pub mod artifacts;
