@@ -923,12 +923,17 @@ const TAIL_WINDOW: usize = 60;
 /// Build agy's headless argv. The prompt is `-p`'s value (Go's flag parser
 /// takes the next argument verbatim, so a prompt starting with `-` is safe).
 ///
-/// Shell commands run unattended. `--dangerously-skip-permissions` is not
-/// passed, but it would change nothing for them: in agy's default mode a
-/// headless turn runs every shell command without asking — observed on agy
-/// 1.5.12, 2026-12-01: `ls`, `sed -i` and an `rm` of a file outside the
-/// workspace all ran. The only calls headless agy auto-denies are those that
-/// need a permission with no allow rule (MCP tools — see [`launch_settings`]).
+/// `--dangerously-skip-permissions` is passed (the user's call, 2026-12-01).
+/// Headless agy cannot prompt, so every call that needs a permission with no
+/// allow rule is auto-denied — and a denial ends the whole turn on the spot,
+/// with no further model call, even when the prompt says to carry on after a
+/// failure (measured on agy 1.5.12). In practice that was `read_file` outside
+/// the workspace: pasted screenshots under `~/.fleet/user-attachments`, skills
+/// under `~/.gemini/skills`. Five desktop-started sessions died that way in
+/// one afternoon. The gate bought nothing in exchange: in agy's default mode a
+/// headless turn already runs every shell command without asking — `ls`,
+/// `sed -i` and an `rm` of a file outside the workspace all ran — so `cat`
+/// reached anything `read_file` was refused.
 /// The alternatives were measured the same day and rejected: `--mode auto`
 /// (prompt on irreversible actions) is not available on every account and
 /// silently falls back to the default mode; `--mode accept-edits` denies every
@@ -957,6 +962,7 @@ pub fn build_args(
         "stream-json".to_string(),
         "--settings".to_string(),
         launch_settings().to_string(),
+        "--dangerously-skip-permissions".to_string(),
     ];
     if let Some(m) = model_arg(model) {
         args.push("--model".to_string());
@@ -1803,11 +1809,11 @@ mod tests {
             args,
             vec![
                 "-p", "-x hi", "--output-format", "stream-json",
-                "--settings", r#"{"permissions":{"allow":["mcp(fleet/*)"]}}"#, "--model",
+                "--settings", r#"{"permissions":{"allow":["mcp(fleet/*)"]}}"#,
+                "--dangerously-skip-permissions", "--model",
                 "gemini-3.8-flash-low", "--effort", "high", "--conversation", "c-1"
             ]
         );
-        assert!(!args.iter().any(|a| a.contains("dangerously")));
     }
 
     #[test]
