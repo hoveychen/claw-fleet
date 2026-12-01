@@ -729,10 +729,15 @@ fn overlay_runs(s: &mut SessionInfo, runs: &[&RunRecord], is_alive: &impl Fn(u32
     };
     s.fleet_spawned = true;
     if s.entrypoint.is_none() {
-        s.entrypoint = runs
-            .iter()
-            .min_by_key(|r| r.meta.started_ms)
-            .and_then(|r| r.meta.entrypoint.clone());
+        let first = runs.iter().min_by_key(|r| r.meta.started_ms);
+        s.entrypoint = first.and_then(|r| r.meta.entrypoint.clone()).or_else(|| {
+            // Builds before the empty-entrypoint default recorded `None` for
+            // every desktop/phone "new session" launch. A conversation whose
+            // first turn Fleet started is Fleet's own either way.
+            first
+                .filter(|r| r.meta.kind == "new")
+                .map(|_| crate::session_launch::NEW_SESSION_ENTRYPOINT.to_string())
+        });
     }
     if s.model.is_none() {
         s.model = runs.iter().rev().find_map(|r| r.meta.model.clone());
@@ -1368,7 +1373,12 @@ impl AgentSource for AgySource {
                 model: spec.model.as_deref(),
                 effort: spec.effort.as_deref(),
                 conversation: None,
-                entrypoint: Some(spec.entrypoint.as_str()).filter(|e| !e.is_empty()),
+                // `SpawnSpec` contract: empty means the source's default. The
+                // desktop and phone "new session" forms pass it empty; leaving
+                // it `None` hid those sessions from the task page.
+                entrypoint: Some(spec.entrypoint.as_str())
+                    .filter(|e| !e.is_empty())
+                    .or(Some(crate::session_launch::NEW_SESSION_ENTRYPOINT)),
             },
             Box::new(|_| {}),
         )
@@ -1600,6 +1610,19 @@ mod tests {
         assert_eq!(live_turn_pid_in(&runs, "conv-a", &|_| false), None);
         // Ended runs never count, whatever their pid is doing now (reuse).
         assert_eq!(live_turn_pid_in(&runs[..1], "conv-a", &|_| true), None);
+    }
+
+    #[test]
+    fn a_new_launch_recorded_without_entrypoint_is_still_fleet_owned() {
+        let r = run("r1", 1_000, INELIGIBLE);
+        assert_eq!(r.meta.entrypoint, None);
+        let sessions = build_sessions(&[], None, &[r], |_| false);
+        assert_eq!(sessions[0].entrypoint.as_deref(), Some("claw-fleet-newsession"));
+
+        let mut resumed = run("r2", 1_000, INELIGIBLE);
+        resumed.meta.kind = "resume".into();
+        let sessions = build_sessions(&[], None, &[resumed], |_| false);
+        assert_eq!(sessions[0].entrypoint, None);
     }
 
     #[test]
