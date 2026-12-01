@@ -6,7 +6,14 @@ description: Use when the deliverable is a raster image — an illustration, spr
 # Image generation
 
 Fleet generates images through `fleet__image` (new image) and `fleet__image_edit`
-(revise one you already made). Both call the OpenAI Images API directly.
+(revise one you already made). By default (`backend: "auto"`), they call the
+OpenAI Images API (`OPENAI_API_KEY` or the local Codex ChatGPT session) and, in
+non-incognito sessions when neither OpenAI/Codex credential is available, fall
+back automatically to the local Antigravity CLI (`agy`) built-in image
+generator. Pass `backend: "agy"` (or set `FLEET_IMAGE_BACKEND=agy`) to select
+`agy` explicitly, or `backend: "openai"` to require the OpenAI/Codex path
+without falling back. `fleet__image_edit` routes automatically by `thread_id`
+prefix (`img-` → OpenAI API, `agy-` → `agy --conversation`, bare UUID → Codex).
 
 ## Before you call
 
@@ -30,6 +37,14 @@ set**. On the ChatGPT plan quota the backend accepts them and then ignores all
 three: every quality tier comes back as `low`, sizes are replaced with
 dimensions of its own choosing, and even a nonsense model name still returns a
 picture (measured 2026-09-20).
+
+On the `agy` backend (`backend: "agy"`, `FLEET_IMAGE_BACKEND=agy`, or automatic
+fallback), `agy` invokes its built-in `image-generator` subagent (Gemini
+multimodal image models) and does not expose native flags for `model`,
+`quality`, `size`, `background`, `output_format` or `n`. Fleet folds any
+requested size/aspect, style, or transparency intent into prompt guidance on a
+best-effort basis and discloses the actual backend and non-native parameters in
+the result line. `agy` is never used in incognito sessions.
 
 The result line always reports what the backend actually used and names any
 control it dropped. **Read it.** Do not tell the user you rendered at `max`
@@ -105,9 +120,10 @@ To revise a plain local file Fleet did not generate, attach it via `images` on
 
 ## After the image comes back
 
-Files land under `~/.fleet/generated_images/<handle>/` and stay there. Inspect
-the result before reporting: check subject, composition, text accuracy and every
-constraint you listed.
+Files land under `~/.fleet/generated_images/<handle>/` (OpenAI API) or
+`~/.gemini/antigravity-cli/brain/<conv_id>/` (`agy`, handle `agy-<conv_id>`)
+and stay there. Inspect the result before reporting: check subject, composition,
+text accuracy and every constraint you listed.
 
 - To show the user: pass the path to `fleet__ask`'s `images` field.
 - To hand it over as a deliverable: `fleet__artifact`.
