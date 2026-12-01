@@ -927,6 +927,8 @@ pub fn build_args(
         prompt.to_string(),
         "--output-format".to_string(),
         "stream-json".to_string(),
+        "--settings".to_string(),
+        launch_settings().to_string(),
     ];
     if let Some(m) = model_arg(model) {
         args.push("--model".to_string());
@@ -941,6 +943,23 @@ pub fn build_args(
         args.push(c.to_string());
     }
     args
+}
+
+/// Per-launch agy settings (`--settings`, never saved to agy's settings.json,
+/// so a hand-opened agy is untouched).
+///
+/// Headless agy cannot prompt, so every MCP call without an allow rule is
+/// auto-denied — observed on agy 1.5.12: `fleet__set_session_title` came back
+/// "user denied permission for mcp(fleet/fleet__set_session_title)", with agy's
+/// own hint to add an allow rule under `permissions.allow`. Without this rule
+/// no Fleet tool (decision cards, spawn, watch, handoff…) works in an agy turn
+/// Fleet started. Only Fleet's own server is allowed.
+fn launch_settings() -> Value {
+    json!({
+        "permissions": {
+            "allow": [format!("mcp({}/*)", crate::agy_hooks::MCP_SERVER_KEY)]
+        }
+    })
 }
 
 struct Launch<'a> {
@@ -1109,6 +1128,50 @@ pub fn session_id_for_run(run_id: &str) -> Option<String> {
         stderr_tail: None,
     };
     Some(record.session_key())
+}
+
+/// Fleet's own turns of one agy session, oldest first.
+fn runs_of(runs: &[RunRecord], session_id: &str) -> Vec<RunRecord> {
+    runs.iter().filter(|r| r.session_key() == session_id).cloned().collect()
+}
+
+/// The workspace of an agy session Fleet has driven — started, or resumed at
+/// least once — from its run records. `None` for a conversation Fleet never
+/// ran a turn of (one the user only ever opened in agy's own TUI): that is the
+/// Fleet-owned gate of follow-up queues and parked cards, and agy keeps no
+/// other record Fleet can read ownership from.
+pub fn fleet_owned_cwd(session_id: &str) -> Option<String> {
+    fleet_owned_cwd_in(&runs()?, session_id)
+}
+
+fn fleet_owned_cwd_in(runs: &[RunRecord], session_id: &str) -> Option<String> {
+    if session_id.trim().is_empty() {
+        return None;
+    }
+    runs_of(runs, session_id)
+        .into_iter()
+        .max_by_key(|r| r.meta.started_ms)
+        .map(|r| r.meta.workspace)
+        .filter(|w| !w.trim().is_empty())
+}
+
+/// Pid of a Fleet-started agy turn of this session that is still running.
+/// agy turns carry no `--resume <id>` in their argv and are not in the launch
+/// registry's pid column, so the Claude/Codex lookups never find them.
+pub fn live_turn_pid(session_id: &str) -> Option<u32> {
+    live_turn_pid_in(&runs()?, session_id, &crate::session::is_process_alive)
+}
+
+fn live_turn_pid_in(
+    runs: &[RunRecord],
+    session_id: &str,
+    is_alive: &impl Fn(u32) -> bool,
+) -> Option<u32> {
+    runs_of(runs, session_id)
+        .into_iter()
+        .filter(|r| !r.ended())
+        .filter_map(|r| r.meta.pid)
+        .find(|pid| is_alive(*pid))
 }
 
 /// Close out run records whose process is gone but whose end was never
@@ -1490,6 +1553,32 @@ mod tests {
         }
     }
 
+    /// A Fleet-run conversation is Fleet-owned (so `fleet send`, the desktop
+    /// composer and parked cards can resume it) and its running turn has a pid;
+    /// a conversation Fleet never ran is neither.
+    #[test]
+    fn fleet_runs_make_a_conversation_owned_and_expose_the_live_turn() {
+        let mut first = run("r1", 1_000, "");
+        first.meta.conversation_id = Some("conv-a".into());
+        first.meta.workspace = "/ws/old".into();
+        let mut live = run("r2", 2_000, "");
+        live.meta.conversation_id = Some("conv-a".into());
+        live.meta.workspace = "/ws/new".into();
+        live.meta.pid = Some(777);
+        live.meta.ended_ms = None;
+        let runs = vec![first, live];
+
+        assert_eq!(fleet_owned_cwd_in(&runs, "conv-a").as_deref(), Some("/ws/new"));
+        assert_eq!(fleet_owned_cwd_in(&runs, "conv-hand-opened"), None);
+        assert_eq!(fleet_owned_cwd_in(&runs, ""), None);
+
+        assert_eq!(live_turn_pid_in(&runs, "conv-a", &|p| p == 777), Some(777));
+        // The pid is gone: no live turn, even though the record never ended.
+        assert_eq!(live_turn_pid_in(&runs, "conv-a", &|_| false), None);
+        // Ended runs never count, whatever their pid is doing now (reuse).
+        assert_eq!(live_turn_pid_in(&runs[..1], "conv-a", &|_| true), None);
+    }
+
     #[test]
     fn a_refused_launch_is_listed_with_the_raw_error() {
         let mut r = run("r1", 1_000, INELIGIBLE);
@@ -1667,7 +1756,8 @@ mod tests {
         assert_eq!(
             args,
             vec![
-                "-p", "-x hi", "--output-format", "stream-json", "--model",
+                "-p", "-x hi", "--output-format", "stream-json",
+                "--settings", r#"{"permissions":{"allow":["mcp(fleet/*)"]}}"#, "--model",
                 "gemini-3.8-flash-low", "--effort", "high", "--conversation", "c-1"
             ]
         );

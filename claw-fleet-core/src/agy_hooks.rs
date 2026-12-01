@@ -3,10 +3,11 @@
 //! `~/.gemini/config/mcp_config.json`.
 //!
 //! Where the formats come from: agy ships its own docs inside the binary
-//! (`antigravity` 1.5.12, read by byte search on 2026-11-19). Neither format has
-//! been exercised against a real agy session — the only account on hand fails
-//! agy's eligibility check before a conversation starts — so everything below
-//! is written to the documented shape, not to an observed one.
+//! (`antigravity` 1.5.12, read by byte search on 2026-11-19). Both were first
+//! observed working on a real account on 2026-12-01: a Fleet-launched turn got
+//! the `SessionStart` guidance injected, listed every `fleet__*` tool, and
+//! called one once the launch allowed it (see `agy_source::launch_settings` —
+//! headless agy auto-denies MCP calls that no allow rule covers).
 //!
 //! - **hooks.json** is a map of *named* hooks, each
 //!   `{ "enabled"?: bool, "SessionStart": [handler], "PreToolUse": [...], ... }`;
