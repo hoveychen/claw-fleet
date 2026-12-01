@@ -92,7 +92,7 @@ export interface MainViewState {
   };
   skills: {
     query: string;
-    sourceFilter: "all" | "claude-code" | "codex" | "dsh";
+    sourceFilter: "all" | "claude-code" | "codex" | "dsh" | "agy";
     selectedPath: string | null;
     activeFilePath: string | null;
     collapsedPaths: string[];
