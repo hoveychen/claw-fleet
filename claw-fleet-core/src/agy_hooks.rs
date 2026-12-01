@@ -299,14 +299,119 @@ pub fn is_fleet_launched(
         .any(|r| r.meta.ended_ms.is_none() && r.conversation_id() == Some(conv))
 }
 
+/// Observed on agy 1.5.12: each `systemMessage` step in `injectSteps` is
+/// truncated independently at ~48 KiB (~49,000 bytes including agy's 66-byte
+/// SessionStart wrapper) when rendered into the model prompt, whereas multiple
+/// steps in one `injectSteps` array are each delivered in full. Cap each chunk
+/// at 40 KiB so no guidance section is ever silently dropped.
+pub const MAX_SYSTEM_MESSAGE_BYTES: usize = 40 * 1024;
+
+/// Split `text` into UTF-8 chunks each at most `max_bytes` long, preferring
+/// paragraph (`\n\n`) and then line (`\n`) boundaries.
+fn split_system_message_chunks(text: &str, max_bytes: usize) -> Vec<String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Vec::new();
+    }
+    if max_bytes == 0 || text.len() <= max_bytes {
+        return vec![text.to_string()];
+    }
+
+    let mut chunks: Vec<String> = Vec::new();
+    let mut current = String::new();
+
+    let flush = |chunks: &mut Vec<String>, current: &mut String| {
+        let trimmed = current.trim();
+        if !trimmed.is_empty() {
+            chunks.push(trimmed.to_string());
+        }
+        current.clear();
+    };
+
+    let push_piece = |chunks: &mut Vec<String>, current: &mut String, piece: &str, sep: &str| {
+        if piece.is_empty() {
+            return;
+        }
+        let needed = if current.is_empty() {
+            piece.len()
+        } else {
+            current.len() + sep.len() + piece.len()
+        };
+        if needed <= max_bytes {
+            if !current.is_empty() {
+                current.push_str(sep);
+            }
+            current.push_str(piece);
+            return;
+        }
+        flush(chunks, current);
+        if piece.len() <= max_bytes {
+            current.push_str(piece);
+            return;
+        }
+        // Single unit exceeds max_bytes: slice along UTF-8 char boundaries.
+        let mut start = 0;
+        while start < piece.len() {
+            let mut end = (start + max_bytes).min(piece.len());
+            while end > start && !piece.is_char_boundary(end) {
+                end -= 1;
+            }
+            if end == start {
+                // max_bytes smaller than one char; take the next full char.
+                end = piece[start..]
+                    .chars()
+                    .next()
+                    .map(|c| start + c.len_utf8())
+                    .unwrap_or(piece.len());
+            }
+            let slice = piece[start..end].trim();
+            if !slice.is_empty() {
+                chunks.push(slice.to_string());
+            }
+            start = end;
+        }
+    };
+
+    for para in text.split("\n\n") {
+        if para.len() <= max_bytes {
+            push_piece(&mut chunks, &mut current, para, "\n\n");
+        } else {
+            flush(&mut chunks, &mut current);
+            for line in para.split('\n') {
+                push_piece(&mut chunks, &mut current, line, "\n");
+            }
+            flush(&mut chunks, &mut current);
+        }
+    }
+    flush(&mut chunks, &mut current);
+    chunks
+}
+
+/// The JSON a `SessionStart` hook prints: each guidance section as its own
+/// injected system message (chunked below agy's per-step truncation limit) for
+/// a Fleet-launched session, `{}` otherwise.
+pub fn session_start_output_sections(fleet_launched: bool, sections: &[String]) -> Value {
+    if !fleet_launched {
+        return json!({});
+    }
+    let steps: Vec<Value> = sections
+        .iter()
+        .flat_map(|s| split_system_message_chunks(s, MAX_SYSTEM_MESSAGE_BYTES))
+        .map(|chunk| json!({ "systemMessage": { "systemMessage": chunk } }))
+        .collect();
+    if steps.is_empty() {
+        json!({})
+    } else {
+        json!({ "injectSteps": steps })
+    }
+}
+
 /// The JSON a `SessionStart` hook prints: the guidance as an injected system
 /// message for a Fleet-launched session, `{}` otherwise.
 pub fn session_start_output(fleet_launched: bool, guidance: Option<&str>) -> Value {
-    match guidance.map(str::trim).filter(|g| !g.is_empty()) {
-        Some(text) if fleet_launched => json!({
-            "injectSteps": [ { "systemMessage": { "systemMessage": text } } ]
-        }),
-        _ => json!({}),
+    match guidance {
+        Some(text) => session_start_output_sections(fleet_launched, &[text.to_string()]),
+        None => json!({}),
     }
 }
 
@@ -326,8 +431,8 @@ pub fn handle_hook(event: &str, payload: &Value) -> Value {
     if !launched {
         return json!({});
     }
-    let guidance = crate::claude_launch::render_harness_guidance();
-    session_start_output(true, guidance.as_deref())
+    let sections = crate::claude_launch::render_harness_guidance_sections();
+    session_start_output_sections(true, &sections)
 }
 
 #[cfg(test)]
@@ -493,5 +598,54 @@ mod tests {
         assert_eq!(session_start_output(false, Some("rules")), json!({}));
         assert_eq!(session_start_output(true, Some("  ")), json!({}));
         assert_eq!(session_start_output(true, None), json!({}));
+    }
+
+    #[test]
+    fn session_start_sections_emit_separate_steps_and_skip_blanks() {
+        let sections = vec![
+            "lessons".to_string(),
+            "   ".to_string(),
+            "interaction".to_string(),
+            "title guidance".to_string(),
+        ];
+        assert_eq!(
+            session_start_output_sections(true, &sections),
+            json!({
+                "injectSteps": [
+                    {"systemMessage": {"systemMessage": "lessons"}},
+                    {"systemMessage": {"systemMessage": "interaction"}},
+                    {"systemMessage": {"systemMessage": "title guidance"}}
+                ]
+            })
+        );
+        assert_eq!(session_start_output_sections(false, &sections), json!({}));
+    }
+
+    #[test]
+    fn session_start_chunks_oversized_utf8_sections_under_cap() {
+        // Multi-byte Chinese paragraphs exceeding MAX_SYSTEM_MESSAGE_BYTES (~60 KiB).
+        let para = "这是一段用于测试截断切块的中文指引段落。".repeat(500);
+        let big = format!("{para}\n\n{para}\n\n尾声标记_END");
+        assert!(big.len() > MAX_SYSTEM_MESSAGE_BYTES);
+
+        let out = session_start_output_sections(true, &[big]);
+        let steps = out["injectSteps"].as_array().expect("injectSteps array");
+        assert!(steps.len() >= 2, "expected oversized section to be split");
+        for step in steps {
+            let text = step["systemMessage"]["systemMessage"].as_str().unwrap();
+            assert!(!text.is_empty());
+            assert!(
+                text.len() <= MAX_SYSTEM_MESSAGE_BYTES,
+                "chunk {} bytes exceeded cap {}",
+                text.len(),
+                MAX_SYSTEM_MESSAGE_BYTES
+            );
+        }
+        let combined: String = steps
+            .iter()
+            .map(|s| s["systemMessage"]["systemMessage"].as_str().unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(combined.contains("尾声标记_END"));
     }
 }

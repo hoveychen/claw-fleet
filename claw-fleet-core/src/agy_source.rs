@@ -751,7 +751,12 @@ fn overlay_runs(s: &mut SessionInfo, runs: &[&RunRecord], is_alive: &impl Fn(u32
         s.workspace_path = last.meta.workspace.clone();
     }
     if s.ai_title.is_none() {
-        s.ai_title = Some(title_from_prompt(&last.meta.prompt)).filter(|t| !t.is_empty());
+        let mut ordered: Vec<&RunRecord> = runs.to_vec();
+        ordered.sort_by_key(|r| r.meta.started_ms);
+        s.ai_title = ordered
+            .into_iter()
+            .map(|r| title_from_prompt(&r.meta.prompt))
+            .find(|t| !t.is_empty());
     }
 
     let running = !last.ended() && last.meta.pid.is_some_and(is_alive);
@@ -1672,6 +1677,26 @@ mod tests {
         resumed.meta.kind = "resume".into();
         let sessions = build_sessions(&[], None, &[resumed], |_| false);
         assert_eq!(sessions[0].entrypoint, None);
+    }
+
+    #[test]
+    fn fallback_title_keeps_first_prompt_after_followup_runs() {
+        let mut first = run("r1", 1_000, "");
+        first.meta.conversation_id = Some("conv-title".into());
+        first.meta.prompt = "帮我排查 agy 会话标题问题".into();
+
+        let mut followup = run("r2", 2_000, "");
+        followup.meta.kind = "resume".into();
+        followup.meta.conversation_id = Some("conv-title".into());
+        followup.meta.prompt = "继续".into();
+
+        // Pass out of chronological order to verify sorting by started_ms.
+        let sessions = build_sessions(&[], None, &[followup, first], |_| false);
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(
+            sessions[0].ai_title.as_deref(),
+            Some("帮我排查 agy 会话标题问题")
+        );
     }
 
     #[test]
