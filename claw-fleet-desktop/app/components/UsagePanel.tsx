@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
-import { ClaudeIcon, CodexIcon, DshIcon, FoxyIcon } from "./SessionCard";
+import { ClaudeIcon, CodexIcon, DshIcon, FoxyIcon, GeminiIcon } from "./SessionCard";
 import styles from "./UsagePanel.module.css";
 import stat from "./SidebarStat.module.css";
 import {
@@ -10,6 +10,7 @@ import {
   type UsageStats,
   type CodexRateLimitWindow,
   type DshProviderBalance,
+  type AgyUsageBar,
 } from "../usageStore";
 import type { SourceInfo } from "../modelChoices";
 import { codexRateLimitBars, type TFunc } from "../codexUsage";
@@ -486,6 +487,97 @@ function DshUsageSection() {
   );
 }
 
+// ── Antigravity (agy) section ───────────────────────────────────────────────
+
+/** One agy quota window. agy reports what is *left*; core turns that into the
+ *  used share every other bar shows. A window nothing has been charged to has
+ *  no reset time. */
+function AgyWindowBar({ bar }: { bar: AgyUsageBar }) {
+  const { t } = useTranslation();
+  const pct = Math.round(bar.utilization * 100);
+  return (
+    <div className={styles.usage_item}>
+      <div className={styles.usage_header}>
+        <span className={styles.usage_label}>{bar.label}</span>
+        <span className={styles.usage_pct}>{pct}%</span>
+      </div>
+      <div className={styles.bar_track}>
+        <div className={fillClass(pct)} style={{ width: `${Math.min(pct, 100)}%` }} />
+      </div>
+      {bar.resetsAt && (
+        <div className={styles.usage_footer}>
+          <span className={styles.usage_reset}>
+            {t("account.resets_in", { t: formatResetIn(bar.resetsAt, t) })}
+          </span>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function AgyUsageSection() {
+  const { t } = useTranslation();
+  const { data, error, loading, lastUpdated, autoRefresh } = useUsageStore((s) => s.agy);
+  const load = useUsageStore((s) => s.load);
+  const setAutoRefresh = useUsageStore((s) => s.setAutoRefresh);
+  const [, setTick] = useState(0);
+
+  useEffect(() => {
+    const timer = setInterval(() => setTick((n) => n + 1), 30_000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const refresh = () => { load("agy"); };
+  const onAutoRefreshChange = (v: boolean) => setAutoRefresh("agy", v);
+
+  const bars = data?.bars ?? [];
+  const credits = data?.balances ?? [];
+
+  return (
+    <div className={styles.tool_section}>
+      <div className={styles.tool_header}>
+        <GeminiIcon />
+        <span className={styles.tool_name}>Antigravity</span>
+      </div>
+      {data?.email && (
+        <div className={styles.account_line} title={t("account.email")}>
+          {data.email}
+        </div>
+      )}
+      {!data && !error && <UsageSectionSkeleton />}
+      {error && (
+        <div className={styles.error}>
+          <p>{error}</p>
+          <button className={styles.retry} onClick={refresh}>{t("account.retry")}</button>
+        </div>
+      )}
+      {bars.length > 0 && (
+        <div className={styles.bars}>
+          {bars.map((b) => (
+            <AgyWindowBar key={b.label} bar={b} />
+          ))}
+        </div>
+      )}
+      {credits.map((c) => (
+        <div key={c.label} className={styles.usage_header}>
+          <span className={styles.usage_label}>{c.label}</span>
+          <span className={styles.usage_pct}>{c.amount}</span>
+        </div>
+      ))}
+      {data && bars.length === 0 && (
+        <p className={styles.dim}>{t("account.no_usage_data", "暂无用量数据")}</p>
+      )}
+      <SectionFooter
+        lastUpdated={lastUpdated}
+        loading={loading}
+        autoRefresh={autoRefresh}
+        onAutoRefreshChange={onAutoRefreshChange}
+        onRefresh={refresh}
+      />
+    </div>
+  );
+}
+
 // ── Rail popover ─────────────────────────────────────────────────────────────
 
 const POPOVER_MARGIN = 8;
@@ -582,6 +674,8 @@ export function UsagePanel() {
   // `enabled` on the settings toggle — so the section follows the same rule
   // the launcher uses rather than growing a second detection path.
   const [hasDsh, setHasDsh] = useState(false);
+  // agy follows the same registry rule as dsh.
+  const [hasAgy, setHasAgy] = useState(false);
   // Which sections exist is only known once both probes below answer; until
   // then the details panel shows a placeholder instead of the default set
   // (Claude only), which used to grow Codex / dsh sections in late.
@@ -607,7 +701,8 @@ export function UsagePanel() {
     if (hasClaude) loadUsage("claude");
     if (hasCodex) loadUsage("codex");
     if (hasDsh) loadUsage("dsh");
-  }, [hasClaude, hasCodex, hasDsh, loadUsage]);
+    if (hasAgy) loadUsage("agy");
+  }, [hasClaude, hasCodex, hasDsh, hasAgy, loadUsage]);
 
   useEffect(() => {
     invoke<SetupStatus>("check_setup_status")
@@ -621,12 +716,13 @@ export function UsagePanel() {
     invoke<SourceInfo[]>("get_sources_config")
       .then((sources) => {
         setHasDsh(sources.some((s) => s.name === "dsh" && s.enabled && s.available));
+        setHasAgy(sources.some((s) => s.name === "agy" && s.enabled && s.available));
       })
       .catch(() => {})
       .finally(() => setSourcesResolved(true));
   }, []);
 
-  if (!hasClaude && !hasCodex && !hasDsh) return null;
+  if (!hasClaude && !hasCodex && !hasDsh && !hasAgy) return null;
 
   const sections =
     !setupResolved || !sourcesResolved ? (
@@ -636,6 +732,7 @@ export function UsagePanel() {
         {hasClaude && <ClaudeUsageSection />}
         {hasCodex && <CodexUsageSection />}
         {hasDsh && <DshUsageSection />}
+        {hasAgy && <AgyUsageSection />}
       </>
     );
 

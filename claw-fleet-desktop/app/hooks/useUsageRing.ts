@@ -33,6 +33,7 @@ function pushBar(
 export function useUsageRing(): UsageRingData | null {
   const claude = useUsageStore((s) => s.claude.data);
   const codex = useUsageStore((s) => s.codex.data);
+  const agy = useUsageStore((s) => s.agy.data);
 
   return useMemo(() => {
     const sources: UsageRingSource[] = [];
@@ -82,8 +83,19 @@ export function useUsageRing(): UsageRingData | null {
       }
     }
 
+    // Antigravity: one bar per quota window (Gemini / Claude-GPT × 5h / 7d).
+    const agyBars: UsageRingBar[] = [];
+    for (const b of agy?.bars ?? []) pushBar(agyBars, b.label, b.utilization, 100, b.resetsAt);
+    if (agyBars.length > 0) {
+      sources.push({
+        name: "Antigravity",
+        percent: Math.max(...agyBars.map((b) => b.percent)),
+        bars: agyBars,
+      });
+    }
+
     if (sources.length === 0) return null;
     const top = sources.reduce((a, b) => (b.percent > a.percent ? b : a));
     return { overall: top.percent, topSource: top.name, sources };
-  }, [claude, codex]);
+  }, [claude, codex, agy]);
 }
