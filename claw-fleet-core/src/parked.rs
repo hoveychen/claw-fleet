@@ -126,6 +126,8 @@ pub fn parkable_workspace(session_id: &str) -> Option<String> {
     // thread. Fall back to the Codex-native lookup, which returns the workspace
     // only when the rollout is Fleet-owned (`originator == "fleet"`).
     crate::codex_source::codex_fleet_owned_cwd(session_id)
+        // agy sessions: Fleet's own run records are the ownership record.
+        .or_else(|| crate::agy_source::fleet_owned_cwd(session_id))
 }
 
 /// A dsh session's workspace, when Fleet launched it. dsh keeps no transcript
@@ -697,6 +699,7 @@ fn contains_tool_result(bytes: &[u8], tool_use_id: &str) -> bool {
 /// build spawned the process) falls back to the process table.
 pub fn session_pid(session_id: &str) -> Option<u32> {
     crate::launch_spec::live_pid_or_scan(session_id)
+        .or_else(|| crate::agy_source::live_turn_pid(session_id))
 }
 
 /// Whether the Fleet-owned process for this session is still live, across
