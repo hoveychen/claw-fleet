@@ -656,6 +656,23 @@ pub fn decode_steps(conv: &str, steps: &[StepRow]) -> Vec<Value> {
             continue;
         }
 
+        // System messages are harness text, not the model speaking — e.g. the
+        // "injected by a SessionStart hook" block carrying Fleet's guidance
+        // (observed on agy 1.5.12 as a step whose only payload is #114).
+        // Emit them the way Claude's harness-injected records look (a `user`
+        // record flagged `isMeta`) so every client folds them into one
+        // collapsed card instead of an assistant wall of rules.
+        if let Some(t) = msg(step, f::SYSTEM_MESSAGE).and_then(|m| text(m, 1)) {
+            out.push(json!({
+                "type": "user",
+                "uuid": base,
+                "timestamp": ts,
+                "isMeta": true,
+                "message": { "role": "user", "content": [{ "type": "text", "text": t }] },
+            }));
+            continue;
+        }
+
         // Plain assistant-visible text.
         let said = msg(step, f::NOTIFY_USER)
             .and_then(|m| text(m, 2))
@@ -672,11 +689,6 @@ pub fn decode_steps(conv: &str, steps: &[StepRow]) -> Vec<Value> {
                     .and_then(|m| msg(m, 3))
                     .and_then(error_details_text)
                     .map(|e| format!("Error: {e}"))
-            })
-            .or_else(|| {
-                msg(step, f::SYSTEM_MESSAGE)
-                    .and_then(|m| text(m, 1))
-                    .map(str::to_string)
             });
         // Ephemeral messages (Step #103) are reminders agy injects for the
         // model; they are deliberately not shown.
@@ -1081,6 +1093,29 @@ mod tests {
     use super::*;
 
     const DONE: u64 = 3;
+
+    #[test]
+    fn system_messages_fold_as_meta_records() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("c2.db");
+        let user = step(DONE, 1_795_000_000_000, 19, &sf(1, "which model?"), &[]);
+        let injected = step(
+            DONE,
+            1_795_000_000_500,
+            f::SYSTEM_MESSAGE,
+            &sf(1, "The following system message was injected by a SessionStart hook:\n# Rules"),
+            &[],
+        );
+        let reply = step(DONE, 1_795_000_001_000, 20, &sf(1, "Gemini."), &[]);
+        conversation_db(&db, &[(0, DONE, user), (1, DONE, injected), (2, DONE, reply)], &[]);
+        let m = read_conversation(&db, "c2").unwrap().messages;
+        assert_eq!(m.len(), 3, "{m:#?}");
+        assert!(m[0].get("isMeta").is_none(), "the real prompt stays a bubble");
+        assert_eq!(m[1]["type"], "user");
+        assert_eq!(m[1]["isMeta"], true, "harness text must fold: {:#}", m[1]);
+        assert!(m[1]["message"]["content"][0]["text"].as_str().unwrap().contains("SessionStart"));
+        assert_eq!(m[2]["type"], "assistant");
+    }
 
     #[test]
     fn decodes_a_turn_with_thinking_tool_call_and_result() {

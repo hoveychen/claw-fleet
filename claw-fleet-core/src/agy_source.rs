@@ -688,6 +688,10 @@ fn overlay_conversation(s: &mut SessionInfo, conv: &crate::agy_conv::Conversatio
 /// Plain text of a decoded message (user string content or assistant text
 /// blocks), for the list preview.
 fn message_preview(m: &Value) -> Option<String> {
+    // Folded harness text (an injected SessionStart block) is not a preview.
+    if m.get("isMeta").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
     let content = m.get("message")?.get("content")?;
     let text = match content {
         Value::String(s) => s.clone(),
