@@ -158,13 +158,13 @@ impl GlobalCarriers {
 /// talks to its coordinator, never to the user, so the card rules are noise.
 /// A sub-task of a typed task also gets that type's sub-task layer
 /// (`subtask_layer`, see [`Shape::subtask_layer`]) right after it.
-fn render_guidance_with(
+fn render_guidance_sections_with(
     user_title: &str,
     locale: &str,
     subtask: bool,
     subtask_layer: Option<TaskType>,
     include: impl Fn(Feature) -> bool,
-) -> String {
+) -> Vec<String> {
     let mut parts: Vec<String> = Vec::new();
     if include(Feature::InteractionMode) {
         parts.push(if subtask {
@@ -195,7 +195,27 @@ fn render_guidance_with(
             user_title, locale,
         ));
     }
-    join_sections(parts)
+    parts
+        .into_iter()
+        .map(|p| p.trim_end().to_string())
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
+fn render_guidance_with(
+    user_title: &str,
+    locale: &str,
+    subtask: bool,
+    subtask_layer: Option<TaskType>,
+    include: impl Fn(Feature) -> bool,
+) -> String {
+    join_sections(render_guidance_sections_with(
+        user_title,
+        locale,
+        subtask,
+        subtask_layer,
+        include,
+    ))
 }
 
 fn join_sections(parts: Vec<String>) -> String {
@@ -254,19 +274,37 @@ fn system_prompt_text(
     (!text.is_empty()).then_some(text)
 }
 
+/// The guidance sections Fleet hands a non-Claude harness that has no carrier
+/// of its own yet (agy's `SessionStart` hook): lessons, then each enabled
+/// concept in [`crate::control_plane_prefs`] as its own section so callers can
+/// emit separate steps instead of tripping per-message truncation limits.
+pub fn render_harness_guidance_sections() -> Vec<String> {
+    let mut sections: Vec<String> = Vec::new();
+    if is_enabled(Feature::Lessons) {
+        if let Some(lessons) = crate::lessons_store::managed_file_content() {
+            let trimmed = lessons.trim_end();
+            if !trimmed.is_empty() {
+                sections.push(trimmed.to_string());
+            }
+        }
+    }
+    let (title, locale) = guidance_voice();
+    sections.extend(render_guidance_sections_with(
+        &title,
+        &locale,
+        false,
+        None,
+        is_enabled,
+    ));
+    sections
+}
+
 /// The guidance Fleet hands a non-Claude harness that has no carrier of its
 /// own yet (agy's `SessionStart` hook): lessons, then every concept switched on
 /// in [`crate::control_plane_prefs`]. The text is the Claude rendering — agy's
 /// tool names differ, so this is a first cut, not a tuned agy edition.
 pub fn render_harness_guidance() -> Option<String> {
-    let lessons = if is_enabled(Feature::Lessons) {
-        crate::lessons_store::managed_file_content().unwrap_or_default()
-    } else {
-        String::new()
-    };
-    let (title, locale) = guidance_voice();
-    let guidance = render_guidance_with(&title, &locale, false, None, is_enabled);
-    let text = join_sections(vec![lessons, guidance]);
+    let text = join_sections(render_harness_guidance_sections());
     (!text.is_empty()).then_some(text)
 }
 
