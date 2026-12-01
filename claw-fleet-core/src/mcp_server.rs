@@ -1894,6 +1894,7 @@ fn await_card(
     let poll = std::time::Duration::from_millis(200);
     let started = Instant::now();
     let mut preempt = crate::ask_preempt::Preempter::new(&req.session_id);
+    let ceiling = crate::ask_preempt::client_call_ceiling();
     let response = loop {
         if let Some(r) = crate::mcp_ipc::try_read_response(request_id) {
             break Some(r);
@@ -1912,8 +1913,17 @@ fn await_card(
                 "Fleet consumer heartbeat lost while waiting for your answer.".into(),
             ));
         }
-        if preempt.poll() {
-            let kind = crate::ask_preempt::CardTool::FleetAsk;
+        let kind = crate::ask_preempt::CardTool::FleetAsk;
+        // A message for the turn, or the client's own per-call cap (agy) about
+        // to cut the call: either way the card steps aside, still open.
+        let notice = if preempt.poll() {
+            Some(crate::ask_preempt::detached_notice(kind, request_id))
+        } else if ceiling.is_some_and(|c| started.elapsed() >= c) {
+            Some(crate::ask_preempt::ceiling_notice(kind, request_id))
+        } else {
+            None
+        };
+        if let Some(notice) = notice {
             crate::ask_preempt::mark_detached(kind, request_id, &req.session_id);
             // An answer that landed before the record existed got no resolved
             // notice; take it here instead of detaching.
@@ -1922,7 +1932,7 @@ fn await_card(
                 break Some(r);
             }
             return Ok(json!({
-                "content": [{ "type": "text", "text": crate::ask_preempt::detached_notice(kind, request_id) }],
+                "content": [{ "type": "text", "text": notice }],
                 "isError": false,
             }));
         }
@@ -2237,6 +2247,7 @@ fn await_a2ui(
     let poll = std::time::Duration::from_millis(200);
     let started = Instant::now();
     let mut preempt = crate::ask_preempt::Preempter::new(&req.session_id);
+    let ceiling = crate::ask_preempt::client_call_ceiling();
     let response = loop {
         if let Some(r) = crate::mcp_a2ui_ipc::try_read_response(request_id) {
             break Some(r);
@@ -2250,8 +2261,16 @@ fn await_a2ui(
                 "Fleet consumer heartbeat lost while waiting for your A2UI action.".into(),
             ));
         }
-        if preempt.poll() {
-            match a2ui_step_aside(req) {
+        let kind = crate::ask_preempt::CardTool::A2uiRender;
+        let notice = if preempt.poll() {
+            Some(crate::ask_preempt::detached_notice(kind, request_id))
+        } else if ceiling.is_some_and(|c| started.elapsed() >= c) {
+            Some(crate::ask_preempt::ceiling_notice(kind, request_id))
+        } else {
+            None
+        };
+        if let Some(notice) = notice {
+            match a2ui_step_aside(req, notice) {
                 Ok(stepped_aside) => return Ok(stepped_aside),
                 Err(r) => break Some(r),
             }
@@ -2279,11 +2298,12 @@ fn await_a2ui(
     Ok(a2ui_action_result(&resp))
 }
 
-/// Detach `req` for an injected message and return the step-aside result, or
+/// Detach `req` and return the step-aside result carrying `notice`, or
 /// `Err(response)` when a response landed before the detached record existed:
 /// it got no resolved notice, so the caller takes it instead of detaching.
 fn a2ui_step_aside(
     req: &crate::mcp_a2ui_ipc::A2uiRenderRequest,
+    notice: String,
 ) -> Result<Value, crate::mcp_a2ui_ipc::A2uiRenderResponse> {
     let kind = crate::ask_preempt::CardTool::A2uiRender;
     crate::ask_preempt::mark_detached(kind, &req.id, &req.session_id);
@@ -2292,7 +2312,7 @@ fn a2ui_step_aside(
         return Err(r);
     }
     Ok(json!({
-        "content": [{ "type": "text", "text": crate::ask_preempt::detached_notice(kind, &req.id) }],
+        "content": [{ "type": "text", "text": notice }],
         "isError": false,
     }))
 }
