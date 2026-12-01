@@ -913,9 +913,20 @@ const TAIL_WINDOW: usize = 60;
 
 /// Build agy's headless argv. The prompt is `-p`'s value (Go's flag parser
 /// takes the next argument verbatim, so a prompt starting with `-` is safe).
-/// `--dangerously-skip-permissions` is deliberately NOT passed: agy has no
-/// `fleet guard` hook, so skipping agy's own permission layer would leave its
-/// tool calls with nothing in front of them.
+///
+/// Shell commands run unattended. `--dangerously-skip-permissions` is not
+/// passed, but it would change nothing for them: in agy's default mode a
+/// headless turn runs every shell command without asking — observed on agy
+/// 1.5.12, 2026-12-01: `ls`, `sed -i` and an `rm` of a file outside the
+/// workspace all ran. The only calls headless agy auto-denies are those that
+/// need a permission with no allow rule (MCP tools — see [`launch_settings`]).
+/// The alternatives were measured the same day and rejected: `--mode auto`
+/// (prompt on irreversible actions) is not available on every account and
+/// silently falls back to the default mode; `--mode accept-edits` denies every
+/// command, `ls` included, and ends the turn with no output. A per-launch
+/// `permissions.deny` rule (`command(rm *)`) does block a command while the
+/// turn goes on, so a deny list is possible; it is deliberately not used —
+/// Fleet-run agy stays unrestricted and relies on the audit trail.
 ///
 /// Why there is no guard hook (observed on agy 1.5.12, 2026-12-01): hooks only
 /// come from the global `hooks.json` (no per-launch flag), and a `PreToolUse`

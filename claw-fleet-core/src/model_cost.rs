@@ -661,11 +661,31 @@ fn agy_model_id(model: &str) -> String {
     out.trim_matches('-').to_string()
 }
 
+/// The Gemini model an agy Orchestrator id is billed as. Google sells no
+/// Orchestrator model on the API (checked 2026-12-01 against
+/// aistudio.google.com/docs/pricing, which only says Antigravity inference is
+/// charged at standard Gemini rates), so each is priced as the model its name
+/// carries: `gemini-pro-orchestrator-neon` / `Orchestrator (Neon)` → Neon,
+/// `-argon` → Argon, and the bare id (`Orchestrator (Carbon)`) → Carbon.
+fn orchestrator_base(id: &str) -> Option<&'static str> {
+    if !(id.starts_with("gemini-pro-orchestrator") || id.starts_with("orchestrator")) {
+        return None;
+    }
+    Some(if id.contains("neon") {
+        "gemini-4-neon"
+    } else if id.contains("argon") {
+        "gemini-4-argon"
+    } else {
+        "gemini-4-carbon"
+    })
+}
+
 /// Pricing for a Gemini model at `at_ms`; `None` for an id Fleet has no
 /// price for. Never falls back to [`DEFAULT_UNKNOWN_COST`] — that is a Claude
 /// tier and would misprice Gemini by several times.
 pub fn gemini_costs(model: &str, at_ms: u64) -> Option<ModelCosts> {
-    let m = agy_model_id(model);
+    let id = agy_model_id(model);
+    let m = orchestrator_base(&id).unwrap_or(&id);
     if !m.starts_with("gemini-") {
         return None;
     }
@@ -772,6 +792,20 @@ mod tests {
         // Claude through agy takes the Claude list (sonnet 5.5 display name).
         let claude = agy_generation_cost_usd("Claude Sonnet 5.5", jan, 1_000_000, 0, 0, 0).unwrap();
         assert!((claude - get_model_costs("claude-sonnet-5-5").input).abs() < 1e-9);
+    }
+
+    #[test]
+    fn agy_orchestrator_models_take_the_price_of_the_model_they_name() {
+        let dec = GEMINI_4_CARBON_ARGON_RISE_MS + 1;
+        let input = |m: &str| gemini_costs(m, dec).map(|c| c.input);
+        assert_eq!(input("gemini-pro-orchestrator-neon"), Some(3.0));
+        assert_eq!(input("Orchestrator (Neon)"), Some(3.0));
+        assert_eq!(input("gemini-pro-orchestrator-argon"), Some(4.0));
+        assert_eq!(input("Orchestrator (Argon)"), Some(4.0));
+        assert_eq!(input("gemini-pro-orchestrator"), Some(4.0));
+        assert_eq!(input("Orchestrator (Carbon)"), Some(4.0));
+        assert!(gemini_costs("orchestrator-neon", 0).is_some());
+        assert!(agy_generation_cost_usd("Orchestrator (Neon)", dec, 1, 1, 0, 0).is_some());
     }
 
     #[test]
