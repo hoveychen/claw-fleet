@@ -913,9 +913,17 @@ const TAIL_WINDOW: usize = 60;
 
 /// Build agy's headless argv. The prompt is `-p`'s value (Go's flag parser
 /// takes the next argument verbatim, so a prompt starting with `-` is safe).
-/// `--dangerously-skip-permissions` is deliberately NOT passed: phase 1 has no
-/// `fleet guard` hook on agy, so skipping agy's own permission layer would
-/// leave its tool calls with no audit at all.
+/// `--dangerously-skip-permissions` is deliberately NOT passed: agy has no
+/// `fleet guard` hook, so skipping agy's own permission layer would leave its
+/// tool calls with nothing in front of them.
+///
+/// Why there is no guard hook (observed on agy 1.5.12, 2026-12-01): hooks only
+/// come from the global `hooks.json` (no per-launch flag), and a `PreToolUse`
+/// answer of `{}` is treated as a deny, not a pass — so a global gate would
+/// change every agy session the user opens by hand. Shell commands are audited
+/// after the fact from the decoded transcript instead (`audit.rs`,
+/// `run_command`), which is what `fleet guard` amounts to in its default
+/// audit-only mode.
 pub fn build_args(
     prompt: &str,
     model: Option<&str>,

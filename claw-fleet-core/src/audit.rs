@@ -1750,6 +1750,9 @@ fn shell_commands_for(tool_name: &str, input_command: &str) -> (Vec<String>, &'s
             (vec![input_command.to_string()], "PowerShell")
         }
         "exec" if !input_command.is_empty() => (extract_codex_exec_commands(input_command), "Bash"),
+        // Antigravity CLI (agy): its shell tool, decoded from the conversation
+        // db with agy's own argument name (`CommandLine`).
+        "run_command" if !input_command.is_empty() => (vec![input_command.to_string()], "Bash"),
         _ => (Vec::new(), ""),
     }
 }
@@ -1784,9 +1787,11 @@ pub fn extract_audit_events(messages: &[Value], session: &SessionInfo) -> Vec<Au
                 continue;
             }
             let tool_name = block.get("name").and_then(|n| n.as_str()).unwrap_or("");
-            let input_command = block
-                .get("input")
+            let input = block.get("input");
+            let input_command = input
                 .and_then(|i| i.get("command"))
+                // agy's `run_command` names it `CommandLine`.
+                .or_else(|| input.and_then(|i| i.get("CommandLine")))
                 .and_then(|c| c.as_str())
                 .unwrap_or("");
             let (commands, event_tool_name) = shell_commands_for(tool_name, input_command);
@@ -2177,6 +2182,31 @@ mod tests {
         let script = r#"const patch = "tools.exec_command({cmd:\"git push --force\"})";
             const result = await tools.apply_patch(patch); text(result);"#;
         assert!(extract_codex_exec_commands(script).is_empty());
+    }
+
+    /// agy's shell tool, as `agy_conv` decodes it, lands in the audit trail.
+    #[test]
+    fn agy_run_command_is_audited() {
+        let session = SessionInfo {
+            id: "agy-conv".into(),
+            agent_source: "agy".into(),
+            ..Default::default()
+        };
+        let msgs = vec![serde_json::json!({
+            "type": "assistant",
+            "timestamp": "2026-12-01T00:00:00Z",
+            "message": { "content": [
+                { "type": "tool_use", "id": "c1", "name": "run_command",
+                  "input": { "CommandLine": "rm -rf /tmp/agy-probe-dir" } },
+                { "type": "tool_use", "id": "c2", "name": "read_file",
+                  "input": { "Path": "/etc/hosts" } }
+            ]}
+        })];
+        let events = extract_audit_events(&msgs, &session);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].tool_name, "Bash");
+        assert_eq!(events[0].agent_source, "agy");
+        assert!(events[0].full_command.contains("rm -rf"));
     }
 
     #[test]
