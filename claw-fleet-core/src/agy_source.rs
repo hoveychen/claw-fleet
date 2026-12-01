@@ -143,6 +143,8 @@ pub struct SummaryRow {
     pub workspace_path: Option<String>,
     pub status: String,
     pub parent_conversation_id: String,
+    pub nesting_depth: i64,
+    pub agent_name: String,
     pub killed: bool,
 }
 
@@ -164,7 +166,7 @@ pub fn read_summaries(db: &Path) -> Result<Vec<SummaryRow>, String> {
         .prepare(
             "SELECT conversation_id, title, preview, step_count, \
              CAST(last_modified_time AS TEXT), workspace_uris, status, \
-             parent_conversation_id, killed \
+             parent_conversation_id, nesting_depth, agent_name, killed \
              FROM conversation_summaries",
         )
         .map_err(|e| format!("query {}: {e}", db.display()))?;
@@ -185,7 +187,9 @@ pub fn read_summaries(db: &Path) -> Result<Vec<SummaryRow>, String> {
                     .and_then(first_workspace_path),
                 status: r.get::<_, Option<String>>(6)?.unwrap_or_default(),
                 parent_conversation_id: r.get::<_, Option<String>>(7)?.unwrap_or_default(),
-                killed: r.get::<_, Option<i64>>(8).ok().flatten().unwrap_or(0) != 0,
+                nesting_depth: r.get::<_, Option<i64>>(8).ok().flatten().unwrap_or(0),
+                agent_name: r.get::<_, Option<String>>(9).ok().flatten().unwrap_or_default(),
+                killed: r.get::<_, Option<i64>>(10).ok().flatten().unwrap_or(0) != 0,
             })
         })
         .map_err(|e| format!("read {}: {e}", db.display()))?;
@@ -606,6 +610,12 @@ pub fn build_sessions(
             let wal = p.with_extension("db-wal");
             mtime_ms(p).max(mtime_ms(&wal))
         });
+        let parent_session_id = Some(row.parent_conversation_id.trim().to_string())
+            .filter(|p| !p.is_empty());
+        let is_subagent = parent_session_id.is_some() || row.nesting_depth > 0;
+        let agent_type = is_subagent
+            .then(|| row.agent_name.trim().to_string())
+            .filter(|a| !a.is_empty());
         let mut s = SessionInfo {
             id: row.conversation_id.clone(),
             workspace_path: row.workspace_path.clone().unwrap_or_default(),
@@ -613,8 +623,9 @@ pub fn build_sessions(
             last_message_preview: Some(row.preview.trim().to_string()).filter(|t| !t.is_empty()),
             last_activity_ms: row.last_modified_ms.or(file_mtime).unwrap_or(0),
             created_at_ms: db.as_deref().and_then(created_ms).unwrap_or(0),
-            parent_session_id: Some(row.parent_conversation_id.clone())
-                .filter(|p| !p.is_empty()),
+            is_subagent,
+            parent_session_id,
+            agent_type,
             status: if row.status.contains("RUNNING") && !row.killed {
                 SessionStatus::Active
             } else {
@@ -1883,5 +1894,62 @@ mod tests {
         assert_eq!(m.entrypoint, None);
         assert_eq!(runs[0].stderr_tail.as_deref(), Some("boom"));
         assert!(runs[0].outcome.failed());
+    }
+
+    #[test]
+    fn subagent_summary_sets_is_subagent_parent_and_type() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("conversation_summaries.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries \
+             (conversation_id, title, last_modified_time, last_user_input_time, workspace_uris, status, agent_name, parent_conversation_id, nesting_depth) \
+             VALUES (?1, ?2, ?3, ?3, ?4, ?5, ?6, ?7, ?8)",
+            rusqlite::params![
+                "main-1",
+                "Main Session",
+                "2026-12-01 10:00:00+00:00",
+                r#"["file:///tmp/ws"]"#,
+                "CASCADE_RUN_STATUS_IDLE",
+                "",
+                "",
+                0i64
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries \
+             (conversation_id, title, last_modified_time, last_user_input_time, workspace_uris, status, agent_name, parent_conversation_id, nesting_depth) \
+             VALUES (?1, ?2, ?3, ?3, ?4, ?5, ?6, ?7, ?8)",
+            rusqlite::params![
+                "sub-1",
+                "",
+                "2026-12-01 10:01:00+00:00",
+                r#"["file:///tmp/ws"]"#,
+                "CASCADE_RUN_STATUS_RUNNING",
+                "research",
+                "main-1",
+                1i64
+            ],
+        )
+        .unwrap();
+        drop(conn);
+
+        let rows = read_summaries(&db).unwrap();
+        let mut sessions = build_sessions(&rows, None, &[], |_| false);
+        crate::session::aggregate_subagent_rollup(&mut sessions);
+
+        let main = sessions.iter().find(|s| s.id == "main-1").unwrap();
+        let sub = sessions.iter().find(|s| s.id == "sub-1").unwrap();
+        assert!(!main.is_subagent);
+        assert_eq!(main.parent_session_id, None);
+        assert_eq!(main.agent_type, None);
+        assert_eq!(main.running_subagent_count, 1);
+
+        assert!(sub.is_subagent);
+        assert_eq!(sub.parent_session_id.as_deref(), Some("main-1"));
+        assert_eq!(sub.agent_type.as_deref(), Some("research"));
+        assert!(matches!(sub.status, SessionStatus::Active));
     }
 }
