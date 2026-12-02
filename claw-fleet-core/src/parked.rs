@@ -808,6 +808,8 @@ fn resume_source(session_id: &str) -> &'static str {
     } else if dsh_fleet_owned_cwd(session_id).is_some() {
         // dsh "resumes" by taking a new prompt on the same session.
         "dsh"
+    } else if crate::agy_source::fleet_owned_cwd(session_id).is_some() {
+        "agy"
     } else {
         "claude"
     }
@@ -1489,6 +1491,29 @@ mod tests {
         assert_eq!(resume_source("codex-fleet"), "codex");
         assert_eq!(resume_source("codex-user"), "claude");
         assert_eq!(parkable_workspace("codex-missing"), None);
+    }
+
+    /// Fleet-launched agy sessions park before agy's 3-minute MCP cap and must
+    /// resume through `"agy"`, not fall through to `"claude"`.
+    #[test]
+    fn fleet_owned_agy_sessions_park_and_resume_through_agy() {
+        let home = TmpHome::new("agy-gate");
+        let dir = home.dir.join(".fleet").join("agy-runs");
+        fs::create_dir_all(&dir).unwrap();
+        let meta = serde_json::json!({
+            "runId": "run-agy-1",
+            "kind": "new",
+            "workspace": "/ws/agy-fleet",
+            "prompt": "hi",
+            "startedMs": 1_000,
+            "conversationId": "agy-conv-1",
+            "entrypoint": "claw-fleet-newsession",
+        });
+        fs::write(dir.join("run-agy-1.json"), meta.to_string()).unwrap();
+
+        assert_eq!(parkable_workspace("agy-conv-1").as_deref(), Some("/ws/agy-fleet"));
+        assert_eq!(resume_source("agy-conv-1"), "agy");
+        assert_eq!(parkable_workspace("agy-missing"), None);
     }
 
     /// The in-flight guard must block a *second* live owner (a double-submit put a

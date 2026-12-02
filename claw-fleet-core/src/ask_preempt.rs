@@ -463,16 +463,6 @@ fn ceiling_for_run_env(run_env: Option<&str>) -> Option<std::time::Duration> {
         .map(|_| AGY_CALL_CEILING)
 }
 
-/// What the agent reads when its card steps aside only because the client's
-/// call ceiling ([`client_call_ceiling`]) came up — no message arrived.
-pub fn ceiling_notice(kind: CardTool, request_id: &str) -> String {
-    let tool = kind.tool_name();
-    format!(
-        "[fleet] 决策卡 `{request_id}` 老板还没回答，它仍然显示在老板的屏幕上。这次调用快到你这个客户端对单次工具调用的时长上限了，所以先返回——没有新消息。\n\
-         立刻调用 `{tool}`，参数 `{{\"action\":\"wait\",\"request_id\":\"{request_id}\"}}` 接着等老板的回答。不要结束这一轮，也不要再发新卡。"
-    )
-}
-
 /// What a live session is told when its detached card gets resolved. Never
 /// carries the answer itself: the agent fetches it with `wait`, which also
 /// writes the decision history.
@@ -827,8 +817,6 @@ mod tests {
         assert_eq!(ceiling_for_run_env(Some("  ")), None);
         assert_eq!(ceiling_for_run_env(Some("run-1")), Some(AGY_CALL_CEILING));
         assert!(AGY_CALL_CEILING < std::time::Duration::from_secs(180));
-        let n = ceiling_notice(CardTool::FleetAsk, "req-1");
-        assert!(n.contains(r#"{"action":"wait","request_id":"req-1"}"#), "{n}");
     }
 
     #[test]

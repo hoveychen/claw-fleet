@@ -508,9 +508,15 @@ fn set_session_title_tool_def() -> Value {
 
 /// Default deadline for waiting on a user response — matches the
 /// `decision_panel_config` `wait_seconds` default so `fleet__ask` and the
-/// elicitation bridge time out on the same clock.
+/// elicitation bridge time out on the same clock, capped below the client's
+/// per-call timeout (e.g. agy's 3-minute MCP cap) so the card parks cleanly
+/// before the client cuts the call.
 fn fleet_ask_timeout() -> std::time::Duration {
-    crate::decision_panel_config::load().wait_duration()
+    let configured = crate::decision_panel_config::load().wait_duration();
+    match crate::ask_preempt::client_call_ceiling() {
+        Some(ceiling) => configured.min(ceiling),
+        None => configured,
+    }
 }
 
 /// Default heartbeat window for verifying that a consumer (desktop or
@@ -2068,7 +2074,6 @@ fn await_card(
     let poll = std::time::Duration::from_millis(200);
     let started = Instant::now();
     let mut preempt = crate::ask_preempt::Preempter::new(&req.session_id);
-    let ceiling = crate::ask_preempt::client_call_ceiling();
     let response = loop {
         if let Some(r) = crate::mcp_ipc::try_read_response(request_id) {
             break Some(r);
@@ -2087,17 +2092,9 @@ fn await_card(
                 "Fleet consumer heartbeat lost while waiting for your answer.".into(),
             ));
         }
-        let kind = crate::ask_preempt::CardTool::FleetAsk;
-        // A message for the turn, or the client's own per-call cap (agy) about
-        // to cut the call: either way the card steps aside, still open.
-        let notice = if preempt.poll() {
-            Some(crate::ask_preempt::detached_notice(kind, request_id))
-        } else if ceiling.is_some_and(|c| started.elapsed() >= c) {
-            Some(crate::ask_preempt::ceiling_notice(kind, request_id))
-        } else {
-            None
-        };
-        if let Some(notice) = notice {
+        if preempt.poll() {
+            let kind = crate::ask_preempt::CardTool::FleetAsk;
+            let notice = crate::ask_preempt::detached_notice(kind, request_id);
             crate::ask_preempt::mark_detached(kind, request_id, &req.session_id);
             // An answer that landed before the record existed got no resolved
             // notice; take it here instead of detaching.
@@ -2421,7 +2418,6 @@ fn await_a2ui(
     let poll = std::time::Duration::from_millis(200);
     let started = Instant::now();
     let mut preempt = crate::ask_preempt::Preempter::new(&req.session_id);
-    let ceiling = crate::ask_preempt::client_call_ceiling();
     let response = loop {
         if let Some(r) = crate::mcp_a2ui_ipc::try_read_response(request_id) {
             break Some(r);
@@ -2435,15 +2431,9 @@ fn await_a2ui(
                 "Fleet consumer heartbeat lost while waiting for your A2UI action.".into(),
             ));
         }
-        let kind = crate::ask_preempt::CardTool::A2uiRender;
-        let notice = if preempt.poll() {
-            Some(crate::ask_preempt::detached_notice(kind, request_id))
-        } else if ceiling.is_some_and(|c| started.elapsed() >= c) {
-            Some(crate::ask_preempt::ceiling_notice(kind, request_id))
-        } else {
-            None
-        };
-        if let Some(notice) = notice {
+        if preempt.poll() {
+            let kind = crate::ask_preempt::CardTool::A2uiRender;
+            let notice = crate::ask_preempt::detached_notice(kind, request_id);
             match a2ui_step_aside(req, notice) {
                 Ok(stepped_aside) => return Ok(stepped_aside),
                 Err(r) => break Some(r),
