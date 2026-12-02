@@ -929,7 +929,7 @@ fn subagent_is_in_flight(status: &SessionStatus) -> bool {
 ///
 /// Idempotent: a parent already promoted is `Delegating`, which is not one of
 /// the statuses this overwrites, so a second pass leaves it alone.
-pub(crate) fn promote_delegating_parents(sessions: &mut [SessionInfo]) {
+pub fn promote_delegating_parents(sessions: &mut [SessionInfo]) {
     let active_parent_ids: HashSet<String> = sessions
         .iter()
         .filter(|s| s.is_subagent && subagent_is_in_flight(&s.status))
@@ -967,7 +967,7 @@ pub(crate) fn promote_delegating_parents(sessions: &mut [SessionInfo]) {
 ///
 /// Every subagent counts — including the hidden workflow fan-out agents — so the
 /// per-card rollup reconciles with the global aggregate.
-pub(crate) fn aggregate_subagent_rollup(sessions: &mut [SessionInfo]) {
+pub fn aggregate_subagent_rollup(sessions: &mut [SessionInfo]) {
     let mut cost_by_parent: HashMap<String, f64> = HashMap::new();
     let mut speed_by_parent: HashMap<String, f64> = HashMap::new();
     let mut activity_by_parent: HashMap<String, u64> = HashMap::new();

@@ -631,6 +631,55 @@ fn prune_runs(dir: &Path) {
 
 // ── scan ─────────────────────────────────────────────────────────────────────
 
+/// Current Unix timestamp in seconds.
+fn now_secs() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+/// Output tokens/sec and USD/min over the trailing 5-minute window, matching
+/// `session::stats::StatsAcc::finish_at` and `codex_source::compute_token_stats_at`.
+///
+/// Dividing by `now_secs - first_ts` (rather than `last_ts - first_ts`) lets
+/// both rates decay smoothly as the idle tail grows instead of staying frozen
+/// at a burst's peak until the oldest generation slides out of the window.
+fn compute_rates_at(rows: &[crate::agy_conv::Generation], now_secs: f64) -> (f64, f64) {
+    let window_start = now_secs - 300.0;
+    let mut count = 0usize;
+    let mut total_tokens = 0u64;
+    let mut total_cost = 0.0f64;
+    let mut first_ts = f64::INFINITY;
+
+    for g in rows {
+        if g.timestamp_ms == 0 {
+            continue;
+        }
+        let ts = g.timestamp_ms as f64 / 1000.0;
+        if ts > window_start {
+            count += 1;
+            total_tokens = total_tokens.saturating_add(g.output_tokens);
+            if let Some(c) = generation_cost_usd(g) {
+                total_cost += c;
+            }
+            if ts < first_ts {
+                first_ts = ts;
+            }
+        }
+    }
+
+    if count < 2 {
+        return (0.0, 0.0);
+    }
+    let duration = now_secs - first_ts;
+    if duration > 0.0 {
+        (total_tokens as f64 / duration, total_cost * 60.0 / duration)
+    } else {
+        (0.0, 0.0)
+    }
+}
+
 /// Build the session list from agy's index plus Fleet's run records.
 ///
 /// `conversations_dir` supplies a fallback activity time (the per-conversation
@@ -641,6 +690,18 @@ pub fn build_sessions(
     conversations_dir: Option<&Path>,
     runs: &[RunRecord],
     is_alive: impl Fn(u32) -> bool,
+) -> Vec<SessionInfo> {
+    build_sessions_at(summaries, conversations_dir, runs, is_alive, now_secs())
+}
+
+/// Core of [`build_sessions`] with the wall clock injected so the trailing
+/// 5-minute speed window and idle rate silencing are unit-testable.
+fn build_sessions_at(
+    summaries: &[SummaryRow],
+    conversations_dir: Option<&Path>,
+    runs: &[RunRecord],
+    is_alive: impl Fn(u32) -> bool,
+    now_secs: f64,
 ) -> Vec<SessionInfo> {
     let mut by_key: HashMap<String, Vec<&RunRecord>> = HashMap::new();
     for r in runs {
@@ -678,7 +739,7 @@ pub fn build_sessions(
             ..Default::default()
         };
         if let Some(db) = db.as_deref() {
-            overlay_conversation(&mut s, &conversation(db, &row.conversation_id));
+            overlay_conversation(&mut s, &conversation(db, &row.conversation_id), now_secs);
         }
         if let Some(rs) = by_key.remove(&row.conversation_id) {
             overlay_runs(&mut s, &rs, &is_alive);
@@ -710,14 +771,36 @@ pub fn build_sessions(
         if s.created_at_ms == 0 {
             s.created_at_ms = s.last_activity_ms;
         }
+        // Drop live rates once a session is demonstrably idle or finished,
+        // matching `session::scan::age_out_status` so ended turns never hold
+        // phantom tok/s or $/min in fleet-wide totals.
+        let age_secs = (now_secs - s.last_activity_ms as f64 / 1000.0).max(0.0);
+        let silent = matches!(
+            s.status,
+            SessionStatus::Idle | SessionStatus::RateLimited | SessionStatus::ServerErrored
+        ) || (matches!(
+            s.status,
+            SessionStatus::WaitingInput | SessionStatus::Delegating
+        ) && age_secs >= 30.0);
+        if silent {
+            s.token_speed = 0.0;
+            s.cost_speed_usd_per_min = 0.0;
+        }
+        s.agent_token_speed = s.token_speed;
+        s.agent_last_activity_ms = s.last_activity_ms;
     }
     sessions.sort_by(|a, b| b.last_activity_ms.cmp(&a.last_activity_ms));
     sessions
 }
 
-/// Apply what the decoded conversation knows: token totals, cost, the model of
-/// the latest generation, and the last decoded message as the preview.
-fn overlay_conversation(s: &mut SessionInfo, conv: &crate::agy_conv::Conversation) {
+/// Apply what the decoded conversation knows: token totals, cost, live speed
+/// rates, the model of the latest generation, and the last decoded message as
+/// the preview.
+fn overlay_conversation(
+    s: &mut SessionInfo,
+    conv: &crate::agy_conv::Conversation,
+    now_secs: f64,
+) {
     let (input, output) = conv.generations.totals();
     s.total_input_tokens = input;
     s.total_output_tokens = output;
@@ -729,6 +812,11 @@ fn overlay_conversation(s: &mut SessionInfo, conv: &crate::agy_conv::Conversatio
         .filter_map(generation_cost_usd)
         .sum();
     s.agent_total_cost_usd = s.total_cost_usd;
+    let (token_speed, cost_speed_usd_per_min) =
+        compute_rates_at(&conv.generations.rows, now_secs);
+    s.token_speed = token_speed;
+    s.agent_token_speed = token_speed;
+    s.cost_speed_usd_per_min = cost_speed_usd_per_min;
     if let Some(m) = conv.generations.last_model() {
         s.model = Some(m.to_string());
     }
@@ -2533,5 +2621,126 @@ mod tests {
             );
             assert!(format_agy_error_preview(err).contains("重新登录"));
         }
+    }
+
+    #[test]
+    fn compute_rates_at_uses_trailing_5min_window_and_decays_against_now() {
+        use crate::agy_conv::Generation;
+
+        let base_ms = 1_795_000_000_000u64; // 2026-11-18, neon = $3/M in, $15/M out
+        let mk = |offset_secs: i64, out_tokens: u64| Generation {
+            key: format!("g-{offset_secs}"),
+            timestamp_ms: (base_ms as i64 + offset_secs * 1000) as u64,
+            model: Some("gemini-4-neon-high".into()),
+            input_tokens: 0,
+            output_tokens: out_tokens,
+            ..Default::default()
+        };
+
+        // Fewer than 2 generations in window → (0, 0).
+        let now = base_ms as f64 / 1000.0 + 60.0;
+        assert_eq!(compute_rates_at(&[mk(10, 1000)], now), (0.0, 0.0));
+
+        // Out-of-window generation (-400s) is excluded; two in-window rows at +0s and +30s
+        // measured at +60s → duration = 60s, tokens = 6000 → 100 tok/s.
+        // Cost = 6000 * $15 / 1e6 = $0.09 over 60s → $0.09/min.
+        let rows = [mk(-400, 999_999), mk(30, 4_000), mk(0, 2_000)];
+        let (tok_s, usd_min) = compute_rates_at(&rows, now);
+        assert!((tok_s - 100.0).abs() < 1e-6, "got {tok_s}");
+        assert!((usd_min - 0.09).abs() < 1e-9, "got {usd_min}");
+
+        // Measuring 60s later (+120s) decays both rates smoothly by half.
+        let (tok_s_later, usd_min_later) = compute_rates_at(&rows, now + 60.0);
+        assert!((tok_s_later - 50.0).abs() < 1e-6, "got {tok_s_later}");
+        assert!((usd_min_later - 0.045).abs() < 1e-9, "got {usd_min_later}");
+    }
+
+    #[test]
+    fn build_sessions_at_populates_speed_for_active_and_zeros_for_idle_or_stale_waiting() {
+        use crate::agy_conv::fixture::*;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let conv_dir = tmp.path().join("conversations");
+        std::fs::create_dir_all(&conv_dir).unwrap();
+        let db = conv_dir.join("c-spd.db");
+        // Two generations at +0s and +4s totalling 1_000_000 output tokens and $18.00 (neon).
+        conversation_db(
+            &db,
+            &[],
+            &[
+                generation(
+                    None,
+                    Some("gemini-4-neon-high"),
+                    500_000,
+                    0,
+                    500_000,
+                    500_000,
+                    0,
+                    "resp-1",
+                    Some(1_795_000_000_000),
+                ),
+                generation(
+                    None,
+                    Some("gemini-4-neon-high"),
+                    500_000,
+                    0,
+                    500_000,
+                    500_000,
+                    0,
+                    "resp-2",
+                    Some(1_795_000_004_000),
+                ),
+            ],
+        );
+
+        let running_row = SummaryRow {
+            conversation_id: "c-spd".into(),
+            workspace_path: Some("/tmp/ws".into()),
+            status: "CASCADE_RUN_STATUS_RUNNING".into(),
+            last_modified_ms: Some(1_795_000_004_000),
+            ..Default::default()
+        };
+        // At +10s from the first gen (6s after the second), an Active session reports live speed.
+        let now_active = 1_795_000_010.0;
+        let active = build_sessions_at(&[running_row.clone()], Some(&conv_dir), &[], |_| false, now_active);
+        assert_eq!(active[0].status, SessionStatus::Active);
+        assert!((active[0].token_speed - 100_000.0).abs() < 1.0, "got {}", active[0].token_speed);
+        assert_eq!(active[0].agent_token_speed, active[0].token_speed);
+        assert!((active[0].cost_speed_usd_per_min - 108.0).abs() < 1e-3, "got {}", active[0].cost_speed_usd_per_min);
+
+        // An Idle session with the exact same recent generations must silence both rates.
+        let idle_row = SummaryRow {
+            status: "CASCADE_RUN_STATUS_IDLE".into(),
+            ..running_row.clone()
+        };
+        let idle = build_sessions_at(&[idle_row.clone()], Some(&conv_dir), &[], |_| false, now_active);
+        assert_eq!(idle[0].status, SessionStatus::Idle);
+        assert_eq!(idle[0].token_speed, 0.0);
+        assert_eq!(idle[0].agent_token_speed, 0.0);
+        assert_eq!(idle[0].cost_speed_usd_per_min, 0.0);
+
+        // A WaitingInput session keeps speed within 30s, then zeros at >= 30s idle.
+        let ended_run = RunRecord {
+            meta: RunMeta {
+                run_id: "r-done".into(),
+                kind: "new".into(),
+                workspace: "/tmp/ws".into(),
+                prompt: "hi".into(),
+                started_ms: 1_795_000_000_000,
+                ended_ms: Some(1_795_000_004_000),
+                exit_code: Some(0),
+                conversation_id: Some("c-spd".into()),
+                ..Default::default()
+            },
+            outcome: RunOutcome { status: Some("DONE".into()), ..Default::default() },
+            stderr_tail: None,
+        };
+        let fresh_wait = build_sessions_at(&[idle_row.clone()], Some(&conv_dir), &[ended_run.clone()], |_| false, 1_795_000_020.0);
+        assert_eq!(fresh_wait[0].status, SessionStatus::WaitingInput);
+        assert!(fresh_wait[0].token_speed > 0.0);
+        let stale_wait = build_sessions_at(&[idle_row], Some(&conv_dir), &[ended_run], |_| false, 1_795_000_040.0);
+        assert_eq!(stale_wait[0].status, SessionStatus::WaitingInput);
+        assert_eq!(stale_wait[0].token_speed, 0.0);
+        assert_eq!(stale_wait[0].cost_speed_usd_per_min, 0.0);
     }
 }

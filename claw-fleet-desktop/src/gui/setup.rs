@@ -511,6 +511,7 @@ pub(crate) async fn get_source_usage(
     {
         let summary = match source.as_str() {
             "codex" => Some(ui_types::SourceUsageSummary::from_codex(&val)),
+            "agy" => serde_json::from_value::<ui_types::SourceUsageSummary>(val.clone()).ok(),
             _ => None,
         };
         if let Some(summary) = summary {

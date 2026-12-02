@@ -1076,6 +1076,7 @@ fn build_tray_menu(
             let source_label = match summary.source.as_str() {
                 "claude" => "Claude",
                 "codex" => "Codex",
+                "agy" => "Antigravity",
                 other => other,
             };
             let line = format!("{}\t{}", source_label, parts.join("\t"));
