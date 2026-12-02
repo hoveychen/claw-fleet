@@ -767,6 +767,11 @@ pub struct RunMeta {
     /// resume of a conversation the user opened in agy by hand.
     #[serde(default)]
     pub entrypoint: Option<String>,
+    /// True when Fleet detected that the conversation DB already settled on a
+    /// terminal assistant turn while the headless `agy` process hung after an
+    /// upstream stream interruption, and closed the run out cleanly.
+    #[serde(default)]
+    pub settled_clean: bool,
 }
 
 /// What agy's stream-json said about a turn.
@@ -855,6 +860,9 @@ impl RunRecord {
 
     /// Raw error text of a failed turn, verbatim from agy.
     pub fn error_text(&self) -> Option<String> {
+        if self.meta.settled_clean {
+            return None;
+        }
         if let Some(e) = self.outcome.error.as_deref().filter(|e| !e.is_empty()) {
             return Some(e.to_string());
         }
@@ -871,7 +879,7 @@ impl RunRecord {
     }
 
     fn ended(&self) -> bool {
-        self.outcome.status.is_some() || self.meta.ended_ms.is_some()
+        self.meta.settled_clean || self.outcome.status.is_some() || self.meta.ended_ms.is_some()
     }
 }
 
@@ -1560,6 +1568,7 @@ fn launch(
         ended_ms: None,
         exit_code: None,
         entrypoint: l.entrypoint.map(str::to_string),
+        settled_clean: false,
     };
     write_meta(&dir, &meta)?;
     let out_path = dir.join(format!("{run_id}.out"));
@@ -1611,14 +1620,19 @@ fn launch(
         let outcome = std::fs::read_to_string(&reaper_out)
             .map(|t| parse_run_output(&t))
             .unwrap_or_default();
+        let mut settled_clean = false;
         update_meta(&reaper_dir, &reaper_run, |m| {
+            if m.settled_clean {
+                settled_clean = true;
+                return;
+            }
             m.ended_ms = Some(now_ms());
             m.exit_code = code.or(Some(-1));
             if m.conversation_id.is_none() {
                 m.conversation_id = outcome.conversation_id.clone();
             }
         });
-        on_exit(code == Some(0) && !outcome.failed());
+        on_exit(settled_clean || (code == Some(0) && !outcome.failed()));
     });
 
     // Wait for agy to name the conversation, or to end the turn without one.
@@ -1769,6 +1783,63 @@ pub fn is_known_session(session_id: &str) -> bool {
     runs_dir().is_some_and(|d| !load_runs_for_session(&d, id).is_empty())
 }
 
+/// How long a conversation DB and run `.out` must stay quiet after a terminal
+/// `PLANNER_RESPONSE`/`FINISH` step before a still-alive `agy` process is
+/// treated as a post-interrupt zombie that missed its own exit.
+const STUCK_FINISH_GRACE_MS: u64 = 15_000;
+
+/// Detect a Fleet-started `agy` run whose headless CLI process hung after an
+/// upstream stream interruption while agy's backend finished the turn in the
+/// conversation DB. Returns the terminal step's timestamp when all guards pass:
+///
+/// 1. The conversation's last step settled as a terminal assistant turn (no
+///    pending tool calls) *after* this run started (not a prior turn's tail).
+/// 2. Neither the DB/WAL nor the run's `.out` has been modified for at least
+///    [`STUCK_FINISH_GRACE_MS`], so a normally exiting turn settles on its own.
+fn stuck_finished_turn_ms(
+    last: &RunRecord,
+    conv_tail_end_ms: Option<u64>,
+    db_mtime_ms: Option<u64>,
+    out_mtime_ms: Option<u64>,
+    now: u64,
+) -> Option<u64> {
+    let turn_end = conv_tail_end_ms?;
+    if turn_end <= last.meta.started_ms {
+        return None;
+    }
+    let newest = turn_end
+        .max(db_mtime_ms.unwrap_or(0))
+        .max(out_mtime_ms.unwrap_or(0));
+    if now.saturating_sub(newest) < STUCK_FINISH_GRACE_MS {
+        return None;
+    }
+    Some(turn_end)
+}
+
+/// Persist a clean close-out for a stuck-but-finished run *before* killing its
+/// hung CLI process so a trailing `error: interrupted` from SIGTERM/SIGKILL
+/// never turns a completed turn into a failure.
+fn settle_stuck_run_on_disk(
+    runs_dir: &Path,
+    run_id: &str,
+    session_id: &str,
+    pid: u32,
+    turn_end_ms: u64,
+) {
+    update_meta(runs_dir, run_id, |m| {
+        m.settled_clean = true;
+        m.ended_ms.get_or_insert(turn_end_ms);
+        m.exit_code = Some(0);
+        if m.conversation_id.is_none() {
+            m.conversation_id = Some(session_id.to_string());
+        }
+    });
+    crate::log_debug(&format!(
+        "agy: settling stuck finished run {run_id} (session {session_id}, pid {pid}, turn_end_ms={turn_end_ms})"
+    ));
+    let _ = crate::session::kill_pid_impl(pid);
+}
+
 /// Probe one agy session without running a full scan. Returns `None` when
 /// `session_id` does not belong to agy.
 pub fn probe_session(session_id: &str) -> Option<AgyProbe> {
@@ -1776,12 +1847,20 @@ pub fn probe_session(session_id: &str) -> Option<AgyProbe> {
     if id.is_empty() || id.contains(['/', '\\']) || id.contains("..") {
         return None;
     }
-    probe_session_in(
+    let dir = runs_dir();
+    let home = agy_home();
+    let (probe, stuck) = probe_session_at(
         id,
-        runs_dir().as_deref(),
-        agy_home().as_deref(),
+        dir.as_deref(),
+        home.as_deref(),
         &crate::session::is_process_alive,
-    )
+        now_ms(),
+        crate::codex_source::session_has_pending_decision(id),
+    );
+    if let (Some(d), Some((run_id, pid, turn_end_ms))) = (dir.as_deref(), stuck) {
+        settle_stuck_run_on_disk(d, &run_id, id, pid, turn_end_ms);
+    }
+    probe
 }
 
 fn load_runs_for_session(dir: &Path, session_id: &str) -> Vec<(RunRecord, Option<u64>)> {
@@ -1860,12 +1939,24 @@ fn agy_error_verdict(err: &str, exit_code: Option<i32>) -> crate::session_probe:
     TailVerdict::Fatal(crate::process_util::truncate_chars(trimmed, 200))
 }
 
+#[cfg(test)]
 fn probe_session_in(
     session_id: &str,
     runs_dir: Option<&Path>,
     home: Option<&Path>,
     is_alive: &impl Fn(u32) -> bool,
 ) -> Option<AgyProbe> {
+    probe_session_at(session_id, runs_dir, home, is_alive, now_ms(), false).0
+}
+
+fn probe_session_at(
+    session_id: &str,
+    runs_dir: Option<&Path>,
+    home: Option<&Path>,
+    is_alive: &impl Fn(u32) -> bool,
+    now: u64,
+    has_pending_decision: bool,
+) -> (Option<AgyProbe>, Option<(String, u32, u64)>) {
     use crate::session_probe::TailVerdict;
 
     let matched_runs = runs_dir
@@ -1883,11 +1974,35 @@ fn probe_session_in(
     if let Some((last, out_mtime)) = matched_runs.last() {
         let running = !last.ended() && last.meta.pid.is_some_and(is_alive);
         if running {
-            return Some(AgyProbe {
-                running: true,
-                tail: TailVerdict::InFlight,
-                mtime_ms: out_mtime.or(Some(last.meta.started_ms)),
-            });
+            if !has_pending_decision {
+                let conv_tail_end_ms = db_path
+                    .as_deref()
+                    .and_then(|p| conversation(p, session_id).tail_turn_ended_ms);
+                if let Some(turn_end_ms) =
+                    stuck_finished_turn_ms(last, conv_tail_end_ms, db_mtime, *out_mtime, now)
+                {
+                    let stuck = last
+                        .meta
+                        .pid
+                        .map(|pid| (last.meta.run_id.clone(), pid, turn_end_ms));
+                    return (
+                        Some(AgyProbe {
+                            running: false,
+                            tail: TailVerdict::Ended,
+                            mtime_ms: Some(turn_end_ms),
+                        }),
+                        stuck,
+                    );
+                }
+            }
+            return (
+                Some(AgyProbe {
+                    running: true,
+                    tail: TailVerdict::InFlight,
+                    mtime_ms: out_mtime.or(Some(last.meta.started_ms)),
+                }),
+                None,
+            );
         }
         let run_mtime = last
             .meta
@@ -1900,39 +2015,51 @@ fn probe_session_in(
             let summary_running = row.status.contains("RUNNING") && !row.killed;
             let summary_mtime = row.last_modified_ms.max(db_mtime);
             if summary_running && summary_mtime > run_mtime {
-                return Some(AgyProbe {
-                    running: true,
-                    tail: TailVerdict::InFlight,
-                    mtime_ms: summary_mtime,
-                });
+                return (
+                    Some(AgyProbe {
+                        running: true,
+                        tail: TailVerdict::InFlight,
+                        mtime_ms: summary_mtime,
+                    }),
+                    None,
+                );
             }
         }
         if let Some(err) = last.error_text() {
-            return Some(AgyProbe {
-                running: false,
-                tail: agy_error_verdict(&err, last.meta.exit_code),
-                mtime_ms: run_mtime,
-            });
+            return (
+                Some(AgyProbe {
+                    running: false,
+                    tail: agy_error_verdict(&err, last.meta.exit_code),
+                    mtime_ms: run_mtime,
+                }),
+                None,
+            );
         }
         if last.ended() {
-            return Some(AgyProbe {
-                running: false,
-                tail: TailVerdict::Ended,
-                mtime_ms: run_mtime,
-            });
+            return (
+                Some(AgyProbe {
+                    running: false,
+                    tail: TailVerdict::Ended,
+                    mtime_ms: run_mtime,
+                }),
+                None,
+            );
         }
         // Not ended and pid is gone: the turn died mid-flight without writing a result.
-        return Some(AgyProbe {
-            running: false,
-            tail: TailVerdict::InFlight,
-            mtime_ms: run_mtime,
-        });
+        return (
+            Some(AgyProbe {
+                running: false,
+                tail: TailVerdict::InFlight,
+                mtime_ms: run_mtime,
+            }),
+            None,
+        );
     }
 
     // No Fleet run records (expired or started in agy's own TUI): fall back to
     // agy's conversation database and summary index.
     if summary.is_none() && db_path.is_none() {
-        return None;
+        return (None, None);
     }
     let summary_running = summary
         .as_ref()
@@ -1941,15 +2068,18 @@ fn probe_session_in(
         .as_ref()
         .and_then(|r| r.last_modified_ms)
         .max(db_mtime);
-    Some(AgyProbe {
-        running: summary_running,
-        tail: if summary_running {
-            TailVerdict::InFlight
-        } else {
-            TailVerdict::Ended
-        },
-        mtime_ms: mtime,
-    })
+    (
+        Some(AgyProbe {
+            running: summary_running,
+            tail: if summary_running {
+                TailVerdict::InFlight
+            } else {
+                TailVerdict::Ended
+            },
+            mtime_ms: mtime,
+        }),
+        None,
+    )
 }
 
 /// Close out run records whose process is gone but whose end was never
@@ -1983,6 +2113,53 @@ fn settle_orphan_runs(dir: &Path, runs: &mut [RunRecord], is_alive: &impl Fn(u32
         r.meta.exit_code = Some(code);
         if r.meta.conversation_id.is_none() {
             r.meta.conversation_id = conv;
+        }
+    }
+}
+
+/// Close out still-alive Fleet runs whose conversation DB has already settled
+/// on a terminal assistant turn and stayed quiet past [`STUCK_FINISH_GRACE_MS`].
+/// This recovers from headless `agy` processes that hang after an upstream
+/// stream interruption while agy's backend finishes the turn.
+fn settle_stuck_runs(
+    dir: &Path,
+    conversations_dir: &Path,
+    runs: &mut [RunRecord],
+    is_alive: &impl Fn(u32) -> bool,
+    now: u64,
+) {
+    for r in runs.iter_mut() {
+        if r.ended() {
+            continue;
+        }
+        let Some(pid) = r.meta.pid else { continue };
+        if !is_alive(pid) {
+            continue;
+        }
+        let Some(conv_id) = r.conversation_id().map(str::to_string) else {
+            continue;
+        };
+        if crate::codex_source::session_has_pending_decision(&conv_id) {
+            continue;
+        }
+        let db = conversations_dir.join(format!("{conv_id}.db"));
+        if !db.is_file() {
+            continue;
+        }
+        let db_mtime = mtime_ms(&db).max(mtime_ms(&wal_path(&db)));
+        let out_mtime = mtime_ms(&dir.join(format!("{}.out", r.meta.run_id)));
+        let conv = conversation(&db, &conv_id);
+        let Some(turn_end_ms) =
+            stuck_finished_turn_ms(r, conv.tail_turn_ended_ms, db_mtime, out_mtime, now)
+        else {
+            continue;
+        };
+        settle_stuck_run_on_disk(dir, &r.meta.run_id, &conv_id, pid, turn_end_ms);
+        r.meta.settled_clean = true;
+        r.meta.ended_ms = Some(turn_end_ms);
+        r.meta.exit_code = Some(0);
+        if r.meta.conversation_id.is_none() {
+            r.meta.conversation_id = Some(conv_id);
         }
     }
 }
@@ -2055,6 +2232,15 @@ impl AgentSource for AgySource {
             Some(d) => {
                 let mut runs = load_runs(&d);
                 settle_orphan_runs(&d, &mut runs, &crate::session::is_process_alive);
+                if let Some(conv_dir) = home.as_ref().map(|h| h.join("conversations")) {
+                    settle_stuck_runs(
+                        &d,
+                        &conv_dir,
+                        &mut runs,
+                        &crate::session::is_process_alive,
+                        now_ms(),
+                    );
+                }
                 runs
             }
             None => Vec::new(),
@@ -3223,5 +3409,153 @@ mod tests {
         assert_eq!(stale_wait[0].status, SessionStatus::WaitingInput);
         assert_eq!(stale_wait[0].token_speed, 0.0);
         assert_eq!(stale_wait[0].cost_speed_usd_per_min, 0.0);
+    }
+
+    #[test]
+    fn probe_session_treats_stuck_finished_run_as_ended_after_grace_period() {
+        use crate::agy_conv::fixture::{sf, step};
+        use crate::session_probe::TailVerdict;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let runs_dir = tmp.path().join("runs");
+        let agy_home = tmp.path().join("agy");
+        let conv_dir = agy_home.join("conversations");
+        std::fs::create_dir_all(&runs_dir).unwrap();
+        std::fs::create_dir_all(&conv_dir).unwrap();
+
+        // Build a conversation DB with an abandoned PENDING step followed by a
+        // DONE terminal planner response (matching post-interrupt recovery).
+        let conv_id = "conv-stuck";
+        let db = conv_dir.join(format!("{conv_id}.db"));
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER, has_subtrajectory INTEGER, step_format INTEGER, step_payload BLOB, metadata BLOB)",
+            [],
+        )
+        .unwrap();
+        let turn_end_ms: u64 = 1_796_192_000_000;
+        let p_pending = step(1, turn_end_ms - 60_000, 23, &sf(1, "a.rs"), &[]);
+        let p_done = step(3, turn_end_ms, 20, &sf(1, "all done"), &[]);
+        conn.execute(
+            "INSERT INTO steps VALUES (0, 1, 0, 0, ?1, X'')",
+            [&p_pending],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO steps VALUES (1, 3, 0, 0, ?1, X'')",
+            [&p_done],
+        )
+        .unwrap();
+        drop(conn);
+
+        let meta = RunMeta {
+            run_id: "r-stuck".into(),
+            kind: "new".into(),
+            workspace: "/tmp/ws".into(),
+            prompt: "do task".into(),
+            started_ms: turn_end_ms - 120_000,
+            pid: Some(7777),
+            conversation_id: Some(conv_id.into()),
+            ..Default::default()
+        };
+        write_meta(&runs_dir, &meta).unwrap();
+        std::fs::write(
+            runs_dir.join("r-stuck.out"),
+            format!(r#"{{"event":"init","conversation_id":"{conv_id}"}}"#),
+        )
+        .unwrap();
+
+        // Use a `now` well past both turn_end_ms and the temp files' real mtime.
+        let file_mtime = mtime_ms(&db)
+            .unwrap_or(0)
+            .max(mtime_ms(&runs_dir.join("r-stuck.out")).unwrap_or(0));
+        let quiet_base = turn_end_ms.max(file_mtime);
+
+        // 1. Within grace window: still treated as running so normal exit wins.
+        let (within, stuck_within) = probe_session_at(
+            conv_id,
+            Some(&runs_dir),
+            Some(&agy_home),
+            &|pid| pid == 7777,
+            quiet_base + STUCK_FINISH_GRACE_MS - 1_000,
+            false,
+        );
+        assert_eq!(within.as_ref().map(|p| (p.running, &p.tail)), Some((true, &TailVerdict::InFlight)));
+        assert!(stuck_within.is_none());
+
+        // 2. Past grace window: detected as cleanly ended and flagged to settle.
+        let (past, stuck_past) = probe_session_at(
+            conv_id,
+            Some(&runs_dir),
+            Some(&agy_home),
+            &|pid| pid == 7777,
+            quiet_base + STUCK_FINISH_GRACE_MS + 1_000,
+            false,
+        );
+        let p = past.expect("must probe stuck conversation");
+        assert!(!p.running);
+        assert_eq!(p.tail, TailVerdict::Ended);
+        assert_eq!(p.mtime_ms, Some(turn_end_ms));
+        assert_eq!(stuck_past, Some(("r-stuck".to_string(), 7777, turn_end_ms)));
+
+        // 3. Pending decision card protects the live process from settling.
+        let (parked, stuck_parked) = probe_session_at(
+            conv_id,
+            Some(&runs_dir),
+            Some(&agy_home),
+            &|pid| pid == 7777,
+            quiet_base + STUCK_FINISH_GRACE_MS + 1_000,
+            true,
+        );
+        assert_eq!(parked.as_ref().map(|p| p.running), Some(true));
+        assert!(stuck_parked.is_none());
+
+        // 4. Previous turn's tail (turn_end_ms <= started_ms) must never close a newer resume run.
+        let newer = RunMeta {
+            run_id: "r-newer".into(),
+            kind: "resume".into(),
+            workspace: "/tmp/ws".into(),
+            prompt: "follow up".into(),
+            started_ms: turn_end_ms + 5_000,
+            pid: Some(8888),
+            conversation_id: Some(conv_id.into()),
+            ..Default::default()
+        };
+        write_meta(&runs_dir, &newer).unwrap();
+        let (resumed, stuck_resumed) = probe_session_at(
+            conv_id,
+            Some(&runs_dir),
+            Some(&agy_home),
+            &|pid| pid == 8888,
+            quiet_base + STUCK_FINISH_GRACE_MS + 60_000,
+            false,
+        );
+        assert_eq!(resumed.as_ref().map(|p| p.running), Some(true));
+        assert!(stuck_resumed.is_none());
+    }
+
+    #[test]
+    fn settled_clean_run_ignores_trailing_interrupted_error() {
+        let r = RunRecord {
+            meta: RunMeta {
+                run_id: "r-clean".into(),
+                kind: "new".into(),
+                workspace: "/tmp/ws".into(),
+                prompt: "hi".into(),
+                started_ms: 1_000,
+                ended_ms: Some(5_000),
+                exit_code: Some(0),
+                settled_clean: true,
+                ..Default::default()
+            },
+            outcome: RunOutcome {
+                status: Some("ERROR".into()),
+                error: Some("interrupted".into()),
+                ..Default::default()
+            },
+            stderr_tail: Some("interrupted".into()),
+        };
+        assert!(r.ended());
+        assert_eq!(r.error_text(), None);
     }
 }
