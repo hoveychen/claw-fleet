@@ -764,6 +764,34 @@ impl LocalBackend {
             .iter()
             .any(|s| matches!(s.watch_strategy(), WatchStrategy::Poll(_)));
         if has_poll_sources {
+            // Fast 1s live-tail follower for polling sources (e.g. `agy://`, `dsh://`).
+            // The filesystem watcher above only sees `.jsonl` files, so without this
+            // loop the main detail view never received `session-tail` for poll sources.
+            // Idle cost is near zero: it only calls `tail_incremental` when the
+            // currently-viewed session belongs to a `WatchStrategy::Poll` source.
+            {
+                let app_tail = app.clone();
+                let sources_tail = sources.clone();
+                let watch_tail = watch.clone();
+                let running_tail = running.clone();
+                std::thread::spawn(move || {
+                    loop {
+                        std::thread::sleep(Duration::from_secs(1));
+                        if !running_tail.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        if let Some(vpath) = watch_tail.current_path() {
+                            emit_poll_tail_lines(
+                                sources_tail.as_slice(),
+                                &vpath,
+                                &app_tail,
+                                &watch_tail,
+                            );
+                        }
+                    }
+                });
+            }
+
             let app3 = app.clone();
             let sess3 = sessions.clone();
             let sources3 = sources.clone();
@@ -2054,6 +2082,32 @@ fn emit_tail_lines(
     }
 }
 
+/// Incremental `session-tail` push for non-filesystem (`WatchStrategy::Poll`)
+/// sources such as `agy://` and `dsh://`. No-op when `path` belongs to a
+/// filesystem-watched source (handled by `emit_tail_lines`).
+fn emit_poll_tail_lines(
+    sources: &[Box<dyn AgentSource>],
+    path: &str,
+    app: &AppHandle,
+    watch: &crate::WatchState,
+) {
+    let Some(source) = find_source_for_path(sources, path) else {
+        return;
+    };
+    if !matches!(source.watch_strategy(), WatchStrategy::Poll(_)) {
+        return;
+    }
+    let mut guard = watch.offset.lock().unwrap();
+    let Ok((mut lines, new_offset)) = source.tail_incremental(path, *guard) else {
+        return;
+    };
+    *guard = new_offset;
+    claw_fleet_core::message_trim::trim_messages_for_transport(&mut lines);
+    if !lines.is_empty() {
+        let _ = app.emit("session-tail", &lines);
+    }
+}
+
 /// Compute what a filesystem watch should track for `path`, returning the
 /// on-disk path string to store in [`WatchState`] plus the current file size
 /// (the tail offset to start from).
@@ -2343,15 +2397,10 @@ impl LocalBackend {
             .ok_or_else(|| format!("No agent source can handle path: {path}"))?;
         let Some(offset) = offset else {
             // Cursor-only: where does the transcript end right now? Sources
-            // without a file on disk (dsh) report 0, which their
-            // `tail_incremental` treats as "from the beginning" — the same
-            // contract the watcher already relies on.
-            let size = source
-                .resolve_file_path(path)
-                .and_then(|p| std::fs::metadata(p).ok())
-                .map(|m| m.len())
-                .unwrap_or(0);
-            return Ok((Vec::new(), size));
+            // like `agy` return their change fingerprint; filesystem sources
+            // return the current byte size; sources without a cursor return 0.
+            let cursor = source.tail_cursor(path).unwrap_or(0);
+            return Ok((Vec::new(), cursor));
         };
         let (mut lines, new_offset) = source.tail_incremental(path, offset)?;
         // Same trim as `get_messages_tail` and the watcher's `emit_tail_lines`:
@@ -2879,10 +2928,15 @@ impl LocalBackend {
 
     pub fn start_watch(&self, path: String) -> Result<u64, String> {
         match watch_start_target(&self.sources, &path)? {
-            // Non-filesystem (polling) source — nothing to tail on disk.
+            // Non-filesystem (polling) source — seed with the source's current
+            // tail cursor so the 1s poll-tail loop only emits genuinely new
+            // messages instead of re-sending the tail window on its first tick.
             None => {
-                self.watch.set(path, 0);
-                Ok(0)
+                let cursor = find_source_for_path(&self.sources, &path)
+                    .and_then(|s| s.tail_cursor(&path).ok())
+                    .unwrap_or(0);
+                self.watch.set(path, cursor);
+                Ok(cursor)
             }
             Some((real_path, size)) => {
                 self.watch.set(real_path, size);

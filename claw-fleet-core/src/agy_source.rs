@@ -1425,6 +1425,7 @@ pub fn detail_messages(
 /// conversation database (+WAL), agy's prompt history and Fleet's run records
 /// for the session. Never 0 — 0 is the "start from the beginning" offset
 /// clients seed poll-type sources with.
+#[cfg(test)]
 fn detail_fingerprint(key: &str, db: Option<&Path>, history: Option<&Path>, runs: &[RunRecord]) -> u64 {
     use std::hash::{Hash as _, Hasher as _};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -1439,6 +1440,51 @@ fn detail_fingerprint(key: &str, db: Option<&Path>, history: Option<&Path>, runs
         r.meta.ended_ms.hash(&mut h);
         r.outcome.status.hash(&mut h);
         r.outcome.conversation_id.hash(&mut h);
+    }
+    (h.finish() & crate::agent_source::JS_SAFE_CURSOR_MASK) | 1
+}
+
+/// Fast change fingerprint for `tail_cursor`: hashes the conversation DB (+WAL),
+/// `history.jsonl`, and only the run files belonging to `key` (statting `.json`
+/// and `.out` instead of reading every unrelated run in `~/.fleet/agy-runs`).
+fn fast_detail_fingerprint(
+    key: &str,
+    db: Option<&Path>,
+    history: Option<&Path>,
+    runs_dir: Option<&Path>,
+) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    if let Some(db) = db {
+        db_fingerprint(db).hash(&mut h);
+    }
+    if let Some(p) = history {
+        stat_pair(p).hash(&mut h);
+    }
+    if let Some(dir) = runs_dir {
+        let mut matched: Vec<(String, (u64, u64), (u64, u64))> = std::fs::read_dir(dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "json"))
+            .filter_map(|p| {
+                let raw = std::fs::read(&p).ok()?;
+                let meta: RunMeta = serde_json::from_slice(&raw).ok()?;
+                let belongs = meta.conversation_id.as_deref() == Some(key)
+                    || key
+                        .strip_prefix(RUN_ID_PREFIX)
+                        .is_some_and(|rid| rid == meta.run_id)
+                    || meta.conversation_id.as_deref().is_none_or(str::is_empty);
+                if !belongs {
+                    return None;
+                }
+                Some((meta.run_id, stat_pair(&p), stat_pair(&p.with_extension("out"))))
+            })
+            .collect();
+        matched.sort_by(|a, b| a.0.cmp(&b.0));
+        matched.hash(&mut h);
     }
     (h.finish() & crate::agent_source::JS_SAFE_CURSOR_MASK) | 1
 }
@@ -2282,9 +2328,13 @@ impl AgentSource for AgySource {
     /// Only the fingerprint: no message is decoded to start a follow.
     fn tail_cursor(&self, path: &str) -> Result<u64, String> {
         let key = key_of(path);
-        let runs = runs_dir().map(|d| load_runs(&d)).unwrap_or_default();
         let db = (!key.starts_with(RUN_ID_PREFIX)).then(|| conversation_db(key)).flatten();
-        Ok(detail_fingerprint(key, db.as_deref(), history_path().as_deref(), &runs))
+        Ok(fast_detail_fingerprint(
+            key,
+            db.as_deref(),
+            history_path().as_deref(),
+            runs_dir().as_deref(),
+        ))
     }
 
     fn watch_strategy(&self) -> WatchStrategy {
