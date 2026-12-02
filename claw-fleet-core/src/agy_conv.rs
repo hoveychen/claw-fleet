@@ -792,6 +792,26 @@ pub fn decode_steps(conv: &str, steps: &[StepRow]) -> Vec<Value> {
             if has_later_settled {
                 continue;
             }
+            // For a live tool step at the tail that no earlier planner step
+            // announced, emit its synthetic `tool_use` now (uuid `<base>:call`)
+            // so clients show the running tool immediately. The `tool_result`
+            // (uuid `<base>`) is withheld until the step settles, keeping
+            // uuid-based tail dedup intact.
+            if let Some(tool) = tool_step(step) {
+                let call = msg(meta, f::META_TOOL_CALL);
+                let id = call
+                    .and_then(|c| text(c, f::CALL_ID))
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("{base}:call"));
+                if !announced.contains(&id) {
+                    let block = match call {
+                        Some(c) => tool_use_block(c, &id, tool.name),
+                        None => canonical_tool_use_block(&id, tool.name, tool.input),
+                    };
+                    out.push(assistant(format!("{base}:call"), &ts, vec![block]));
+                    announced.insert(id);
+                }
+            }
             break;
         }
 
@@ -1941,6 +1961,33 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(tail_turn_ended_ms(&[finish], 0), Some(1_796_000_200_000));
+    }
+
+    #[test]
+    fn in_flight_tool_step_emits_tool_use_without_freezing_tool_result() {
+        let running = StepRow {
+            idx: 7,
+            payload: step(2, 1_796_000_300_000, 28, &sf(1, "cargo test"), &[]),
+            ..Default::default()
+        };
+        let live_msgs = decode_steps("c", &[running]);
+        assert_eq!(live_msgs.len(), 1, "running tool emits only synthetic tool_use");
+        assert_eq!(live_msgs[0]["uuid"], "agy:c:step:7:call");
+        assert_eq!(live_msgs[0]["message"]["content"][0]["type"], "tool_use");
+        assert_eq!(live_msgs[0]["message"]["content"][0]["name"], "Bash");
+
+        // Once the same step finishes, the tool_use uuid stays identical and
+        // the tool_result arrives under its own uuid.
+        let done = StepRow {
+            idx: 7,
+            payload: step(DONE, 1_796_000_300_000, 28, &cat(&[sf(1, "cargo test"), sf(7, "ok")]), &[]),
+            ..Default::default()
+        };
+        let done_msgs = decode_steps("c", &[done]);
+        assert_eq!(done_msgs.len(), 2);
+        assert_eq!(done_msgs[0]["uuid"], "agy:c:step:7:call");
+        assert_eq!(done_msgs[1]["uuid"], "agy:c:step:7");
+        assert_eq!(done_msgs[1]["message"]["content"][0]["type"], "tool_result");
     }
 
     #[test]
