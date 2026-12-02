@@ -1825,6 +1825,14 @@ fn merge_incremental_sessions(
 
     s.extend(scanned);
 
+    // Roll subagents up onto their parents across the merged list — mirrors
+    // `scan_all_sources` so incremental rescans keep `agent_token_speed`,
+    // `agent_total_cost_usd`, `agent_last_activity_ms` and
+    // `running_subagent_count` accurate for every source (including agy,
+    // codex and dsh, which do not run their own per-source rollup).
+    crate::session::promote_delegating_parents(&mut s);
+    crate::session::aggregate_subagent_rollup(&mut s);
+
     // Re-stamp the out-of-jsonl state for retained AND freshly-scanned sessions.
     // Freshly-scanned ones arrive with `user_mark` / `title_override` / `handoff`
     // unset, and a handoff link can appear while a predecessor's source stays
