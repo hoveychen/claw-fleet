@@ -734,15 +734,19 @@ fn assistant(uuid: String, ts: &str, content: Vec<Value>) -> Value {
 /// assistant, `message.content` blocks), which every Fleet client renders.
 ///
 /// uuids are `agy:<conv>:step:<idx>[:…]` — stable across re-reads, which the
-/// clients' tail dedup relies on. Decoding stops at the first step that is
+/// clients' tail dedup relies on. Decoding stops at a trailing step that is
 /// still being produced (other than a user input): rendering it now would
-/// freeze a half-written message, and skipping just it would reorder the
-/// transcript once it lands.
+/// freeze a half-written message, and skipping it ahead of a queued user input
+/// would reorder the transcript once it lands. However, when agy recovers from
+/// an upstream stream interruption it leaves the interrupted step(s) stuck in
+/// `PENDING` and continues with later settled steps (system message, planner
+/// responses, tools); those abandoned `IN_FLIGHT` rows are skipped so the rest
+/// of the conversation is never truncated.
 pub fn decode_steps(conv: &str, steps: &[StepRow]) -> Vec<Value> {
     let mut out = Vec::new();
     // Tool-call ids an assistant message already announced as `tool_use`.
     let mut announced: HashSet<String> = HashSet::new();
-    for row in steps {
+    for (pos, row) in steps.iter().enumerate() {
         let step = row.payload.as_slice();
         let status = varint(step, f::STEP_STATUS).unwrap_or(row.status);
         let meta = msg(step, f::STEP_METADATA).unwrap_or(row.metadata.as_slice());
@@ -780,6 +784,14 @@ pub fn decode_steps(conv: &str, steps: &[StepRow]) -> Vec<Value> {
             continue;
         }
         if IN_FLIGHT_STATUSES.contains(&status) {
+            let has_later_settled = steps[pos + 1..].iter().any(|later| {
+                let s = later.payload.as_slice();
+                let st = varint(s, f::STEP_STATUS).unwrap_or(later.status);
+                !IN_FLIGHT_STATUSES.contains(&st) && msg(s, f::USER_INPUT).is_none()
+            });
+            if has_later_settled {
+                continue;
+            }
             break;
         }
 
@@ -1515,6 +1527,29 @@ fn conversation_start_ms(conn: &rusqlite::Connection) -> Option<u64> {
 
 // ── one-shot conversation read ───────────────────────────────────────────────
 
+/// If the very last step in `steps` is a settled terminal assistant turn
+/// (`PLANNER_RESPONSE` with no pending tool calls, or `FINISH`), return its
+/// timestamp in ms (falling back to `fallback_ms` when > 0). Returns `None`
+/// while any step at the tail is still in flight, errored/canceled, a tool
+/// call/result, or a user/system message.
+pub fn tail_turn_ended_ms(steps: &[StepRow], fallback_ms: u64) -> Option<u64> {
+    let last = steps.last()?;
+    let step = last.payload.as_slice();
+    let status = varint(step, f::STEP_STATUS).unwrap_or(last.status);
+    if IN_FLIGHT_STATUSES.contains(&status) || status == STATUS_ERROR || status == STATUS_CANCELED {
+        return None;
+    }
+    let is_terminal = msg(step, f::FINISH).is_some()
+        || msg(step, f::PLANNER_RESPONSE).is_some_and(|m| msgs(m, 7).is_empty());
+    if !is_terminal {
+        return None;
+    }
+    let meta = msg(step, f::STEP_METADATA).unwrap_or(last.metadata.as_slice());
+    msg(meta, f::META_CREATED_AT)
+        .and_then(timestamp_ms)
+        .or_else(|| (fallback_ms > 0).then_some(fallback_ms))
+}
+
 /// Everything Fleet reads from one conversation database.
 #[derive(Clone, Debug, Default)]
 pub struct Conversation {
@@ -1522,6 +1557,9 @@ pub struct Conversation {
     pub steps_seen: usize,
     pub steps_skipped: usize,
     pub generations: Generations,
+    /// Epoch ms when the last step settled as a terminal assistant turn (no
+    /// pending tool calls), or `None` if the conversation is still mid-turn.
+    pub tail_turn_ended_ms: Option<u64>,
 }
 
 pub fn read_conversation(db: &Path, conv: &str) -> Result<Conversation, String> {
@@ -1531,11 +1569,13 @@ pub fn read_conversation(db: &Path, conv: &str) -> Result<Conversation, String> 
     let steps = read_steps(&conn)?;
     let fallback = newest_mtime_ms(db).unwrap_or(0);
     let generations = read_generations(&conn, conv, fallback)?;
+    let tail_turn_ended_ms = tail_turn_ended_ms(&steps.rows, fallback);
     Ok(Conversation {
         messages: decode_steps(conv, &steps.rows),
         steps_seen: steps.rows.len(),
         steps_skipped: steps.skipped,
         generations,
+        tail_turn_ended_ms,
     })
 }
 
@@ -1830,6 +1870,77 @@ mod tests {
         let msgs = decode_steps("c", &rows);
         assert_eq!(msgs.len(), 1, "the half-written reply and everything after wait");
         assert_eq!(msgs[0]["message"]["content"], "hi");
+    }
+
+    #[test]
+    fn abandoned_pending_step_after_stream_interrupt_does_not_truncate_later_steps() {
+        // Mirrors real agy stream-interruption recovery: interrupted tool calls
+        // remain in PENDING (1) while agy injects a system message and finishes
+        // later steps up to a DONE planner response.
+        let user = step(DONE, 1_796_000_000_000, 19, &sf(1, "do task"), &[]);
+        let abandoned_tool = step(1, 1_796_000_010_000, 23, &sf(1, "a.rs"), &[]);
+        let sys_recover = step(
+            DONE,
+            1_796_000_020_000,
+            114,
+            &sf(1, "The stream was interrupted. Please continue."),
+            &[],
+        );
+        let final_reply = step(DONE, 1_796_000_050_000, 20, &sf(1, "all done"), &[]);
+        let rows: Vec<StepRow> = [user, abandoned_tool, sys_recover, final_reply]
+            .into_iter()
+            .enumerate()
+            .map(|(i, p)| StepRow { idx: i as i64, payload: p, ..Default::default() })
+            .collect();
+        let msgs = decode_steps("c", &rows);
+        assert_eq!(msgs.len(), 3, "abandoned PENDING step is skipped without dropping later steps");
+        assert_eq!(msgs[0]["message"]["content"], "do task");
+        assert_eq!(msgs[1]["isMeta"], true);
+        assert_eq!(msgs[2]["message"]["content"][0]["text"], "all done");
+        assert_eq!(tail_turn_ended_ms(&rows, 0), Some(1_796_000_050_000));
+    }
+
+    #[test]
+    fn tail_turn_ended_ms_distinguishes_terminal_reply_from_tool_calls_and_in_flight() {
+        let reply = StepRow {
+            idx: 0,
+            payload: step(DONE, 1_796_000_100_000, 20, &sf(1, "done"), &[]),
+            ..Default::default()
+        };
+        assert_eq!(tail_turn_ended_ms(&[reply], 0), Some(1_796_000_100_000));
+
+        // Planner response announcing a tool call is mid-turn, not finished.
+        let call = cat(&[sf(1, "call_1"), sf(2, "run_command"), sf(3, "{}")]);
+        let planner_with_tool = StepRow {
+            idx: 1,
+            payload: step(DONE, 1_796_000_100_000, 20, &cat(&[sf(1, "running"), lf(7, &call)]), &[]),
+            ..Default::default()
+        };
+        assert_eq!(tail_turn_ended_ms(&[planner_with_tool], 0), None);
+
+        // Generating planner response is still in flight.
+        let generating = StepRow {
+            idx: 2,
+            payload: step(8, 1_796_000_100_000, 20, &sf(1, "half"), &[]),
+            ..Default::default()
+        };
+        assert_eq!(tail_turn_ended_ms(&[generating], 0), None);
+
+        // Running tool step is in flight.
+        let running_tool = StepRow {
+            idx: 3,
+            payload: step(2, 1_796_000_100_000, 28, &sf(1, "cargo test"), &[]),
+            ..Default::default()
+        };
+        assert_eq!(tail_turn_ended_ms(&[running_tool], 0), None);
+
+        // Explicit FINISH step ends the turn.
+        let finish = StepRow {
+            idx: 4,
+            payload: step(DONE, 1_796_000_200_000, 12, &sf(2, "finished"), &[]),
+            ..Default::default()
+        };
+        assert_eq!(tail_turn_ended_ms(&[finish], 0), Some(1_796_000_200_000));
     }
 
     #[test]
