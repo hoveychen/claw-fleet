@@ -486,8 +486,8 @@ legacy_note_en = "retired alias, served by V4.1 Flash"
 # No `tier` is written — Google publishes none for Neon / Carbon / Hydrogen,
 # and a guessed tier would make cross-harness mapping pick the wrong peer.
 #
-# agy stays OUT of the guidance model sheet (`render_sheet`'s harness list
-# omits it): agents should not be steered into delegating work there.
+# These static rows are also what the guidance model sheet lists for agy (only
+# when agy is installed); the sheet never spawns `agy models`.
 
 [[model]]
 id = "gemini-4-neon"
