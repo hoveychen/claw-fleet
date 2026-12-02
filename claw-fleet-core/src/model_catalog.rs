@@ -453,8 +453,6 @@ pub fn picker_catalog_full(
     cli_install: impl Fn(&str) -> Option<crate::harness_status::CliInstall>,
     agy_models: impl Fn(bool) -> Option<Vec<crate::agy_source::AgyModel>>,
 ) -> Vec<PickerHarness> {
-    // agy is offered to the pickers but deliberately not to `render_sheet`
-    // (see the agy section of models.toml).
     ["claude-code", "codex", "dsh", "agy"]
         .into_iter()
         .map(|family| {
@@ -594,6 +592,8 @@ fn harness_of(e: &ModelEntry) -> &str {
 fn effort_cell(e: &ModelEntry, locale: &str) -> String {
     match e.efforts.as_deref() {
         Some(l) => l.join("·"),
+        // agy models without a ladder (the orchestrators) take no effort at all.
+        None if harness_of(e) == "agy" => "—".to_string(),
         None => if locale == "zh" { "见 dsh" } else { "ask dsh" }.to_string(),
     }
 }
@@ -639,7 +639,7 @@ pub fn render_sheet_with(locale: &str, is_available: impl Fn(&str) -> bool) -> S
     let zh = locale == "zh";
     let mut s = String::new();
 
-    let families: Vec<&str> = ["claude-code", "codex", "dsh"]
+    let families: Vec<&str> = ["claude-code", "codex", "dsh", "agy"]
         .into_iter()
         .filter(|f| is_available(f))
         .collect();
@@ -647,7 +647,7 @@ pub fn render_sheet_with(locale: &str, is_available: impl Fn(&str) -> bool) -> S
     // machine with no agent installed at all (something rendered this sheet).
     // An empty table helps nobody, so fall back to listing everything.
     let families: Vec<&str> = if families.is_empty() {
-        vec!["claude-code", "codex", "dsh"]
+        vec!["claude-code", "codex", "dsh", "agy"]
     } else {
         families
     };
@@ -656,21 +656,20 @@ pub fn render_sheet_with(locale: &str, is_available: impl Fn(&str) -> bool) -> S
     if zh {
         s.push_str("# Fleet 模型选择速查 (managed by Claw Fleet — do not edit)\n\n");
         s.push_str(
-            "给 subagent、workflow agent 或新会话选模型时用。**默认继承父/会话模型**——\
-它几乎总是对的;只有当你明确判断某一档更合适时才 override。选模型的入口:`Agent` \
-工具的 `model` 参数、`Workflow` 里 `agent()` 的 `opts.model`/`opts.effort`、\
-`fleet` spawn 的 `--model`、`cws dispatch` 的 `--model`/`--effort`。\n\n",
+            "给 subagent、workflow agent 或新会话选模型时用。**默认继承父/会话模型**,\
+只有明确判断另一档更合适时才 override。入口:`Agent` 的 `model`、`Workflow` \
+`agent()` 的 `opts.model`/`opts.effort`、`fleet` spawn 的 `--model`、\
+`cws dispatch` 的 `--model`/`--effort`。\n\n",
         );
         s.push_str("| 模型 | ID | harness | 档次 | 上下文 | effort |\n");
         s.push_str("|---|---|---|---|---|---|\n");
     } else {
         s.push_str("# Fleet model-selection cheat-sheet (managed by Claw Fleet — do not edit)\n\n");
         s.push_str(
-            "Use this when picking a model for a subagent, a workflow agent, or a new \
-session. **Default to inheriting the parent/session model** — it is almost always \
-right; only override when you have a clear reason a different tier fits. The places \
-a model gets chosen: the `Agent` tool's `model` param, `Workflow` `agent()`'s \
-`opts.model`/`opts.effort`, `fleet` spawn's `--model`, and `cws dispatch`'s \
+            "For picking a model for a subagent, a workflow agent or a new session. \
+**Default to inheriting the parent/session model**; override only with a clear reason \
+another tier fits. Where: the `Agent` tool's `model`, `Workflow` `agent()`'s \
+`opts.model`/`opts.effort`, `fleet` spawn's `--model`, `cws dispatch`'s \
 `--model`/`--effort`.\n\n",
         );
         s.push_str("| Model | ID | Harness | Tier | Context | Effort |\n");
@@ -734,76 +733,75 @@ a model gets chosen: the `Agent` tool's `model` param, `Workflow` `agent()`'s \
     if zh {
         if has("dsh") {
             s.push_str(
-                "\n\
-`deepseek-official` 这一路只推 `deepseek-flash`。`deepseek-v4-flash`、\
-`deepseek-v4-flash-vision-exp`、`deepseek-v4-pro` 仍点得动,但都已退役、请求由它承接;\
-**只有 `deepseek-v4-pro` 不收图片输入**。\n",
+                "\n`deepseek-v4-pro` 同样已退役、由 `deepseek-flash` 承接,且**不收图片输入**。\n",
             );
         }
         s.push_str(
             "\n## 档次\n\n\
-- **premium** — 最强推理。硬推理、最终综合、对抗性校验、长程 agentic 主循环。最贵,别拿它做机械活。\n\
-- **standard** — 接近 premium 的编码能力,成本明显更低。日常编码、高吞吐生产的默认选择。\n\
-- **fast** — 最快最便宜。分类、抽取、简单机械活、可并行的大批量 subagent、延迟敏感任务。\n\
+- **premium** — 硬推理、最终综合、对抗性校验、长程主循环。最贵,别做机械活。\n\
+- **standard** — 编码接近 premium、成本明显更低,日常编码默认。\n\
+- **fast** — 分类、抽取、机械活、大批量并行 subagent、延迟敏感任务。\n\
 \n\
-effort 与档次是**两个独立的旋钮**:档次决定用哪个模型,effort 决定它想多久。\
-两边都往上顶最贵。编码和 agentic 一般 `xhigh` 最划算;`low` 给 subagent 和简单\
-任务(更少、更集中的工具调用)。\n",
+effort 与档次是两个独立旋钮,都往上顶最贵。编码和 agentic 一般 `xhigh` 最划算,\
+`low` 给 subagent 和简单任务。\n",
         );
         if has("dsh") {
             s.push_str(
                 "\n\
 ## dsh 怎么点名模型\n\
 \n\
-dsh 把模型拆成 `provider` + `model` 两段,Fleet 的 spawn 用一个字符串表达,\
-以**第一个 `/`** 分界:`openrouter/anthropic/claude-haiku-4.5` → provider \
-`openrouter`,model `anthropic/claude-haiku-4.5`。表里只列 dsh 内置的 \
-`deepseek-official` 路由(有官方公开价目表);经 openrouter 之类第三方 provider \
-的模型不列——同一个模型经不同 provider 价格不同、逐用户不同,要知道本机配了\
-什么就读 `~/.dsh/settings.yaml`,别猜。表里那几行的 effort 梯子是向本机 dsh 实测来的\
-(`off`/`low`/`high`/`max`,**没有 `medium`**,默认 `high`)。没编目的 dsh 模型的 \
-effort 一列显示「见 dsh」——那些的梯子五花八门,得问 dsh 自己。\n",
+写成 `provider/model`,以**第一个 `/`** 分界(`openrouter/anthropic/claude-haiku-4.5`)。\
+表里只列内置的 `deepseek-official`;第三方 provider 配了什么读 `~/.dsh/settings.yaml`,\
+别猜。DeepSeek 的 effort **没有 `medium`**,默认 `high`;「见 dsh」表示梯子要问 dsh。\n",
+            );
+        }
+        if has("agy") {
+            s.push_str(
+                "\n\
+## agy 怎么点名模型\n\
+\n\
+agy 是 Google 的 Antigravity CLI。Gemini 用裸 id,其余模型带 `agy:` 前缀\
+(`agy:claude-opus-5-5`)——裸 `claude-*` 会走 Claude Code。Google 没公布档次,\
+那一列留空;实时列表以 `agy models` 为准。\n",
             );
         }
     } else {
         if has("dsh") {
             s.push_str(
-                "\n\
-The `deepseek-official` route offers just `deepseek-flash`. `deepseek-v4-flash`, \
-`deepseek-v4-flash-vision-exp` and `deepseek-v4-pro` still resolve but are retired and \
-served by it; **only `deepseek-v4-pro` rejects image input**.\n",
+                "\n`deepseek-v4-pro` is retired too (served by `deepseek-flash`) and \
+**rejects image input**.\n",
             );
         }
         s.push_str(
             "\n## Tiers\n\n\
-- **premium** — strongest reasoning. Hard reasoning, final synthesis, adversarial \
-verification, long-horizon agentic main loops. The most expensive; don't spend it on \
-mechanical work.\n\
-- **standard** — near-premium coding at noticeably lower cost. The default for \
-everyday coding and high-throughput production.\n\
-- **fast** — fastest and cheapest. Classification, extraction, simple mechanical work, \
-parallel high-volume subagents, latency-sensitive tasks.\n\
+- **premium** — hard reasoning, final synthesis, adversarial verification, long-horizon \
+main loops. Most expensive; not for mechanical work.\n\
+- **standard** — near-premium coding at noticeably lower cost; the everyday default.\n\
+- **fast** — classification, extraction, mechanical work, high-volume parallel \
+subagents, latency-sensitive tasks.\n\
 \n\
-Tier and effort are **two independent knobs**: the tier picks which model, the effort \
-picks how long it thinks. Turning both up is the expensive corner. `xhigh` is usually \
-the sweet spot for coding and agentic work; `low` suits subagents and simple tasks \
-(fewer, more-consolidated tool calls).\n",
+Tier and effort are independent knobs; both up is the expensive corner. `xhigh` is \
+usually the sweet spot for coding and agentic work, `low` for subagents and simple tasks.\n",
         );
         if has("dsh") {
             s.push_str(
                 "\n\
 ## How dsh names a model\n\
 \n\
-dsh addresses a model as `provider` + `model`. Fleet's spawn carries one string and \
-splits on the **first `/`**: `openrouter/anthropic/claude-haiku-4.5` → provider \
-`openrouter`, model `anthropic/claude-haiku-4.5`. The table lists only dsh's built-in \
-`deepseek-official` route, which has a published price table; models reached through a \
-third-party provider such as openrouter are not listed — the same model costs \
-different amounts through different providers and varies per user. Read \
-`~/.dsh/settings.yaml` to see what this machine has; don't guess. The effort ladders on \
-those rows were measured against this machine's dsh (`off`/`low`/`high`/`max`, \
-**no `medium`**, default `high`). Uncatalogued dsh models show \"ask dsh\" instead — \
-their ladders vary widely, so ask dsh itself.\n",
+Write `provider/model`, split on the **first `/`** \
+(`openrouter/anthropic/claude-haiku-4.5`). Only the built-in `deepseek-official` route \
+is listed; read `~/.dsh/settings.yaml` for third-party providers, don't guess. DeepSeek \
+efforts have **no `medium`** (default `high`); \"ask dsh\" means ask dsh for the ladder.\n",
+            );
+        }
+        if has("agy") {
+            s.push_str(
+                "\n\
+## How agy names a model\n\
+\n\
+agy is Google's Antigravity CLI. Gemini ids are bare; anything else it serves carries \
+`agy:` (`agy:claude-opus-5-5`), because a bare `claude-*` id routes to Claude Code. \
+Google publishes no tiers, so that column is empty; `agy models` is the live list.\n",
             );
         }
     }
@@ -1127,14 +1125,23 @@ mod tests {
     /// use, but a picker may want to show the harness greyed out with a reason
     /// rather than have it silently vanish. Sending the flag lets each client
     /// decide; sending nothing would not.
-    /// agy is pickable but stays out of the guidance sheet in phase 1: Fleet
-    /// cannot read agy session bodies, so agents must not be steered there.
+    /// agy rows join the sheet once agy is installed (Fleet now reads agy
+    /// session bodies live), and vanish with their prose when it is not.
     #[test]
-    fn the_sheet_never_lists_agy_models() {
+    fn the_sheet_lists_agy_models_only_when_agy_is_installed() {
         for locale in ["zh", "en"] {
             let sheet = render_sheet_with(locale, |_| true);
-            assert!(!sheet.contains("gemini-"), "{locale} sheet lists an agy model");
-            assert!(!sheet.contains("agy:"), "{locale} sheet lists a prefixed agy model");
+            assert!(sheet.contains("`gemini-4-neon`"), "{locale}: agy row missing");
+            assert!(sheet.contains("`agy:claude-opus-5-5`"), "{locale}: prefixed agy row missing");
+            let orch = sheet
+                .lines()
+                .find(|l| l.contains("`gemini-pro-orchestrator`"))
+                .expect("orchestrator row");
+            assert!(!orch.contains("dsh"), "{locale}: agy row points at dsh: {orch}");
+
+            let no_agy = render_sheet_with(locale, |f| f != "agy");
+            assert!(!no_agy.contains("gemini-"), "{locale}: agy rows leaked");
+            assert!(!no_agy.contains("agy:"), "{locale}: agy prose leaked");
         }
     }
 
