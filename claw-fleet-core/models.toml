@@ -468,78 +468,44 @@ legacy_note_zh = "退役别名，请求由 V4.1 Flash 承接"
 legacy_note_en = "retired alias, served by V4.1 Flash"
 
 # ── agy (Antigravity CLI) ───────────────────────────────────────────────────
-# agy is Google's coding CLI for personal subscriptions (AI Pro / Ultra). The
-# ids and labels below are the gemini-* lines of `agy models` on agy 1.5.12
-# (2026-11-19), copied verbatim; that command lists models even when the
-# account fails the eligibility check.
+# agy is Google's coding CLI for personal subscriptions (AI Pro / Ultra).
+# At runtime, `picker_catalog()` refreshes this list dynamically from
+# `agy models` (10-minute in-memory TTL, single-flight background refresh) and
+# folds `-low`/`-medium`/`-high`/`-xhigh`/`-max` variants onto their base model
+# with a separate `efforts` ladder.
 #
-# Effort is part of the id (`-high` / `-low`), so no `efforts` are written: the
-# picker offers only "default" and never stacks an `--effort` on top. No `tier`
-# either — Google publishes none for Neon / Argon / Hydrogen, and a guessed tier
-# would make cross-harness mapping pick the wrong peer model.
+# The rows below are the static fallback used on cold start (before the first
+# background fetch finishes), when `agy models` fails, and in deterministic
+# tests. Copied from `agy models` on agy 1.5.12 (2026-12-02) after applying the
+# same folding and `agy:` prefix rules.
 #
-# agy also serves claude-opus-5-5-* / claude-sonnet-5-5-* / gpt-oss-120b-medium.
-# Those are not catalogued here: bare, they route to Claude Code / Codex by
-# shape; reaching them through agy takes `agy:<id>` (agent_source::source_for_model).
+# Non-`gemini-*` models served by agy (such as Claude Opus/Sonnet 5.5) carry
+# the `agy:` prefix so bare `claude-*` ids continue routing to Claude Code.
+# `agy_source::model_arg` strips `agy:` before invoking `agy --model`.
 #
-# Phase 1 keeps agy OUT of the guidance model sheet (render_sheet's harness list
-# omits it): Fleet cannot read agy session bodies yet, so agents should not be
-# steered into delegating work there.
+# No `tier` is written — Google publishes none for Neon / Carbon / Hydrogen,
+# and a guessed tier would make cross-harness mapping pick the wrong peer.
+#
+# agy stays OUT of the guidance model sheet (`render_sheet`'s harness list
+# omits it): agents should not be steered into delegating work there.
 
 [[model]]
-id = "gemini-4-neon-high"
-label = "Gemini 4 Neon (High)"
+id = "gemini-4-neon"
+label = "Gemini 4 Neon"
 family = "agy"
+efforts = ["low", "medium", "high", "xhigh"]
 
 [[model]]
-id = "gemini-4-neon-xhigh"
-label = "Gemini 4 Neon (XHigh)"
+id = "gemini-4-carbon"
+label = "Gemini 4 Carbon"
 family = "agy"
+efforts = ["low", "medium", "high"]
 
 [[model]]
-id = "gemini-4-neon-medium"
-label = "Gemini 4 Neon (Medium)"
+id = "gemini-4-hydrogen"
+label = "Gemini 4 Hydrogen"
 family = "agy"
-
-[[model]]
-id = "gemini-4-neon-low"
-label = "Gemini 4 Neon (Low)"
-family = "agy"
-
-[[model]]
-id = "gemini-4-argon-medium"
-label = "Gemini 4 Argon (Medium)"
-family = "agy"
-
-[[model]]
-id = "gemini-4-argon-high"
-label = "Gemini 4 Argon (High)"
-family = "agy"
-
-[[model]]
-id = "gemini-4-argon-low"
-label = "Gemini 4 Argon (Low)"
-family = "agy"
-
-[[model]]
-id = "gemini-4-hydrogen-high"
-label = "Gemini 4 Hydrogen (High)"
-family = "agy"
-
-[[model]]
-id = "gemini-4-hydrogen-xhigh"
-label = "Gemini 4 Hydrogen (XHigh)"
-family = "agy"
-
-[[model]]
-id = "gemini-4-hydrogen-medium"
-label = "Gemini 4 Hydrogen (Medium)"
-family = "agy"
-
-[[model]]
-id = "gemini-4-hydrogen-low"
-label = "Gemini 4 Hydrogen (Low)"
-family = "agy"
+efforts = ["low", "medium", "high", "xhigh"]
 
 [[model]]
 id = "gemini-pro-orchestrator-neon"
@@ -547,21 +513,23 @@ label = "Orchestrator (Neon)"
 family = "agy"
 
 [[model]]
-id = "gemini-pro-orchestrator-g1-pro"
+id = "gemini-pro-orchestrator"
+label = "Orchestrator (Carbon)"
+family = "agy"
+
+[[model]]
+id = "gemini-pro-orchestrator-argon"
 label = "Orchestrator (Argon)"
 family = "agy"
 
 [[model]]
-id = "gemini-3.8-flash-high"
-label = "Gemini 3.8 Flash (High)"
+id = "agy:claude-opus-5-5"
+label = "Claude Opus 5.5"
 family = "agy"
+efforts = ["low", "medium", "high"]
 
 [[model]]
-id = "gemini-3.8-flash-medium"
-label = "Gemini 3.8 Flash (Medium)"
+id = "agy:claude-sonnet-5-5"
+label = "Claude Sonnet 5.5"
 family = "agy"
-
-[[model]]
-id = "gemini-3.8-flash-low"
-label = "Gemini 3.8 Flash (Low)"
-family = "agy"
+efforts = ["low", "medium", "high"]

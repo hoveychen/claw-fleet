@@ -208,9 +208,19 @@ pub fn catalog() -> &'static [ModelEntry] {
 
 /// Strip Fleet's own `[1m]` context-window suffix, which is not part of any
 /// model id (see [`crate::agent_source::source_for_model`]), and lowercase.
+/// Also strips a redundant `agy:` prefix from `agy:gemini-*` ids (Gemini
+/// models are catalogued bare, while non-Gemini agy models keep `agy:` so they
+/// do not collide with Claude Code / Codex rows).
 fn normalize_id(model: &str) -> String {
     let m = model.trim().to_ascii_lowercase();
-    m.split('[').next().unwrap_or(&m).trim().to_string()
+    let base = m.split('[').next().unwrap_or(&m).trim();
+    if let Some(rest) = base.strip_prefix(crate::agy_source::MODEL_PREFIX) {
+        let rest = rest.trim();
+        if rest.starts_with("gemini-") {
+            return rest.to_string();
+        }
+    }
+    base.to_string()
 }
 
 /// The catalog entry for `model`, if the catalog names it.
@@ -401,7 +411,7 @@ pub struct PickerHarness {
 /// contract in `CLAUDE.md`. It replaces two hand-maintained TS lists that had
 /// drifted from each other and from the guidance sheets.
 pub fn picker_catalog() -> Vec<PickerHarness> {
-    picker_catalog_for(
+    picker_catalog_full(
         |family| {
             crate::agent_source::find_source_by_api_name(
                 &crate::agent_source::build_sources(),
@@ -410,25 +420,45 @@ pub fn picker_catalog() -> Vec<PickerHarness> {
             .is_some()
         },
         cached_cli_install,
+        |agy_available| {
+            agy_available
+                .then(crate::agy_source::cached_models)
+                .flatten()
+        },
     )
 }
 
 /// [`picker_catalog`] against an injectable availability probe, with no CLI
-/// version known (so nothing is flagged for upgrade).
+/// version known (so nothing is flagged for upgrade) and the static `models.toml`
+/// fallback for agy (never spawning `agy models`).
 pub fn picker_catalog_with(is_available: impl Fn(&str) -> bool) -> Vec<PickerHarness> {
     picker_catalog_for(is_available, |_| None)
 }
 
-/// [`picker_catalog`] with both probes injectable.
+/// [`picker_catalog`] with availability and CLI-install probes injectable.
+/// Uses the static `models.toml` fallback for agy so unit tests never spawn an
+/// `agy models` subprocess.
 pub fn picker_catalog_for(
     is_available: impl Fn(&str) -> bool,
     cli_install: impl Fn(&str) -> Option<crate::harness_status::CliInstall>,
+) -> Vec<PickerHarness> {
+    picker_catalog_full(is_available, cli_install, |_| None)
+}
+
+/// [`picker_catalog`] with all probes injectable, including the dynamic
+/// `agy models` provider. Returning `None` or an empty `Vec` falls back to the
+/// static `models.toml` agy rows.
+pub fn picker_catalog_full(
+    is_available: impl Fn(&str) -> bool,
+    cli_install: impl Fn(&str) -> Option<crate::harness_status::CliInstall>,
+    agy_models: impl Fn(bool) -> Option<Vec<crate::agy_source::AgyModel>>,
 ) -> Vec<PickerHarness> {
     // agy is offered to the pickers but deliberately not to `render_sheet`
     // (see the agy section of models.toml).
     ["claude-code", "codex", "dsh", "agy"]
         .into_iter()
         .map(|family| {
+            let available = is_available(family);
             let install = cli_install(family);
             let cli_version = install.as_ref().and_then(|i| i.version.clone());
             let upgrade_command = install.as_ref().and_then(|i| {
@@ -447,31 +477,52 @@ pub fn picker_catalog_for(
                 };
                 Some(display_command(&program, &plan.args))
             });
+            let models = if family == "agy" {
+                match agy_models(available).filter(|v| !v.is_empty()) {
+                    Some(dynamic) => dynamic
+                        .into_iter()
+                        .map(|m| PickerModel {
+                            id: m.id,
+                            label: m.label,
+                            harness: "agy".to_string(),
+                            tier: None,
+                            efforts: m.efforts,
+                            default_effort: None,
+                            min_cli_version: None,
+                            needs_cli_upgrade: false,
+                        })
+                        .collect(),
+                    None => static_picker_models(family, cli_version.as_deref()),
+                }
+            } else {
+                static_picker_models(family, cli_version.as_deref())
+            };
             PickerHarness {
                 name: match family {
                     "claude-code" => "claude".to_string(),
                     other => other.to_string(),
                 },
-                available: is_available(family),
-                models: listed_models(family)
-                    .into_iter()
-                    .map(|e| PickerModel {
-                        id: e.id.clone(),
-                        label: e.display().to_string(),
-                        harness: harness_of(e).to_string(),
-                        tier: e.tier.clone(),
-                        efforts: e.efforts.clone().unwrap_or_default(),
-                        default_effort: e.default_effort.clone(),
-                        min_cli_version: e.min_cli_version.clone(),
-                        needs_cli_upgrade: is_below(
-                            cli_version.as_deref(),
-                            e.min_cli_version.as_deref(),
-                        ),
-                    })
-                    .collect(),
+                available,
+                models,
                 cli_version,
                 upgrade_command,
             }
+        })
+        .collect()
+}
+
+fn static_picker_models(family: &str, cli_version: Option<&str>) -> Vec<PickerModel> {
+    listed_models(family)
+        .into_iter()
+        .map(|e| PickerModel {
+            id: e.id.clone(),
+            label: e.display().to_string(),
+            harness: harness_of(e).to_string(),
+            tier: e.tier.clone(),
+            efforts: e.efforts.clone().unwrap_or_default(),
+            default_effort: e.default_effort.clone(),
+            min_cli_version: e.min_cli_version.clone(),
+            needs_cli_upgrade: is_below(cli_version, e.min_cli_version.as_deref()),
         })
         .collect()
 }
@@ -1083,6 +1134,7 @@ mod tests {
         for locale in ["zh", "en"] {
             let sheet = render_sheet_with(locale, |_| true);
             assert!(!sheet.contains("gemini-"), "{locale} sheet lists an agy model");
+            assert!(!sheet.contains("agy:"), "{locale} sheet lists a prefixed agy model");
         }
     }
 
@@ -1095,12 +1147,90 @@ mod tests {
         assert!(!cat[1].available);
         assert!(!cat[2].available);
         assert!(!cat[3].available);
-        assert!(
-            cat[3].models.iter().all(|m| m.id.starts_with("gemini-") && m.efforts.is_empty()),
-            "agy lists only gemini ids, with the effort baked into the id"
+
+        let agy_ids: Vec<&str> = cat[3].models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            agy_ids,
+            [
+                "gemini-4-neon",
+                "gemini-4-carbon",
+                "gemini-4-hydrogen",
+                "gemini-pro-orchestrator-neon",
+                "gemini-pro-orchestrator",
+                "gemini-pro-orchestrator-argon",
+                "agy:claude-opus-5-5",
+                "agy:claude-sonnet-5-5",
+            ]
+        );
+        assert_eq!(
+            cat[3].models[0].efforts,
+            vec!["low", "medium", "high", "xhigh"]
+        );
+        assert!(cat[3].models[3].efforts.is_empty(), "orchestrator has no effort ladder");
+        assert_eq!(
+            cat[3].models[6].efforts,
+            vec!["low", "medium", "high"]
         );
         // Models are listed regardless of availability — the flag is the signal.
         assert!(!cat[1].models.is_empty(), "codex models still enumerated");
+    }
+
+    #[test]
+    fn picker_catalog_full_uses_dynamic_agy_models_and_falls_back_when_absent() {
+        let dynamic = vec![
+            crate::agy_source::AgyModel {
+                id: "gemini-5-alpha".into(),
+                label: "Gemini 5 Alpha".into(),
+                efforts: vec!["low".into(), "high".into()],
+            },
+            crate::agy_source::AgyModel {
+                id: "agy:claude-opus-6".into(),
+                label: "Claude Opus 6".into(),
+                efforts: vec!["medium".into(), "high".into()],
+            },
+        ];
+        let cat = picker_catalog_full(|_| true, |_| None, |_| Some(dynamic.clone()));
+        let agy = cat.iter().find(|h| h.name == "agy").unwrap();
+        assert_eq!(agy.models.len(), 2);
+        assert_eq!(agy.models[0].id, "gemini-5-alpha");
+        assert_eq!(agy.models[0].efforts, vec!["low", "high"]);
+        assert_eq!(agy.models[1].id, "agy:claude-opus-6");
+        assert_eq!(agy.models[1].harness, "agy");
+
+        // Empty dynamic list falls back to static models.toml.
+        let fallback = picker_catalog_full(|_| true, |_| None, |_| Some(vec![]));
+        let agy_fb = fallback.iter().find(|h| h.name == "agy").unwrap();
+        assert!(agy_fb.models.iter().any(|m| m.id == "gemini-4-neon"));
+        assert!(agy_fb.models.iter().any(|m| m.id == "agy:claude-opus-5-5"));
+    }
+
+    #[test]
+    fn agy_effort_ladders_and_clamping() {
+        assert_eq!(
+            effort_ladder("gemini-4-neon").unwrap(),
+            ["low", "medium", "high", "xhigh"]
+        );
+        // Redundant `agy:` prefix on a gemini id resolves to the same row.
+        assert_eq!(
+            effort_ladder("agy:gemini-4-neon").unwrap(),
+            ["low", "medium", "high", "xhigh"]
+        );
+        assert_eq!(
+            effort_ladder("agy:claude-opus-5-5").unwrap(),
+            ["low", "medium", "high"]
+        );
+        // Bare `claude-opus-5-5` keeps Claude Code's 5-level ladder.
+        assert_eq!(
+            effort_ladder("claude-opus-5-5").unwrap(),
+            ["low", "medium", "high", "xhigh", "max"]
+        );
+        // Orchestrators have no effort ladder.
+        assert_eq!(effort_ladder("gemini-pro-orchestrator"), None);
+        assert_eq!(map_effort("high", "gemini-pro-orchestrator"), None);
+        // Clamping onto agy ladders.
+        assert_eq!(map_effort("max", "gemini-4-neon"), Some("xhigh"));
+        assert_eq!(map_effort("xhigh", "agy:claude-opus-5-5"), Some("high"));
+        assert_eq!(map_effort("medium", "agy:claude-sonnet-5-5"), Some("medium"));
     }
 
     /// A model newer than the installed CLI is flagged, with the fix spelled out

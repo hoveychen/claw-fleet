@@ -643,12 +643,19 @@ const GEMINI_4_CARBON_ARGON_RISE_MS: u64 = 1_796_083_200_000;
 /// 2027-01-01T00:00:00Z — gemini-3.8-flash price change.
 const GEMINI_38_FLASH_RISE_MS: u64 = 1_798_761_600_000;
 
-/// Normalise an agy model label — an id (`gemini-4-neon-high`) or a display
-/// name (`Gemini 4 Neon (High)`, `Claude Sonnet 5.5`) — to a dashed lowercase
-/// id (`gemini-4-neon-high`, `claude-sonnet-5-5`).
+/// Normalise an agy model label — an id (`gemini-4-neon-high`,
+/// `agy:claude-opus-5-5`) or a display name (`Gemini 4 Neon (High)`,
+/// `Claude Sonnet 5.5`) — to a dashed lowercase id (`gemini-4-neon-high`,
+/// `claude-opus-5-5`, `claude-sonnet-5-5`).
 fn agy_model_id(model: &str) -> String {
-    let mut out = String::with_capacity(model.len());
-    for c in model.trim().chars() {
+    let trimmed = model.trim();
+    let stripped = if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("agy:") {
+        trimmed[4..].trim()
+    } else {
+        trimmed
+    };
+    let mut out = String::with_capacity(stripped.len());
+    for c in stripped.chars() {
         match c {
             ' ' | '_' | '.' => out.push('-'),
             '(' | ')' => {}
@@ -789,9 +796,13 @@ mod tests {
         // 1M in + 1M out on neon = $3 + $15.
         let usd = agy_generation_cost_usd("gemini-4-neon-high", jan, 1_000_000, 1_000_000, 0, 0).unwrap();
         assert!((usd - 18.0).abs() < 1e-9, "{usd}");
-        // Claude through agy takes the Claude list (sonnet 5.5 display name).
+        // Claude through agy takes the Claude list (sonnet 5.5 display name and prefixed picker ids).
         let claude = agy_generation_cost_usd("Claude Sonnet 5.5", jan, 1_000_000, 0, 0, 0).unwrap();
         assert!((claude - get_model_costs("claude-sonnet-5-5").input).abs() < 1e-9);
+        let opus_prefixed = agy_generation_cost_usd("agy:claude-opus-5-5", jan, 1_000_000, 0, 0, 0).unwrap();
+        assert!((opus_prefixed - get_model_costs("claude-opus-5-5").input).abs() < 1e-9);
+        let neon_prefixed = gemini_costs("agy:gemini-4-neon", jan).unwrap();
+        assert_eq!(neon_prefixed.input, 3.0);
     }
 
     #[test]

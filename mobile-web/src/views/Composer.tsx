@@ -531,13 +531,13 @@ function OptionSelects({
             const nextModel = e.target.value;
             const supportedEfforts = effortChoicesFor(
               catalog,
-              "codex",
+              harness,
               nextModel,
               "",
             ).map(([value]) => value);
             onChange({
               model: nextModel,
-              ...(isCodex && !supportedEfforts.includes(effort) ? { effort: "" } : {}),
+              ...(!isDsh && effort && !supportedEfforts.includes(effort) ? { effort: "" } : {}),
             });
           }}
         >

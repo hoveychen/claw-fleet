@@ -3576,24 +3576,16 @@ export const MOCK_MODEL_CATALOG = withCliFlags([
     cliVersion: null,
     upgradeCommand: null,
     models: [
-      // The gemini-* lines of `agy models` (agy 1.5.12). Effort is baked into
-      // the id and no tier is published, hence the null tier and empty ladder.
-      m("gemini-4-neon-high", "Gemini 4 Neon (High)", "agy", null, []),
-      m("gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)", "agy", null, []),
-      m("gemini-4-neon-medium", "Gemini 4 Neon (Medium)", "agy", null, []),
-      m("gemini-4-neon-low", "Gemini 4 Neon (Low)", "agy", null, []),
-      m("gemini-4-argon-medium", "Gemini 4 Argon (Medium)", "agy", null, []),
-      m("gemini-4-argon-high", "Gemini 4 Argon (High)", "agy", null, []),
-      m("gemini-4-argon-low", "Gemini 4 Argon (Low)", "agy", null, []),
-      m("gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)", "agy", null, []),
-      m("gemini-4-hydrogen-xhigh", "Gemini 4 Hydrogen (XHigh)", "agy", null, []),
-      m("gemini-4-hydrogen-medium", "Gemini 4 Hydrogen (Medium)", "agy", null, []),
-      m("gemini-4-hydrogen-low", "Gemini 4 Hydrogen (Low)", "agy", null, []),
+      // Folded static fallback of `agy models` (agy 1.5.12). Non-gemini ids
+      // carry the `agy:` prefix so bare `claude-*` ids still route to Claude Code.
+      m("gemini-4-neon", "Gemini 4 Neon", "agy", null, ["low", "medium", "high", "xhigh"]),
+      m("gemini-4-carbon", "Gemini 4 Carbon", "agy", null, ["low", "medium", "high"]),
+      m("gemini-4-hydrogen", "Gemini 4 Hydrogen", "agy", null, ["low", "medium", "high", "xhigh"]),
       m("gemini-pro-orchestrator-neon", "Orchestrator (Neon)", "agy", null, []),
-      m("gemini-pro-orchestrator-g1-pro", "Orchestrator (Argon)", "agy", null, []),
-      m("gemini-3.8-flash-high", "Gemini 3.8 Flash (High)", "agy", null, []),
-      m("gemini-3.8-flash-medium", "Gemini 3.8 Flash (Medium)", "agy", null, []),
-      m("gemini-3.8-flash-low", "Gemini 3.8 Flash (Low)", "agy", null, []),
+      m("gemini-pro-orchestrator", "Orchestrator (Carbon)", "agy", null, []),
+      m("gemini-pro-orchestrator-argon", "Orchestrator (Argon)", "agy", null, []),
+      m("agy:claude-opus-5-5", "Claude Opus 5.5", "agy", null, ["low", "medium", "high"]),
+      m("agy:claude-sonnet-5-5", "Claude Sonnet 5.5", "agy", null, ["low", "medium", "high"]),
     ],
   },
 ]);

@@ -111,21 +111,342 @@ pub fn is_available() -> bool {
 
 // ── model routing ────────────────────────────────────────────────────────────
 
+/// Strip an optional case-insensitive `agy:` prefix.
+fn strip_agy_prefix(spec: &str) -> Option<&str> {
+    if spec.len() >= MODEL_PREFIX.len() && spec[..MODEL_PREFIX.len()].eq_ignore_ascii_case(MODEL_PREFIX) {
+        Some(&spec[MODEL_PREFIX.len()..])
+    } else {
+        None
+    }
+}
+
 /// Whether a model spec names agy: the explicit `agy:` prefix, or a bare
 /// `gemini-*` id (Gemini models are only reachable through agy). agy also serves
 /// `claude-*` and `gpt-oss-*` ids; those keep routing to Claude Code / Codex
 /// unless written with the prefix.
 pub fn is_agy_model(spec: &str) -> bool {
     let m = spec.trim();
-    m.starts_with(MODEL_PREFIX) || m.to_ascii_lowercase().starts_with("gemini-")
+    strip_agy_prefix(m).is_some() || m.to_ascii_lowercase().starts_with("gemini-")
 }
 
 /// The value agy's `--model` takes: the spec without Fleet's `agy:` prefix.
 /// Blank → `None` (agy picks its own default).
 pub fn model_arg(spec: Option<&str>) -> Option<String> {
     let m = spec?.trim();
-    let m = m.strip_prefix(MODEL_PREFIX).unwrap_or(m).trim();
+    let m = strip_agy_prefix(m).unwrap_or(m).trim();
     (!m.is_empty()).then(|| m.to_string())
+}
+
+// ── dynamic models (`agy models`) ────────────────────────────────────────────
+
+/// One folded model entry parsed from `agy models`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgyModel {
+    /// Picker / `--model` id. Bare for `gemini-*`, `agy:`-prefixed for
+    /// non-Gemini models (e.g. `agy:claude-opus-5-5`) so they never route to
+    /// Claude Code or Codex.
+    pub id: String,
+    /// Human-readable display label (e.g. `"Gemini 4 Neon"`, `"Claude Opus 5.5"`).
+    pub label: String,
+    /// Effort levels accepted by this base model, weakest to strongest.
+    /// Empty for models whose id has no effort suffix (e.g. Orchestrators).
+    pub efforts: Vec<String>,
+}
+
+/// Effort suffixes recognized when folding `agy models` output, weakest first.
+const AGY_EFFORT_ORDER: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+/// How long a successfully fetched `agy models` list stays fresh in memory.
+const AGY_MODELS_CACHE_TTL: Duration = Duration::from_secs(600);
+/// Cooldown after a failed/empty `agy models` fetch before retrying.
+const AGY_MODELS_RETRY_COOLDOWN: Duration = Duration::from_secs(60);
+/// Hard cap on `agy models` runtime so a hung CLI never stalls single-flight.
+const AGY_MODELS_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Strip ANSI CSI escape sequences (e.g. `\x1b[2K`, `\x1b[32m`) from a line.
+fn strip_ansi_csi(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'[') {
+            i += 2;
+            while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            continue;
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Split one cleaned `agy models` line into `(raw_id, raw_label)`.
+///
+/// `agy models` prints `<id>\t<label>` when stdout is piped and `<id>  <label>`
+/// (two or more spaces) in some terminal modes. Spinner / status lines like
+/// `Fetching available models...` have neither a valid id nor that separator.
+fn split_agy_model_line(line: &str) -> Option<(&str, &str)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (id, label) = if let Some(tab) = trimmed.find('\t') {
+        (trimmed[..tab].trim(), trimmed[tab + 1..].trim())
+    } else if let Some(spaces) = trimmed.find("  ") {
+        (trimmed[..spaces].trim(), trimmed[spaces + 2..].trim())
+    } else {
+        return None;
+    };
+    if id.is_empty() || label.is_empty() {
+        return None;
+    }
+    // Model ids are ASCII slugs (`gemini-4-neon-high`, `claude-opus-5-5-low`);
+    // rejecting spaces or non-slug characters filters out status/spinner lines.
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'/'))
+    {
+        return None;
+    }
+    if !id.bytes().any(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    Some((id, label))
+}
+
+/// Split a trailing `-<effort>` suffix if it matches one of [`AGY_EFFORT_ORDER`].
+fn split_effort_suffix(id: &str) -> Option<(&str, &'static str)> {
+    let lower = id.to_ascii_lowercase();
+    for &effort in &AGY_EFFORT_ORDER {
+        let suffix_len = 1 + effort.len();
+        if lower.len() > suffix_len
+            && lower.as_bytes()[lower.len() - suffix_len] == b'-'
+            && lower[lower.len() - effort.len()..] == *effort
+        {
+            let base = &id[..id.len() - suffix_len];
+            if !base.is_empty() {
+                return Some((base, effort));
+            }
+        }
+    }
+    None
+}
+
+/// Strip a trailing ` (<Effort>)` from a display label when it matches `effort`
+/// case-insensitively (e.g. `"Gemini 4 Neon (XHigh)"` + `"xhigh"` → `"Gemini 4 Neon"`).
+fn strip_label_effort_suffix(label: &str, effort: &str) -> String {
+    let trimmed = label.trim();
+    if let Some(without_close) = trimmed.strip_suffix(')') {
+        if let Some(open) = without_close.rfind('(') {
+            let inside = without_close[open + 1..].trim();
+            if inside.eq_ignore_ascii_case(effort) {
+                let prefix = without_close[..open].trim_end();
+                if !prefix.is_empty() {
+                    return prefix.to_string();
+                }
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Prefix non-`gemini-*` ids with `agy:` so bare `claude-*` / `gpt-*` ids do
+/// not route to Claude Code or Codex.
+fn picker_id_for_agy(base_id: &str) -> String {
+    let trimmed = base_id.trim();
+    if strip_agy_prefix(trimmed).is_some() || trimmed.to_ascii_lowercase().starts_with("gemini-") {
+        trimmed.to_string()
+    } else {
+        format!("{MODEL_PREFIX}{trimmed}")
+    }
+}
+
+/// Parse `agy models` stdout into folded base models with ordered effort ladders.
+///
+/// - Strips ANSI escapes and `\r` spinner updates.
+/// - Folds entries ending in `-low`/`-medium`/`-high`/`-xhigh`/`-max` onto
+///   their base model, removing the matching ` (<Effort>)` suffix from the label.
+/// - Preserves first-seen model order and orders each model's `efforts` from
+///   weakest to strongest.
+/// - Keeps non-effort entries (e.g. Orchestrators) verbatim with empty `efforts`.
+/// - Prefixes non-`gemini-*` picker ids with `agy:`.
+pub fn parse_agy_models(output: &str) -> Vec<AgyModel> {
+    let mut models: Vec<AgyModel> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
+
+    for raw_line in output.lines() {
+        let cleaned = strip_ansi_csi(raw_line);
+        // Spinner lines overwrite via `\r`; keep the last non-empty segment.
+        let Some(visible) = cleaned
+            .split('\r')
+            .map(str::trim)
+            .rfind(|seg| !seg.is_empty())
+        else {
+            continue;
+        };
+        let Some((raw_id, raw_label)) = split_agy_model_line(visible) else {
+            continue;
+        };
+        let (base_id, effort, base_label) = match split_effort_suffix(raw_id) {
+            Some((base, eff)) => (base, Some(eff), strip_label_effort_suffix(raw_label, eff)),
+            None => (raw_id, None, raw_label.trim().to_string()),
+        };
+        let picker_id = picker_id_for_agy(base_id);
+        let key = picker_id.to_ascii_lowercase();
+        let entry = match index.get(&key).copied() {
+            Some(i) => &mut models[i],
+            None => {
+                let i = models.len();
+                index.insert(key, i);
+                models.push(AgyModel {
+                    id: picker_id,
+                    label: base_label,
+                    efforts: Vec::new(),
+                });
+                &mut models[i]
+            }
+        };
+        if let Some(eff) = effort {
+            if !entry.efforts.iter().any(|e| e == eff) {
+                entry.efforts.push(eff.to_string());
+            }
+        }
+    }
+
+    for m in &mut models {
+        m.efforts.sort_by_key(|e| {
+            AGY_EFFORT_ORDER
+                .iter()
+                .position(|&k| k == e)
+                .unwrap_or(usize::MAX)
+        });
+    }
+    models
+}
+
+/// Run `agy models` with a bounded timeout and parse its output.
+fn fetch_agy_models() -> Result<Vec<AgyModel>, String> {
+    use std::io::Read as _;
+    let bin = find_agy_binary().ok_or_else(|| "agy binary not found".to_string())?;
+    let mut cmd = crate::process_util::command(&bin);
+    cmd.arg("models")
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+        .env_remove("FLEET_SESSION_ID")
+        .env_remove("CLAUDE_CODE_SESSION_ID")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    if let Some(home) = crate::session::real_home_dir() {
+        cmd.env("HOME", home);
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("spawn agy models: {e}"))?;
+    let mut stdout = child.stdout.take().ok_or("agy models stdout unavailable")?;
+    let reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = stdout.read_to_string(&mut s);
+        s
+    });
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let out = reader.join().unwrap_or_default();
+                if !status.success() {
+                    return Err(format!("agy models exited with {:?}", status.code()));
+                }
+                return Ok(parse_agy_models(&out));
+            }
+            Ok(None) if started.elapsed() > AGY_MODELS_FETCH_TIMEOUT => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "agy models timed out after {}s",
+                    AGY_MODELS_FETCH_TIMEOUT.as_secs()
+                ));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) => return Err(format!("wait agy models: {e}")),
+        }
+    }
+}
+
+#[derive(Default)]
+struct AgyModelsCacheState {
+    models: Option<Vec<AgyModel>>,
+    last_attempt: Option<Instant>,
+    refreshing: bool,
+}
+
+impl AgyModelsCacheState {
+    /// Return the currently cached models (if any) and whether the caller
+    /// should spawn a single-flight background refresh.
+    fn snapshot_and_maybe_refresh(&mut self, now: Instant) -> (Option<Vec<AgyModel>>, bool) {
+        let ttl = if self.models.is_some() {
+            AGY_MODELS_CACHE_TTL
+        } else {
+            AGY_MODELS_RETRY_COOLDOWN
+        };
+        let stale = self
+            .last_attempt
+            .map_or(true, |at| now.saturating_duration_since(at) >= ttl);
+        let should_spawn = stale && !self.refreshing;
+        if should_spawn {
+            self.refreshing = true;
+        }
+        (self.models.clone(), should_spawn)
+    }
+
+    fn finish_refresh(&mut self, now: Instant, fresh: Option<Vec<AgyModel>>) {
+        self.refreshing = false;
+        self.last_attempt = Some(now);
+        if let Some(list) = fresh.filter(|v| !v.is_empty()) {
+            self.models = Some(list);
+        }
+    }
+}
+
+static AGY_MODELS_CACHE: Mutex<AgyModelsCacheState> = Mutex::new(AgyModelsCacheState {
+    models: None,
+    last_attempt: None,
+    refreshing: false,
+});
+
+/// Return the cached dynamic `agy models` list immediately without blocking.
+///
+/// On cold start (returns `None`, so callers fall back to `models.toml`) or
+/// after the 10-minute TTL expires (returns the last known list), spawns at
+/// most one background thread (single-flight) to run `agy models` and refresh
+/// the cache.
+pub fn cached_models() -> Option<Vec<AgyModel>> {
+    let (current, should_spawn) = {
+        let mut state = AGY_MODELS_CACHE.lock().ok()?;
+        state.snapshot_and_maybe_refresh(Instant::now())
+    };
+    if should_spawn {
+        std::thread::spawn(|| {
+            let fresh = match fetch_agy_models() {
+                Ok(list) if !list.is_empty() => Some(list),
+                Ok(_) => {
+                    crate::log_debug("agy models: parsed zero entries, keeping fallback");
+                    None
+                }
+                Err(e) => {
+                    crate::log_debug(&format!("agy models refresh failed: {e}"));
+                    None
+                }
+            };
+            if let Ok(mut state) = AGY_MODELS_CACHE.lock() {
+                state.finish_refresh(Instant::now(), fresh);
+            }
+        });
+    }
+    current
 }
 
 // ── conversation_summaries.db ────────────────────────────────────────────────
@@ -2533,5 +2854,165 @@ mod tests {
             );
             assert!(format_agy_error_preview(err).contains("重新登录"));
         }
+    }
+
+    #[test]
+    fn parse_agy_models_folds_efforts_strips_spinner_and_prefixes_non_gemini() {
+        let sample = concat!(
+            "\r⠋ Fetching available models...\r\x1b[2KFetching available models...\n",
+            "gemini-4-neon-high\tGemini 4 Neon (High)\n",
+            "gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\n",
+            "gemini-4-neon-medium\tGemini 4 Neon (Medium)\n",
+            "gemini-4-neon-low\tGemini 4 Neon (Low)\n",
+            "gemini-4-carbon-medium   Gemini 4 Carbon (Medium)\n",
+            "gemini-4-carbon-high     Gemini 4 Carbon (High)\n",
+            "gemini-4-carbon-low      Gemini 4 Carbon (Low)\n",
+            "gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\n",
+            "gemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)\n",
+            "gemini-4-hydrogen-medium\tGemini 4 Hydrogen (Medium)\n",
+            "gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\n",
+            "gemini-pro-orchestrator-neon\tOrchestrator (Neon)\n",
+            "gemini-pro-orchestrator\tOrchestrator (Carbon)\n",
+            "gemini-pro-orchestrator-argon\tOrchestrator (Argon)\n",
+            "claude-opus-5-5-low\tClaude Opus 5.5 (Low)\n",
+            "claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)\n",
+            "claude-opus-5-5-high\tClaude Opus 5.5 (High)\n",
+            "claude-sonnet-5-5-low     Claude Sonnet 5.5 (Low)\n",
+            "claude-sonnet-5-5-medium  Claude Sonnet 5.5 (Medium)\n",
+            "claude-sonnet-5-5-high    Claude Sonnet 5.5 (High)\n",
+            "\r\x1b[2Kgemini-4-neon-max  Gemini 4 Neon (Max)\n",
+        );
+
+        let parsed = parse_agy_models(sample);
+        assert_eq!(
+            parsed,
+            vec![
+                AgyModel {
+                    id: "gemini-4-neon".into(),
+                    label: "Gemini 4 Neon".into(),
+                    efforts: vec![
+                        "low".into(),
+                        "medium".into(),
+                        "high".into(),
+                        "xhigh".into(),
+                        "max".into(),
+                    ],
+                },
+                AgyModel {
+                    id: "gemini-4-carbon".into(),
+                    label: "Gemini 4 Carbon".into(),
+                    efforts: vec!["low".into(), "medium".into(), "high".into()],
+                },
+                AgyModel {
+                    id: "gemini-4-hydrogen".into(),
+                    label: "Gemini 4 Hydrogen".into(),
+                    efforts: vec![
+                        "low".into(),
+                        "medium".into(),
+                        "high".into(),
+                        "xhigh".into(),
+                    ],
+                },
+                AgyModel {
+                    id: "gemini-pro-orchestrator-neon".into(),
+                    label: "Orchestrator (Neon)".into(),
+                    efforts: vec![],
+                },
+                AgyModel {
+                    id: "gemini-pro-orchestrator".into(),
+                    label: "Orchestrator (Carbon)".into(),
+                    efforts: vec![],
+                },
+                AgyModel {
+                    id: "gemini-pro-orchestrator-argon".into(),
+                    label: "Orchestrator (Argon)".into(),
+                    efforts: vec![],
+                },
+                AgyModel {
+                    id: "agy:claude-opus-5-5".into(),
+                    label: "Claude Opus 5.5".into(),
+                    efforts: vec!["low".into(), "medium".into(), "high".into()],
+                },
+                AgyModel {
+                    id: "agy:claude-sonnet-5-5".into(),
+                    label: "Claude Sonnet 5.5".into(),
+                    efforts: vec!["low".into(), "medium".into(), "high".into()],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_agy_models_skips_noise_and_deduplicates_efforts() {
+        let noisy = concat!(
+            "\n",
+            "   \n",
+            "⠋ Fetching available models...\n",
+            "Fetching available models...   still loading\n",
+            "gemini-4-neon-high\tGemini 4 Neon (High)\n",
+            "gemini-4-neon-high\tGemini 4 Neon (High)\n",
+            "gpt-oss-120b-medium  GPT OSS 120B (Medium)\n",
+        );
+        let parsed = parse_agy_models(noisy);
+        assert_eq!(
+            parsed,
+            vec![
+                AgyModel {
+                    id: "gemini-4-neon".into(),
+                    label: "Gemini 4 Neon".into(),
+                    efforts: vec!["high".into()],
+                },
+                AgyModel {
+                    id: "agy:gpt-oss-120b".into(),
+                    label: "GPT OSS 120B".into(),
+                    efforts: vec!["medium".into()],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn agy_models_cache_is_single_flight_and_keeps_stale_on_failure() {
+        let mut cache = AgyModelsCacheState::default();
+        let t0 = Instant::now();
+
+        // Cold start: returns None and triggers a single refresh.
+        let (cur, spawn1) = cache.snapshot_and_maybe_refresh(t0);
+        assert!(cur.is_none());
+        assert!(spawn1);
+
+        // Concurrent caller while refreshing: returns None, does NOT spawn a second time.
+        let (cur2, spawn2) = cache.snapshot_and_maybe_refresh(t0 + Duration::from_secs(1));
+        assert!(cur2.is_none());
+        assert!(!spawn2);
+
+        // First refresh succeeds.
+        let v1 = vec![AgyModel {
+            id: "gemini-4-neon".into(),
+            label: "Gemini 4 Neon".into(),
+            efforts: vec!["low".into(), "high".into()],
+        }];
+        cache.finish_refresh(t0 + Duration::from_secs(4), Some(v1.clone()));
+
+        // Within TTL: returns cached list and does not refresh.
+        let (hit, spawn3) = cache.snapshot_and_maybe_refresh(t0 + Duration::from_secs(300));
+        assert_eq!(hit, Some(v1.clone()));
+        assert!(!spawn3);
+
+        // Past 10-minute TTL: immediately returns stale list and triggers one refresh.
+        let t_expired = t0 + Duration::from_secs(605);
+        let (stale, spawn4) = cache.snapshot_and_maybe_refresh(t_expired);
+        assert_eq!(stale, Some(v1.clone()));
+        assert!(spawn4);
+
+        // Concurrent caller while stale refresh is in flight: no duplicate spawn.
+        let (_, spawn5) = cache.snapshot_and_maybe_refresh(t_expired + Duration::from_secs(1));
+        assert!(!spawn5);
+
+        // Refresh fails (None): keeps previous list intact.
+        cache.finish_refresh(t_expired + Duration::from_secs(5), None);
+        let (kept, spawn6) = cache.snapshot_and_maybe_refresh(t_expired + Duration::from_secs(10));
+        assert_eq!(kept, Some(v1));
+        assert!(!spawn6);
     }
 }
