@@ -205,15 +205,17 @@ export function SessionOptionPills({
   const effortChoices = isDsh
     ? (dshLadderPick?.efforts ?? [])
     : effortChoicesFor(catalog, catalogHarness, model);
-  // A stale effort is cleared when the picked model does not accept it. Only
-  // meaningful once the catalog has loaded: with an empty catalog every level
-  // looks unsupported, and clearing on that would wipe a deliberate choice.
+  // A stale effort is cleared when the picked model does not accept it (e.g.
+  // Codex `gpt-5.5` stopping at `xhigh`, or agy switching from Neon `xhigh` to
+  // Carbon `high` or an Orchestrator with no effort ladder). Only meaningful
+  // once the catalog has loaded: with an empty catalog every level looks
+  // unsupported, and clearing on that would wipe a deliberate choice.
   useEffect(() => {
-    if (!isCodex || !effort || catalog.length === 0) return;
-    if (!effortChoicesFor(catalog, "codex", model).includes(effort)) {
+    if (isDsh || !effort || catalog.length === 0) return;
+    if (!effortChoicesFor(catalog, catalogHarness, model).includes(effort)) {
       onEffortChange("");
     }
-  }, [effort, isCodex, model, onEffortChange, catalog]);
+  }, [effort, isDsh, catalogHarness, model, onEffortChange, catalog]);
   // In the un-chosen ("") state a pill shows only its bare category name
   // ("Model"), not a "…: default" value: the prefix+value form made the
   // toolbar too wide to hold one row (English overflowed outright). The menu's

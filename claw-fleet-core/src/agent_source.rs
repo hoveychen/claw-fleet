@@ -1197,11 +1197,17 @@ mod tests {
     #[test]
     fn agy_routing_needs_the_prefix_except_for_gemini() {
         for m in [
+            "gemini-4-neon",
             "gemini-4-neon-high",
+            "gemini-4-carbon",
             "gemini-3.8-flash-low",
             "Gemini-4-Argon-Medium",
+            "gemini-pro-orchestrator",
             "gemini-pro-orchestrator-neon",
+            "agy:gemini-4-neon",
             "agy:gemini-4-neon-high",
+            "agy:claude-opus-5-5",
+            "agy:claude-sonnet-5-5",
             "agy:claude-opus-5-5-high",
             "agy:gpt-oss-120b-medium",
         ] {
@@ -1214,13 +1220,35 @@ mod tests {
 
         let route = route_launch_with(
             &ctx("claude-code", "claude-opus-5", "xhigh"),
-            Some("agy:claude-opus-5-5-high"),
+            Some("agy:claude-opus-5-5"),
             None,
             all_available,
         )
         .unwrap();
         assert_eq!(route.agent_source, "agy");
         assert_eq!(route.switched_from.as_deref(), Some("claude-code"));
+        // agy's Claude Opus 5.5 tops out at `high`, so inherited `xhigh` clamps down.
+        assert_eq!(route.effort.as_deref(), Some("high"));
+
+        let neon_route = route_launch_with(
+            &ctx("claude-code", "claude-opus-5", "max"),
+            Some("gemini-4-neon"),
+            None,
+            all_available,
+        )
+        .unwrap();
+        assert_eq!(neon_route.agent_source, "agy");
+        assert_eq!(neon_route.effort.as_deref(), Some("xhigh"));
+
+        let orch_route = route_launch_with(
+            &ctx("claude-code", "claude-opus-5", "high"),
+            Some("gemini-pro-orchestrator"),
+            None,
+            all_available,
+        )
+        .unwrap();
+        assert_eq!(orch_route.agent_source, "agy");
+        assert_eq!(orch_route.effort, None);
     }
 
     /// The bug this routing exists for: a Claude session naming a Codex model
