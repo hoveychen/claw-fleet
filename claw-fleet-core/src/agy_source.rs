@@ -783,9 +783,50 @@ pub struct RunOutcome {
     pub status: Option<String>,
     pub error: Option<String>,
     pub response: Option<String>,
+    /// `result.finished_reason` (`"error"`, `"interrupted"`, …). agy reports
+    /// both a Fleet SIGINT and an upstream stream break as "The stream was
+    /// interrupted…" in `error`; only this field tells them apart.
+    pub finished_reason: Option<String>,
+    /// The structured `AGY_ERROR: {…}` line agy prints to stderr for API
+    /// failures (quota, HTTP errors). Filled by [`RunOutcome::absorb_stderr`].
+    pub api_error: Option<AgyApiError>,
+}
+
+/// agy's machine-readable API error, from its `AGY_ERROR: {json}` stderr line.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AgyApiError {
+    /// gRPC-style status, e.g. `"RESOURCE_EXHAUSTED"`.
+    pub status: Option<String>,
+    pub error_code: Option<i64>,
+    pub retryable: Option<bool>,
 }
 
 impl RunOutcome {
+    /// Pick up the last `AGY_ERROR:` line of the run's stderr.
+    pub fn absorb_stderr(&mut self, stderr: &str) {
+        let Some(json) = stderr
+            .lines()
+            .rev()
+            .find_map(|l| l.trim().strip_prefix("AGY_ERROR:"))
+        else {
+            return;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(json.trim()) else {
+            return;
+        };
+        self.api_error = Some(AgyApiError {
+            status: v.get("status").and_then(Value::as_str).map(str::to_string),
+            error_code: v.get("error_code").and_then(Value::as_i64),
+            retryable: v.get("retryable").and_then(Value::as_bool),
+        });
+    }
+
+    fn finished_with(&self, reason: &str) -> bool {
+        self.finished_reason
+            .as_deref()
+            .is_some_and(|r| r.eq_ignore_ascii_case(reason))
+    }
+
     pub fn failed(&self) -> bool {
         self.error.as_deref().is_some_and(|e| !e.is_empty())
             || self
@@ -825,6 +866,7 @@ pub fn parse_run_output(text: &str) -> RunOutcome {
             out.status = non_empty(r.get("status")).or(Some(String::new()));
             out.error = non_empty(r.get("error"));
             out.response = non_empty(r.get("response"));
+            out.finished_reason = non_empty(r.get("finished_reason"));
         }
     }
     out
@@ -903,9 +945,11 @@ pub fn load_runs(dir: &Path) -> Vec<RunRecord> {
             let meta: RunMeta = serde_json::from_slice(&std::fs::read(&p).ok()?).ok()?;
             let out = std::fs::read_to_string(p.with_extension("out")).unwrap_or_default();
             let err = std::fs::read_to_string(p.with_extension("err")).unwrap_or_default();
+            let mut outcome = parse_run_output(&out);
+            outcome.absorb_stderr(&err);
             Some(RunRecord {
                 meta,
-                outcome: parse_run_output(&out),
+                outcome,
                 stderr_tail: last_non_empty_line(&err),
             })
         })
@@ -1242,7 +1286,7 @@ fn overlay_runs(s: &mut SessionInfo, runs: &[&RunRecord], is_alive: &impl Fn(u32
     if let Some(err) = last.error_text() {
         s.status = SessionStatus::Idle;
         s.last_turn_end = Some(TurnEnd::Failed);
-        s.last_message_preview = Some(format_agy_error_preview(&err));
+        s.last_message_preview = Some(format_agy_error_preview(last, &err));
     } else if last.ended() {
         s.last_turn_end = Some(TurnEnd::Clean);
         if let Some(resp) = last.outcome.response.as_deref() {
@@ -1281,21 +1325,184 @@ fn is_auth_error(err: &str) -> bool {
         || lower.contains("not logged in")
 }
 
-fn format_agy_error_preview(err: &str) -> String {
-    if is_auth_error(err) {
-        "agy 认证已失效，请运行 agy 重新登录".to_string()
-    } else {
-        format!("agy: {err}")
-    }
+/// What kind of failure an agy turn ended in. Structured signals
+/// (`finished_reason`, the `AGY_ERROR` stderr JSON) win; error-text keywords
+/// are only the fallback for turns that carry neither.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AgyFailure {
+    /// Cut off by the user / Fleet (SIGINT, decision-card park).
+    Interrupted,
+    Auth,
+    /// Quota / 429 / RESOURCE_EXHAUSTED.
+    Quota,
+    /// agy's model stream broke mid-turn ("The stream was interrupted…" with
+    /// `finished_reason: error`).
+    StreamBroken,
+    /// The request never reached Google (DNS, refused, unreachable).
+    Network,
+    /// A transient server-side failure (5xx, overloaded, timeout).
+    Server,
+    Other,
 }
 
-fn format_agy_error_detail(err: &str) -> String {
-    if is_auth_error(err) {
-        format!(
+fn agy_failure_kind(r: &RunRecord, err: &str) -> AgyFailure {
+    let lower = err.trim().to_ascii_lowercase();
+    let o = &r.outcome;
+    let stream_broken_text = lower.contains("stream was interrupted");
+
+    if o.finished_with("interrupted") || matches!(r.meta.exit_code, Some(130) | Some(-2)) {
+        return AgyFailure::Interrupted;
+    }
+    if is_auth_error(&lower) {
+        return AgyFailure::Auth;
+    }
+    if let Some(api) = &o.api_error {
+        let status = api.status.as_deref().unwrap_or_default().to_ascii_uppercase();
+        if api.error_code == Some(429) || status == "RESOURCE_EXHAUSTED" {
+            return AgyFailure::Quota;
+        }
+        if api.error_code.is_some_and(|c| (500..600).contains(&c))
+            || matches!(status.as_str(), "UNAVAILABLE" | "DEADLINE_EXCEEDED" | "INTERNAL")
+            || api.retryable == Some(true)
+        {
+            return AgyFailure::Server;
+        }
+    }
+    if stream_broken_text {
+        // Without `finished_reason` (older agy) the same text is ambiguous;
+        // only an explicit `error` reason proves the upstream broke.
+        return if o.finished_with("error") {
+            AgyFailure::StreamBroken
+        } else {
+            AgyFailure::Interrupted
+        };
+    }
+    if lower == "interrupted"
+        || lower.contains("cancelled")
+        || lower.contains("canceled")
+        || lower.contains("sigint")
+    {
+        return AgyFailure::Interrupted;
+    }
+    if lower.contains("rate limit")
+        || lower.contains("resource_exhausted")
+        || lower.contains("quota")
+        || has_status_code(&lower, &[429])
+    {
+        return AgyFailure::Quota;
+    }
+    if lower.contains("no such host")
+        || lower.contains("dial tcp")
+        || lower.contains("connection refused")
+        || lower.contains("network is unreachable")
+        || lower.contains("no route to host")
+        || lower.contains("tls handshake")
+    {
+        return AgyFailure::Network;
+    }
+    if has_status_code(&lower, &[500, 502, 503, 504])
+        || lower.contains("overloaded")
+        || lower.contains("unavailable")
+        || lower.contains("timeout")
+        || lower.contains("deadline exceeded")
+        || lower.contains("stream closed")
+        || lower.contains("connection reset")
+        || lower.contains("unexpected eof")
+    {
+        return AgyFailure::Server;
+    }
+    AgyFailure::Other
+}
+
+/// Whether `text` holds one of `codes` as a standalone number — `code 503`,
+/// `(503)`, `HTTP 503:` — not as a digit run inside an id like `…-8503-…`.
+fn has_status_code(text: &str, codes: &[u16]) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        let glued = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+        let before_ok = start == 0 || !glued(bytes[start - 1]);
+        let after_ok = i == bytes.len() || !glued(bytes[i]);
+        if before_ok && after_ok {
+            if let Ok(n) = text[start..i].parse::<u16>() {
+                if codes.contains(&n) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// `Resets in 119h44m28s` → seconds.
+fn parse_resets_in_secs(err: &str) -> Option<u64> {
+    let rest = &err[err.find("Resets in ")? + "Resets in ".len()..];
+    let mut total = 0u64;
+    let mut num = 0u64;
+    let mut seen = false;
+    for c in rest.chars() {
+        if let Some(d) = c.to_digit(10) {
+            num = num * 10 + u64::from(d);
+            continue;
+        }
+        let mult = match c {
+            'd' => 86_400,
+            'h' => 3_600,
+            'm' => 60,
+            's' => 1,
+            _ => break,
+        };
+        total += num * mult;
+        num = 0;
+        seen = true;
+    }
+    seen.then_some(total)
+}
+
+/// One-line Chinese explanation of a failure, `None` when the raw text is the
+/// best we have.
+fn agy_failure_summary(r: &RunRecord, err: &str) -> Option<String> {
+    Some(match agy_failure_kind(r, err) {
+        AgyFailure::Auth => "agy 认证已失效，请运行 agy 重新登录".to_string(),
+        AgyFailure::Quota => match parse_resets_in_secs(err) {
+            Some(secs) => {
+                let at_ms = r.meta.ended_ms.unwrap_or(r.meta.started_ms) + secs * 1000;
+                let at = chrono::DateTime::from_timestamp_millis(at_ms as i64)
+                    .map(|t| t.with_timezone(&chrono::Local).format("%m-%d %H:%M").to_string())
+                    .unwrap_or_default();
+                format!("agy 额度已用完，预计 {at} 恢复")
+            }
+            None => "agy 额度已用完或被限流".to_string(),
+        },
+        AgyFailure::StreamBroken => "agy 与模型服务的连接中途断开，可重试".to_string(),
+        AgyFailure::Network => "agy 连不上 Google 服务（网络/DNS 失败），可重试".to_string(),
+        AgyFailure::Server => "agy 模型服务暂时出错，可重试".to_string(),
+        AgyFailure::Interrupted => "agy 本轮已被中断".to_string(),
+        AgyFailure::Other => return None,
+    })
+}
+
+fn format_agy_error_preview(r: &RunRecord, err: &str) -> String {
+    agy_failure_summary(r, err).unwrap_or_else(|| format!("agy: {err}"))
+}
+
+fn format_agy_error_detail(r: &RunRecord, err: &str) -> String {
+    match agy_failure_kind(r, err) {
+        AgyFailure::Auth => format!(
             "agy 认证已失效或超时，请在终端运行 `agy` 完成 Google 账号登录后重试。\n\n原始错误：agy error: {err}"
-        )
-    } else {
-        format!("agy error: {err}")
+        ),
+        _ => match agy_failure_summary(r, err) {
+            Some(summary) => format!("{summary}。\n\n原始错误：agy error: {err}"),
+            None => format!("agy error: {err}"),
+        },
     }
 }
 
@@ -1310,7 +1517,7 @@ fn message_timestamp_ms(m: &Value) -> Option<u64> {
 
 fn run_result_message(r: &RunRecord) -> Option<Value> {
     let text = match r.error_text() {
-        Some(err) => format_agy_error_detail(&err),
+        Some(err) => format_agy_error_detail(r, &err),
         None => r.outcome.response.clone()?,
     };
     let ts = iso_ms(r.meta.ended_ms.unwrap_or(r.meta.started_ms));
@@ -1955,6 +2162,7 @@ fn load_runs_for_session(dir: &Path, session_id: &str) -> Vec<(RunRecord, Option
             }
             let err = std::fs::read_to_string(p.with_extension("err")).unwrap_or_default();
             let mut record = record;
+            record.outcome.absorb_stderr(&err);
             record.stderr_tail = last_non_empty_line(&err);
             Some((record, mtime_ms(&out_path)))
         })
@@ -1963,42 +2171,18 @@ fn load_runs_for_session(dir: &Path, session_id: &str) -> Vec<(RunRecord, Option
     matched
 }
 
-fn agy_error_verdict(err: &str, exit_code: Option<i32>) -> crate::session_probe::TailVerdict {
+fn agy_error_verdict(r: &RunRecord, err: &str) -> crate::session_probe::TailVerdict {
     use crate::session_probe::TailVerdict;
-    let trimmed = err.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.contains("interrupt")
-        || lower.contains("cancelled")
-        || lower.contains("canceled")
-        || lower.contains("sigint")
-        || matches!(exit_code, Some(130) | Some(-2))
-    {
-        return TailVerdict::Interrupted;
+    match agy_failure_kind(r, err) {
+        AgyFailure::Interrupted => TailVerdict::Interrupted,
+        AgyFailure::Quota => TailVerdict::RateLimited,
+        AgyFailure::StreamBroken | AgyFailure::Network | AgyFailure::Server => {
+            TailVerdict::ServerError
+        }
+        AgyFailure::Auth | AgyFailure::Other => {
+            TailVerdict::Fatal(crate::process_util::truncate_chars(err.trim(), 200))
+        }
     }
-    if is_auth_error(trimmed) {
-        return TailVerdict::Fatal(crate::process_util::truncate_chars(trimmed, 200));
-    }
-    if lower.contains("rate limit")
-        || lower.contains("429")
-        || lower.contains("resource_exhausted")
-        || lower.contains("quota")
-    {
-        return TailVerdict::RateLimited;
-    }
-    if lower.contains("500")
-        || lower.contains("502")
-        || lower.contains("503")
-        || lower.contains("504")
-        || lower.contains("overloaded")
-        || lower.contains("unavailable")
-        || lower.contains("timeout")
-        || lower.contains("deadline exceeded")
-        || lower.contains("stream closed")
-        || lower.contains("connection reset")
-    {
-        return TailVerdict::ServerError;
-    }
-    TailVerdict::Fatal(crate::process_util::truncate_chars(trimmed, 200))
 }
 
 #[cfg(test)]
@@ -2091,7 +2275,7 @@ fn probe_session_at(
             return (
                 Some(AgyProbe {
                     running: false,
-                    tail: agy_error_verdict(&err, last.meta.exit_code),
+                    tail: agy_error_verdict(last, &err),
                     mtime_ms: run_mtime,
                 }),
                 None,
@@ -3046,20 +3230,21 @@ mod tests {
         assert_eq!(p.tail, TailVerdict::InFlight);
 
         // 4. Error classification.
+        let r1 = failed_run(Some(1), None, "");
         assert_eq!(
-            agy_error_verdict("HTTP 429 RESOURCE_EXHAUSTED", Some(1)),
+            agy_error_verdict(&r1, "HTTP 429 RESOURCE_EXHAUSTED"),
             TailVerdict::RateLimited
         );
         assert_eq!(
-            agy_error_verdict("503 Service Unavailable", Some(1)),
+            agy_error_verdict(&r1, "503 Service Unavailable"),
             TailVerdict::ServerError
         );
         assert_eq!(
-            agy_error_verdict("killed by signal", Some(130)),
+            agy_error_verdict(&failed_run(Some(130), None, ""), "killed by signal"),
             TailVerdict::Interrupted
         );
         assert!(matches!(
-            agy_error_verdict("Account ineligible", Some(1)),
+            agy_error_verdict(&r1, "Account ineligible"),
             TailVerdict::Fatal(_)
         ));
 
@@ -3194,15 +3379,102 @@ mod tests {
             "authentication timeout",
             "Authentication required",
         ] {
+            let r = failed_run(Some(1), Some("error"), "");
             assert!(
                 matches!(
-                    agy_error_verdict(err, Some(1)),
+                    agy_error_verdict(&r, err),
                     crate::session_probe::TailVerdict::Fatal(_)
                 ),
                 "{err} must be Fatal, not retryable ServerError"
             );
-            assert!(format_agy_error_preview(err).contains("重新登录"));
+            assert!(format_agy_error_preview(&r, err).contains("重新登录"));
         }
+    }
+
+    /// A failed run as agy leaves it: `result.finished_reason` plus stderr.
+    fn failed_run(exit_code: Option<i32>, finished_reason: Option<&str>, stderr: &str) -> RunRecord {
+        let mut outcome = RunOutcome {
+            status: Some("ERROR".into()),
+            finished_reason: finished_reason.map(str::to_string),
+            ..Default::default()
+        };
+        outcome.absorb_stderr(stderr);
+        RunRecord {
+            meta: RunMeta {
+                run_id: "r".into(),
+                started_ms: 1_796_000_000_000,
+                ended_ms: Some(1_796_000_000_000),
+                exit_code,
+                ..Default::default()
+            },
+            outcome,
+            stderr_tail: last_non_empty_line(stderr),
+        }
+    }
+
+    // Samples below are verbatim from real `~/.fleet/agy-runs` records.
+    const STREAM_BROKE: &str =
+        "The stream was interrupted. Please continue the task you were working on.";
+    const DNS_FAIL: &str = r#"API error (attempt 5): request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": dial tcp: lookup daily-cloudcode-pa.googleapis.com: no such host"#;
+    const QUOTA: &str = "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h27m51s.";
+    const QUOTA_STDERR: &str = r#"error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h27m51s.
+AGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429): Individual quota reached.","status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http","retryable":true,"error_id":"869760b2-b0d8-475d-8681-636c60839753-504"}"#;
+
+    #[test]
+    fn stream_break_is_split_by_finished_reason() {
+        use crate::session_probe::TailVerdict;
+        let upstream = failed_run(Some(0), Some("error"), "");
+        assert_eq!(agy_error_verdict(&upstream, STREAM_BROKE), TailVerdict::ServerError);
+        assert!(format_agy_error_preview(&upstream, STREAM_BROKE).contains("可重试"));
+
+        let parked = failed_run(Some(1), Some("interrupted"), "error: interrupted");
+        assert_eq!(agy_error_verdict(&parked, STREAM_BROKE), TailVerdict::Interrupted);
+        assert_eq!(agy_error_verdict(&parked, "interrupted"), TailVerdict::Interrupted);
+
+        // Older agy without finished_reason: keep reading it as an interrupt.
+        let legacy = failed_run(Some(1), None, "");
+        assert_eq!(agy_error_verdict(&legacy, STREAM_BROKE), TailVerdict::Interrupted);
+    }
+
+    #[test]
+    fn dns_failure_is_retryable_and_hides_the_url_in_the_preview() {
+        use crate::session_probe::TailVerdict;
+        let r = failed_run(Some(1), Some("error"), "");
+        assert_eq!(agy_error_verdict(&r, DNS_FAIL), TailVerdict::ServerError);
+        let preview = format_agy_error_preview(&r, DNS_FAIL);
+        assert!(preview.contains("网络"), "{preview}");
+        assert!(!preview.contains("googleapis"), "{preview}");
+        assert!(format_agy_error_detail(&r, DNS_FAIL).contains(DNS_FAIL));
+    }
+
+    #[test]
+    fn quota_reads_agy_error_json_and_reset_time() {
+        use crate::session_probe::TailVerdict;
+        let r = failed_run(Some(1), Some("error"), QUOTA_STDERR);
+        let api = r.outcome.api_error.as_ref().expect("AGY_ERROR parsed");
+        assert_eq!(api.error_code, Some(429));
+        assert_eq!(api.retryable, Some(true));
+        assert_eq!(agy_error_verdict(&r, QUOTA), TailVerdict::RateLimited);
+        assert_eq!(parse_resets_in_secs(QUOTA), Some(3600 + 27 * 60 + 51));
+        assert_eq!(
+            parse_resets_in_secs("Resets in 119h44m28s. (response may be truncated)"),
+            Some(119 * 3600 + 44 * 60 + 28)
+        );
+        assert!(format_agy_error_preview(&r, QUOTA).contains("恢复"));
+    }
+
+    #[test]
+    fn status_codes_must_stand_alone() {
+        assert!(has_status_code("code 503: unavailable", &[503]));
+        assert!(has_status_code("(503)", &[503]));
+        assert!(!has_status_code("error_id 869760b2-8504-x", &[504]));
+        assert!(!has_status_code("ab-504", &[504]));
+        assert!(!has_status_code("15003", &[500]));
+        let r = failed_run(Some(1), Some("error"), "");
+        assert!(matches!(
+            agy_error_verdict(&r, "invalid argument, id 1-504"),
+            crate::session_probe::TailVerdict::Fatal(_)
+        ));
     }
 
     #[test]
