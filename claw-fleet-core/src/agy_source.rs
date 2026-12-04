@@ -1332,7 +1332,23 @@ fn run_result_message(r: &RunRecord) -> Option<Value> {
 ///   empty or in a shape the decoder skips — the transcript is rebuilt from
 ///   agy's prompt history plus Fleet's runs (prompt and raw outcome), so the
 ///   user still sees what was asked and what came back.
+///
+/// Rows Fleet itself wrote as prompts (a parked card's resume prompt, a watch
+/// fire, a handoff) are tagged with `fleetEvent` exactly as the Claude, Codex
+/// and dsh sources do, so they render as collapsed event cards instead of raw
+/// user bubbles.
 pub fn detail_messages(
+    key: &str,
+    conv: Option<&crate::agy_conv::Conversation>,
+    history: &[HistoryEntry],
+    runs: &[RunRecord],
+) -> Vec<Value> {
+    let mut out = assemble_detail(key, conv, history, runs);
+    out.iter_mut().for_each(crate::fleet_event::annotate);
+    out
+}
+
+fn assemble_detail(
     key: &str,
     conv: Option<&crate::agy_conv::Conversation>,
     history: &[HistoryEntry],
@@ -2787,6 +2803,15 @@ mod tests {
         assert!(texts[0].contains("older"));
         assert!(texts[1].contains("say hi"), "the run prompt duplicates history and shows once");
         assert!(texts[2].contains("Eligibility"));
+    }
+
+    #[test]
+    fn resume_prompt_rows_are_tagged_as_decision_events() {
+        let mut r = run("r-park", 1_000, "");
+        r.meta.prompt = format!("{}【问题 1】ok", crate::parked::RESUME_PROMPT_HEADER);
+        let msgs = detail_messages("agy-run-r-park", None, &[], &[r]);
+        let prompt = msgs.iter().find(|m| m["type"] == "user").expect("prompt row");
+        assert_eq!(prompt["fleetEvent"]["kind"], "decision", "{prompt}");
     }
 
     #[test]
