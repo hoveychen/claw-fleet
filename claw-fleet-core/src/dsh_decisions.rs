@@ -46,9 +46,7 @@ use crate::dsh_events::DshFrame;
 use crate::elicitation::{
     ElicitationOption, ElicitationQuestion, ElicitationRequest, ElicitationResponse,
 };
-use crate::permission_prompt_ipc::{
-    PermissionPromptDecision, PermissionPromptRequest, PermissionPromptResponse,
-};
+use crate::permission_prompt_ipc::{PermissionPromptRequest, PermissionPromptResponse};
 
 /// How often the worker re-checks the answer files of everything it is holding.
 /// Also the ceiling on how long a frame waits before the worker notices it,
