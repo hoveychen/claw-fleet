@@ -254,3 +254,46 @@ pub(crate) fn route_a2ui_render_respond(
         }
     }
 }
+
+/// `GET /permission-grants` — the tools the user answered "always allow" for
+/// on a permission-prompt card (`permission_grants`).
+pub(crate) fn route_permission_grants(
+    _ctx: &ServeCtx,
+    request: tiny_http::Request,
+    _query: &std::collections::HashMap<String, String>,
+    json_header: tiny_http::Header,
+    _path: &str,
+) {
+    let body = serde_json::to_string(&crate::permission_grants::list())
+        .unwrap_or_else(|_| "[]".into());
+    let _ = request.respond(tiny_http::Response::from_string(body).with_header(json_header));
+}
+
+/// `POST /permission-grants/remove` `{"toolName": "..."}` — revoke a grant.
+pub(crate) fn route_permission_grants_remove(
+    _ctx: &ServeCtx,
+    mut request: tiny_http::Request,
+    _query: &std::collections::HashMap<String, String>,
+    json_header: tiny_http::Header,
+    _path: &str,
+) {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct RemoveReq {
+        tool_name: String,
+    }
+    let mut body_bytes = Vec::new();
+    let _ = std::io::Read::read_to_end(&mut request.as_reader(), &mut body_bytes);
+    let (status, body) = match serde_json::from_slice::<RemoveReq>(&body_bytes) {
+        Ok(req) => match crate::permission_grants::remove(&req.tool_name) {
+            Ok(()) => (200, r#"{"ok":true}"#.to_string()),
+            Err(e) => (500, serde_json::json!({ "error": e }).to_string()),
+        },
+        Err(e) => (400, serde_json::json!({ "error": e.to_string() }).to_string()),
+    };
+    let _ = request.respond(
+        tiny_http::Response::from_string(body)
+            .with_status_code(status)
+            .with_header(json_header),
+    );
+}

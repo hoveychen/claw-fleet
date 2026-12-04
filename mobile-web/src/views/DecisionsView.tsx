@@ -56,7 +56,7 @@ import { SkeletonCard, SkeletonText, Spinner } from "./loading";
 import styles from "./DecisionsView.module.css";
 import { StructuredCommand } from "./StructuredCommand";
 import { basename } from "./taskNotification";
-import { permissionPrimary } from "./permissionPrimary";
+import { canAlwaysAllowTool, permissionPrimary } from "./permissionPrimary";
 import { stripTtsDivider } from "./decisionCall";
 
 export const KIND_LABEL: Record<string, string> = {
@@ -744,6 +744,16 @@ function PermissionCard({
         >
           {showReason ? t("确认拒绝") : t("拒绝")}
         </button>
+        {canAlwaysAllowTool(request.toolName) && (
+          // Grants exactly this tool for every Fleet session; the `fleet mcp`
+          // gate persists it on reading the `always_allow` response.
+          <button
+            className={styles.ghostButton}
+            onClick={() => submit({ allow: true, alwaysAllow: true })}
+          >
+            {t("始终允许")}
+          </button>
+        )}
         <button className={styles.primaryButton} onClick={() => submit({ allow: true })}>
           {t("允许")}
         </button>

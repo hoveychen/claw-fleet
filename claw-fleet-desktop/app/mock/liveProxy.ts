@@ -809,6 +809,8 @@ export const LIVE_ROUTES: Record<string, (a: Record<string, unknown>) => LiveReq
 
   list_guard_allow_rules: () => ({ method: "GET", path: "/guard/allow-rules" }),
 
+  list_permission_grants: () => ({ method: "GET", path: "/permission-grants" }),
+
   list_llm_providers: () => ({
     method: "GET",
     path: "/llm/providers",
@@ -1275,6 +1277,13 @@ export const LIVE_ROUTES: Record<string, (a: Record<string, unknown>) => LiveReq
     empty: true,
   }),
 
+  remove_permission_grant: (a) => ({
+    method: "POST",
+    path: "/permission-grants/remove",
+    empty: true,
+    body: { toolName: a.toolName },
+  }),
+
   remove_guard_allow_rule: (a) => ({
     method: "POST",
     path: "/guard/allow-rules/remove",
@@ -1416,7 +1425,11 @@ export const LIVE_ROUTES: Record<string, (a: Record<string, unknown>) => LiveReq
     method: "POST",
     path: "/permission-prompt/respond",
     empty: true,
-    body: { id: a.id, decision: a.allow ? "allow" : "deny", reason: a.reason },
+    body: {
+      id: a.id,
+      decision: a.allow ? (a.alwaysAllow ? "always_allow" : "allow") : "deny",
+      reason: a.reason,
+    },
   }),
 
   respond_to_plan_approval: (a) => ({

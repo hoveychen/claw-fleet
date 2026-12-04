@@ -262,6 +262,8 @@ pub const MOBILE_RELAY_STATUS: &str = "/mobile-relay/status";
 /// exists so the browser build (`fleet webui`) can serve the mobile UI
 /// same-origin with no relay connection, pairing secret or WebSocket at all.
 pub const MOBILE_RPC: &str = "/mobile_rpc";
+pub const PERMISSION_GRANTS: &str = "/permission-grants";
+pub const PERMISSION_GRANTS_REMOVE: &str = "/permission-grants/remove";
 pub const PERMISSION_PROMPT_PENDING: &str = "/permission-prompt/pending";
 pub const PERMISSION_PROMPT_RESPOND: &str = "/permission-prompt/respond";
 pub const PLAN_APPROVAL_PENDING: &str = "/plan-approval/pending";

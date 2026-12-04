@@ -2538,10 +2538,18 @@ pub fn deliver_decision_answer(payload: &Value) -> Result<(), String> {
                 .get("allow")
                 .and_then(Value::as_bool)
                 .ok_or("missing allow")?;
+            // `alwaysAllow` only upgrades an allow; the grant itself is
+            // persisted by the `fleet mcp` gate that reads this response.
+            let always = payload
+                .get("alwaysAllow")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             crate::permission_prompt_ipc::write_response(
                 &crate::permission_prompt_ipc::PermissionPromptResponse {
                     id,
-                    decision: if allow {
+                    decision: if allow && always {
+                        crate::permission_prompt_ipc::PermissionPromptDecision::AlwaysAllow
+                    } else if allow {
                         crate::permission_prompt_ipc::PermissionPromptDecision::Allow
                     } else {
                         crate::permission_prompt_ipc::PermissionPromptDecision::Deny
@@ -6184,6 +6192,20 @@ mod tests {
             }));
             let v = read_json(&dir.join("pp1.response.json"));
             assert_eq!(v["decision"], "allow");
+        });
+    }
+
+    #[test]
+    fn answer_permission_prompt_always_allow_writes_always_allow() {
+        with_temp_home(|| {
+            let dir = fleet_subdir("permission-prompt");
+            seed_request(&dir, "pp2");
+            handle_client_payload(&json!({
+                "event": "answer", "kind": "permission-prompt", "id": "pp2",
+                "allow": true, "alwaysAllow": true
+            }));
+            let v = read_json(&dir.join("pp2.response.json"));
+            assert_eq!(v["decision"], "always_allow");
         });
     }
 

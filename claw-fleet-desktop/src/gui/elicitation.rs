@@ -209,11 +209,27 @@ pub(crate) fn respond_to_permission_prompt(
     state: tauri::State<'_, AppState>,
     id: String,
     allow: bool,
+    always_allow: Option<bool>,
     reason: Option<String>,
 ) -> Result<(), String> {
     state
         .backend
-        .respond_to_permission_prompt(&id, allow, reason)
+        .respond_to_permission_prompt(&id, allow, always_allow.unwrap_or(false), reason)
+}
+
+#[tauri::command(async)]
+pub(crate) fn list_permission_grants(
+    state: tauri::State<'_, AppState>,
+) -> Vec<claw_fleet_core::permission_grants::PermissionGrant> {
+    state.backend.list_permission_grants()
+}
+
+#[tauri::command(async)]
+pub(crate) fn remove_permission_grant(
+    state: tauri::State<'_, AppState>,
+    tool_name: String,
+) -> Result<(), String> {
+    state.backend.remove_permission_grant(&tool_name)
 }
 
 #[tauri::command(async)]

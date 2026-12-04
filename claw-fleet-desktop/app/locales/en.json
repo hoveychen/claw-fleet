@@ -2390,6 +2390,10 @@
     "page_global_memory": "Global memory",
     "security_pages": "Records and rules",
     "security_events": "Audit records",
+    "permission_grants_title": "Always-allowed tools",
+    "permission_grants_desc": "Tools you answered \"Always allow\" for on a permission card. Applies to every session Fleet launches; delete one and its next call asks again.",
+    "permission_grants_empty": "None yet — click \"Always allow\" on a permission card to add one.",
+    "permission_grants_remove": "Delete",
     "security_rules": "Always-allow rules"
   },
   "usage": {
@@ -2433,6 +2437,8 @@
     "say_directly": "Or just say it…  ⌘↵ to send"
   },
   "permission_prompt": {
+    "always_allow": "Always allow",
+    "always_allow_hint": "Every Fleet session may call {{tool}} from now on without asking (revoke in Settings → Security)",
     "title": "Permission Request",
     "allow": "Allow",
     "deny": "Deny",

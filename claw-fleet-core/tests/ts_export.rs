@@ -206,6 +206,7 @@ fn build_bundle() -> String {
         claw_fleet_core::plan_approval::PlanApprovalRequest,
         claw_fleet_core::mcp_a2ui_ipc::A2uiRenderRequest,
         claw_fleet_core::permission_prompt_ipc::PermissionPromptRequest,
+        claw_fleet_core::permission_grants::PermissionGrant,
     );
 
     // ── decision history ─────────────────────────────────────────────────────

@@ -756,6 +756,7 @@ const DICT: Record<string, string> = {
   "拒绝理由（可选，会转告给 AI）": "Reason for denying (optional, relayed to the AI)",
   "总是允许 {0}": "Always allow {0}",
   总是允许: "Always allow",
+  始终允许: "Always allow",
   "总是允许…": "Always allow…",
   确认拒绝: "Confirm deny",
   拒绝: "Deny",

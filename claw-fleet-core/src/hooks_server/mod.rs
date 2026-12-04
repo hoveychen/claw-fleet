@@ -2094,6 +2094,14 @@ fn handle_request(
                 route_permission_prompt_respond(ctx, request, &query, json_header, path)
             }
 
+            crate::routes::PERMISSION_GRANTS => {
+                route_permission_grants(ctx, request, &query, json_header, path)
+            }
+
+            crate::routes::PERMISSION_GRANTS_REMOVE => {
+                route_permission_grants_remove(ctx, request, &query, json_header, path)
+            }
+
             crate::routes::A2UI_RENDER_PENDING => {
                 route_a2ui_render_pending(ctx, request, &query, json_header, path)
             }

@@ -43,3 +43,13 @@ export function permissionPrimary(
     return { kind: "json", text: String(input) };
   }
 }
+
+/**
+ * Whether a permission card may offer "always allow" for this tool. Mirrors
+ * `permission_grants::is_grantable` in claw-fleet-core: shell tools are audited
+ * per command by `fleet guard`, so a tool-name grant would allow every command.
+ */
+export function canAlwaysAllowTool(toolName: string): boolean {
+  const t = toolName.trim();
+  return t.length > 0 && !t.includes("*") && t !== "Bash" && t !== "PowerShell";
+}

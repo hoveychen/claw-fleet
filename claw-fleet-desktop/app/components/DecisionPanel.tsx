@@ -30,7 +30,7 @@ import type {
 import { A2uiRenderCard } from "./A2uiRenderCard";
 import { fileExtIcon } from "./blocks/Rail";
 import { basename } from "./blocks/ToolUseBlock";
-import { permissionPrimary } from "./permissionPrimary";
+import { canAlwaysAllowTool, permissionPrimary } from "./permissionPrimary";
 import { ChatComposer, type ChatComposerHandle } from "./ChatComposer";
 import { StructuredCommandView } from "./StructuredCommandView";
 import { useAutoFlip } from "./useAutoFlip";
@@ -370,6 +370,11 @@ function PermissionPromptCard({ decision }: { decision: PermissionPromptDecision
     () => respondToPermissionPrompt(decision.id, false),
     [respondToPermissionPrompt, decision.id],
   );
+  const handleAlwaysAllow = useCallback(
+    () => respondToPermissionPrompt(decision.id, true, true),
+    [respondToPermissionPrompt, decision.id],
+  );
+  const showAlwaysAllow = canAlwaysAllowTool(req.toolName);
 
   return (
     <div className={styles.card}>
@@ -462,6 +467,19 @@ function PermissionPromptCard({ decision }: { decision: PermissionPromptDecision
         <button className={`${styles.btn} ${styles.btn_allow}`} onClick={handleAllow}>
           {t("permission_prompt.allow", "Allow")}
         </button>
+        {showAlwaysAllow && (
+          <button
+            className={`${styles.btn} ${styles.btn_always_allow}`}
+            onClick={handleAlwaysAllow}
+            title={t(
+              "permission_prompt.always_allow_hint",
+              "Every Fleet session may call {{tool}} from now on without asking",
+              { tool: req.toolName },
+            )}
+          >
+            {t("permission_prompt.always_allow", "Always allow")}
+          </button>
+        )}
         <button className={`${styles.btn} ${styles.btn_block}`} onClick={handleDeny}>
           {t("permission_prompt.deny", "Deny")}
         </button>
