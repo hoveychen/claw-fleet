@@ -533,6 +533,9 @@ toolName: string,
 toolInput: unknown, 
 toolUseId?: string | null, };
 
+export type PermissionGrant = { toolName: string, 
+grantedAt: string, };
+
 export type ElicitationOutcome = "answered" | "declined" | "task-completed" | "task-abandoned" | "heartbeat-lost" | "timeout";
 
 export type PlanApprovalOutcome = "approved" | "approved-with-edits" | "rejected" | "heartbeat-lost" | "timeout";

@@ -33,7 +33,12 @@ import { UsageTrendPanel } from "./UsageTrendPanel";
 import { Skeleton, SkeletonCard, SkeletonList, SkeletonNumber, Spinner } from "./loading";
 import { useDelayedFlag } from "../hooks/useDelayedFlag";
 import styles from "./SettingsPanel.module.css";
-import type { RemoteWorkspace, RemoteWorkspacesConfig, ResumeTriggersConfig } from "../types";
+import type {
+  PermissionGrant,
+  RemoteWorkspace,
+  RemoteWorkspacesConfig,
+  ResumeTriggersConfig,
+} from "../types";
 import { sshTargetOf, type HostHealth, type SshHost } from "../sshHosts";
 
 
@@ -274,6 +279,94 @@ function SecurityLinks({ onClose }: { onClose: () => void }) {
         <span className={styles.row_label}>{t("settings.security_rules", "始终允许规则")}</span>
         <ChevronRight size={14} strokeWidth={1.75} className={styles.page_link_chevron} />
       </button>
+    </div>
+  );
+}
+
+/**
+ * Tools the user answered "always allow" for on a permission-prompt card
+ * (`permission_grants` in claw-fleet-core), each with a revoke button. Global:
+ * one list for every session Fleet launches.
+ */
+function PermissionGrantsSection({ readOnly }: { readOnly: boolean }) {
+  const { t, i18n } = useTranslation();
+  const [grants, setGrants] = useState<PermissionGrant[] | null>(null);
+  // Tool names whose `remove_permission_grant` call is in flight.
+  const [removing, setRemoving] = useState<ReadonlySet<string>>(new Set());
+
+  useEffect(() => {
+    let cancelled = false;
+    invoke<PermissionGrant[] | null>("list_permission_grants")
+      .then((data) => {
+        if (!cancelled) setGrants(data ?? []);
+      })
+      .catch((e) => {
+        console.error("list_permission_grants failed:", e);
+        if (!cancelled) setGrants([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const handleRemove = async (toolName: string) => {
+    if (removing.has(toolName)) return;
+    setRemoving((prev) => new Set(prev).add(toolName));
+    try {
+      await invoke("remove_permission_grant", { toolName });
+      setGrants((prev) => (prev ?? []).filter((g) => g.toolName !== toolName));
+    } catch (e) {
+      console.error("remove_permission_grant failed:", e);
+    } finally {
+      setRemoving((prev) => {
+        const next = new Set(prev);
+        next.delete(toolName);
+        return next;
+      });
+    }
+  };
+
+  const formatGranted = (iso: string): string => {
+    const d = new Date(iso);
+    return Number.isNaN(d.getTime()) ? iso : d.toLocaleString(i18n.language);
+  };
+
+  return (
+    <div className={styles.section}>
+      <div className={styles.section_title}>
+        {t("settings.permission_grants_title", "始终允许的工具")}
+      </div>
+      <div className={styles.row}>
+        <span className={styles.row_label} style={{ fontSize: 11, color: "var(--color-text-dim)" }}>
+          {t("settings.permission_grants_desc")}
+        </span>
+      </div>
+      {grants === null ? (
+        <SkeletonList rows={2} meta={false} rowHeight={32} />
+      ) : grants.length === 0 ? (
+        <div className={styles.row}>
+          <span className={styles.row_hint}>{t("settings.permission_grants_empty")}</span>
+        </div>
+      ) : (
+        grants.map((g) => (
+          <div key={g.toolName} className={styles.row}>
+            <span className={styles.row_label}>
+              <code>{g.toolName}</code>
+              {g.grantedAt && <div className={styles.row_hint}>{formatGranted(g.grantedAt)}</div>}
+            </span>
+            <button
+              type="button"
+              className={styles.inline_btn}
+              style={{ fontSize: 12, padding: "4px 14px" }}
+              disabled={readOnly || removing.has(g.toolName)}
+              onClick={() => handleRemove(g.toolName)}
+            >
+              {removing.has(g.toolName) && <Spinner size={12} />}
+              {t("settings.permission_grants_remove", "删除")}
+            </button>
+          </div>
+        ))
+      )}
     </div>
   );
 }
@@ -3231,6 +3324,7 @@ export function SettingsPanel({ onClose }: { onClose: () => void }) {
 
             {/* Navigation and read-only views stay usable over the relay. */}
             {activeTab === "security" && <SecurityLinks onClose={onClose} />}
+            {activeTab === "security" && <PermissionGrantsSection readOnly={relayReadOnly} />}
 
             {/* ── Usage ── */}
             {activeTab === "usage" && (

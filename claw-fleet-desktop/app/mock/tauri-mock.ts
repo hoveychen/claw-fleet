@@ -1300,6 +1300,10 @@ async function handleIPC(
       return MOCK_AUDIT_SUMMARY;
     case "get_audit_rules":
       return MOCK_AUDIT_RULES;
+    case "list_permission_grants":
+      return [
+        { toolName: "mcp__sharp-search__fetch", grantedAt: "2026-12-04T10:20:00Z" },
+      ];
     case "list_guard_allow_rules":
       return [
         { id: "allow-1", prefix: "git push origin", sourceTag: "git_push", createdAt: "2026-10-12T09:14:00Z", approvedBy: "desktop" },

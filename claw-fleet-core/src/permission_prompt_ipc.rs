@@ -58,7 +58,18 @@ pub struct PermissionPromptRequest {
 #[serde(rename_all = "snake_case")]
 pub enum PermissionPromptDecision {
     Allow,
+    /// Allow this call and record an always-allow grant for the tool
+    /// (`permission_grants`), so later calls skip the card. Shell tools are
+    /// never granted; for them this degrades to a one-off `Allow`.
+    AlwaysAllow,
     Deny,
+}
+
+impl PermissionPromptDecision {
+    /// Whether this decision lets the current call run.
+    pub fn allows(self) -> bool {
+        matches!(self, Self::Allow | Self::AlwaysAllow)
+    }
 }
 
 /// Written by Fleet desktop / `fleet serve` → read by the `fleet mcp` server.

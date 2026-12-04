@@ -1506,8 +1506,12 @@ interface DecisionState {
   addPermissionPromptRequest: (req: PermissionPromptRequest) => void;
   /** Update the deny-reason text the user is composing on a permission card. */
   setPermissionPromptDenyReason: (id: string, text: string) => void;
-  /** Resolve a permission-prompt card (allow / deny with optional reason). */
-  respondToPermissionPrompt: (id: string, allow: boolean) => Promise<void>;
+  /**
+   * Resolve a permission-prompt card (allow / deny with optional reason).
+   * `alwaysAllow` (allow only) also grants the tool for every future call —
+   * see `permission_grants` in claw-fleet-core.
+   */
+  respondToPermissionPrompt: (id: string, allow: boolean, alwaysAllow?: boolean) => Promise<void>;
   /**
    * Respond to a decision (allow/block for guard). Removes it from the queue.
    * Pass `alwaysAllow` to also persist a guard allow rule (see
@@ -1778,7 +1782,7 @@ export const useDecisionStore = create<DecisionState>((set, get) => ({
       ),
     })),
 
-  respondToPermissionPrompt: async (id, allow) => {
+  respondToPermissionPrompt: async (id, allow, alwaysAllow) => {
     const decision = get().decisions.find(
       (d) => d.id === id && d.kind === "permission-prompt",
     );
@@ -1792,6 +1796,7 @@ export const useDecisionStore = create<DecisionState>((set, get) => ({
       invoke("respond_to_permission_prompt", {
         id,
         allow,
+        alwaysAllow: allow && alwaysAllow === true,
         reason: reason.length > 0 ? reason : null,
       }),
     );

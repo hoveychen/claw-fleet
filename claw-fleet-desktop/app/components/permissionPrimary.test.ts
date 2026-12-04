@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { permissionPrimary } from "./permissionPrimary";
+import { canAlwaysAllowTool, permissionPrimary } from "./permissionPrimary";
 
 describe("permissionPrimary", () => {
   it("Bash leads with the actual command, not the description (security gate)", () => {
@@ -50,5 +50,16 @@ describe("permissionPrimary", () => {
   it("a tool with only non-string inputs falls back to JSON rather than crashing", () => {
     const p = permissionPrimary("Weird", { n: 5, ok: true });
     expect(p.kind).toBe("json");
+  });
+});
+
+describe("canAlwaysAllowTool", () => {
+  it("offers always-allow for a single MCP tool but never for shell tools", () => {
+    expect(canAlwaysAllowTool("mcp__sharp-search__fetch")).toBe(true);
+    expect(canAlwaysAllowTool("Write")).toBe(true);
+    expect(canAlwaysAllowTool("Bash")).toBe(false);
+    expect(canAlwaysAllowTool("PowerShell")).toBe(false);
+    expect(canAlwaysAllowTool("mcp__wechat__*")).toBe(false);
+    expect(canAlwaysAllowTool("")).toBe(false);
   });
 });

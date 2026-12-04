@@ -127,6 +127,7 @@ pub mod parked;
 pub mod pattern_update;
 pub mod pending_decisions;
 pub mod pending_message;
+pub mod permission_grants;
 pub mod permission_prompt_ipc;
 pub mod permissions_injector;
 pub mod proc_runner;

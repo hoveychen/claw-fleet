@@ -2387,6 +2387,10 @@
     "page_global_memory": "全局记忆",
     "security_pages": "记录与规则",
     "security_events": "审计记录",
+    "permission_grants_title": "始终允许的工具",
+    "permission_grants_desc": "在权限请求卡上点过「始终允许」的工具。对 Fleet 启动的所有会话生效；删除后下次调用会重新弹卡。",
+    "permission_grants_empty": "还没有——在权限请求卡上点「始终允许」即可加入。",
+    "permission_grants_remove": "删除",
     "security_rules": "始终允许规则"
   },
   "usage": {
@@ -2430,6 +2434,8 @@
     "say_directly": "或者直接说…  ⌘↵ 发送"
   },
   "permission_prompt": {
+    "always_allow": "始终允许",
+    "always_allow_hint": "今后 Fleet 启动的所有会话调用 {{tool}} 都直接放行，不再询问（可在 设置 → 安全 里撤销）",
     "title": "权限请求",
     "allow": "允许",
     "deny": "拒绝",

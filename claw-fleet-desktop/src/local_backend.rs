@@ -3906,6 +3906,16 @@ impl LocalBackend {
         .ok_or_else(|| "LLM analysis timed out or failed".to_string())
     }
 
+    pub fn list_permission_grants(
+        &self,
+    ) -> Vec<claw_fleet_core::permission_grants::PermissionGrant> {
+        claw_fleet_core::permission_grants::list()
+    }
+
+    pub fn remove_permission_grant(&self, tool_name: &str) -> Result<(), String> {
+        claw_fleet_core::permission_grants::remove(tool_name)
+    }
+
     pub fn list_guard_allow_rules(&self) -> Vec<crate::audit::GuardAllowRule> {
         crate::audit::list_guard_allow_rules()
     }
@@ -4076,11 +4086,15 @@ impl LocalBackend {
         &self,
         id: &str,
         allow: bool,
+        always_allow: bool,
         reason: Option<String>,
     ) -> Result<(), String> {
         let resp = claw_fleet_core::permission_prompt_ipc::PermissionPromptResponse {
             id: id.to_string(),
-            decision: if allow {
+            decision: if allow && always_allow {
+                // The `fleet mcp` gate persists the grant when it reads this.
+                claw_fleet_core::permission_prompt_ipc::PermissionPromptDecision::AlwaysAllow
+            } else if allow {
                 claw_fleet_core::permission_prompt_ipc::PermissionPromptDecision::Allow
             } else {
                 claw_fleet_core::permission_prompt_ipc::PermissionPromptDecision::Deny

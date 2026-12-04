@@ -611,7 +611,7 @@ fn send_approval(
     event_id: &str,
     resp: &PermissionPromptResponse,
 ) -> Result<(), String> {
-    let allow = matches!(resp.decision, PermissionPromptDecision::Allow);
+    let allow = resp.decision.allows();
     client
         .decide_event(client_id, event_id, approval_outcome(allow))
         .map_err(Into::into)

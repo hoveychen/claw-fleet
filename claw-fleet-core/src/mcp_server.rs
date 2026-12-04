@@ -2542,6 +2542,14 @@ fn handle_permission_prompt_call(params: &Value) -> Result<Value, JsonRpcError> 
         return Ok(permission_allow(tool_input));
     }
 
+    // The user answered an earlier card for this exact tool with "always
+    // allow". Checked before the consumer liveness test on purpose: a
+    // standing grant needs nobody to approve it, so it holds even while the
+    // desktop is closed.
+    if crate::permission_grants::is_granted(tool_name) {
+        return Ok(permission_allow(tool_input));
+    }
+
     // No live Fleet consumer → nobody can approve. Deny with a reason the
     // agent can act on (there is no native UI to fall back to in headless
     // `-p` mode, so a fast deny beats a doomed 600s wait).
@@ -2602,6 +2610,19 @@ fn handle_permission_prompt_call(params: &Value) -> Result<Value, JsonRpcError> 
 
     match resp.decision {
         crate::permission_prompt_ipc::PermissionPromptDecision::Allow => {
+            Ok(permission_allow(tool_input))
+        }
+        crate::permission_prompt_ipc::PermissionPromptDecision::AlwaysAllow => {
+            // Persisting is best-effort: a failed write must not turn the
+            // user's "allow" into a deny. Shell tools are refused by
+            // `add` and simply get this one call allowed.
+            if crate::permission_grants::is_grantable(tool_name) {
+                if let Err(e) = crate::permission_grants::add(tool_name) {
+                    crate::log_debug(&format!(
+                        "[permission_prompt] could not persist always-allow for {tool_name}: {e}"
+                    ));
+                }
+            }
             Ok(permission_allow(tool_input))
         }
         crate::permission_prompt_ipc::PermissionPromptDecision::Deny => {
@@ -4114,19 +4135,33 @@ mod tests {
     /// FLEET_HOME with no live consumer, optionally writing a
     /// `decision-panel.json` first. Returns the parsed contract payload.
     fn permission_prompt_payload(tool_name: &str, panel_config: Option<&str>) -> Value {
+        permission_prompt_payload_with(tool_name, panel_config, None)
+    }
+
+    /// Like [`permission_prompt_payload`], optionally seeding
+    /// `permission-grants.json` too.
+    fn permission_prompt_payload_with(
+        tool_name: &str,
+        panel_config: Option<&str>,
+        grants: Option<&str>,
+    ) -> Value {
         let _guard = crate::session::fleet_home_lock();
         let tmp = std::env::temp_dir().join(format!(
-            "fleet-pp-{}-{}-{}",
+            "fleet-pp-{}-{}-{}-{}",
             tool_name,
             panel_config.is_some(),
+            grants.is_some(),
             std::process::id()
         ));
         let _ = std::fs::create_dir_all(&tmp);
+        // `decision_panel_config` / `permission_grants` resolve FLEET_HOME as the home dir.
+        let dir = tmp.join(".fleet");
+        std::fs::create_dir_all(&dir).unwrap();
         if let Some(cfg) = panel_config {
-            // `decision_panel_config` resolves FLEET_HOME as the home dir.
-            let dir = tmp.join(".fleet");
-            std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("decision-panel.json"), cfg).unwrap();
+        }
+        if let Some(g) = grants {
+            std::fs::write(dir.join("permission-grants.json"), g).unwrap();
         }
         let prev = std::env::var_os("FLEET_HOME");
         // SAFETY: serialised by `fleet_home_lock`.
@@ -4179,6 +4214,28 @@ mod tests {
         // Opted into confirmation: the request goes through the normal
         // approval path, which with no consumer denies by default.
         let payload = permission_prompt_payload("Bash", Some(r#"{"guard_confirm": true}"#));
+        assert_eq!(payload["behavior"], "deny", "{payload}");
+    }
+
+    #[test]
+    fn permission_prompt_allows_granted_tool_without_consumer() {
+        // A standing always-allow grant needs nobody to approve it, so it
+        // holds even with no live Fleet consumer.
+        let grants = r#"{"grants":[{"toolName":"mcp__sharp-search__fetch","grantedAt":""}]}"#;
+        let payload =
+            permission_prompt_payload_with("mcp__sharp-search__fetch", None, Some(grants));
+        assert_eq!(payload["behavior"], "allow", "{payload}");
+        // Exact tool name only: a sibling tool of the same server still asks.
+        let payload =
+            permission_prompt_payload_with("mcp__sharp-search__search", None, Some(grants));
+        assert_eq!(payload["behavior"], "deny", "{payload}");
+    }
+
+    #[test]
+    fn permission_prompt_ignores_a_bash_grant() {
+        let grants = r#"{"grants":[{"toolName":"Bash","grantedAt":""}]}"#;
+        let payload =
+            permission_prompt_payload_with("Bash", Some(r#"{"guard_confirm": true}"#), Some(grants));
         assert_eq!(payload["behavior"], "deny", "{payload}");
     }
 

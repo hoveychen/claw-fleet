@@ -1909,6 +1909,8 @@ pub fn run() {
             respond_to_fleet_ask,
             respond_to_a2ui_render,
             respond_to_permission_prompt,
+            list_permission_grants,
+            remove_permission_grant,
             upload_elicitation_attachment,
             stage_pasted_attachment,
             read_local_file_bytes,
