@@ -57,6 +57,23 @@ export function landedUserTexts(messages: RawMessage[]): Set<string> {
 }
 
 /**
+ * Has the CLI written anything of its own conversation yet — a user bubble or
+ * an assistant row?
+ *
+ * This is what retires the launch-prompt echo. Matching on user rows alone is
+ * not enough: the detail pane loads only the tail of the transcript, and a long
+ * single-turn session (common with codex) has its one user row far above that
+ * window. With no user row in view the echo counted as "not landed yet" and was
+ * appended at the bottom, stamped with the current time, 35 minutes in. Any
+ * assistant row proves the prompt was delivered long ago.
+ */
+export function transcriptStarted(messages: RawMessage[]): boolean {
+  return messages.some(
+    (m) => m.type === "assistant" || (m.type === "user" && !m.isMeta),
+  );
+}
+
+/**
  * Whether a send earns an immediate bubble.
  *
  * A resume does: the agent is cold-starting and will not write the record for

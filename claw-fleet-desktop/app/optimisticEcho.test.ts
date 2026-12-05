@@ -1,5 +1,11 @@
 import { describe, it, expect } from "vitest";
-import { landedUserTexts, settlePending, shouldEchoSend, stillPending } from "./optimisticEcho";
+import {
+  landedUserTexts,
+  settlePending,
+  shouldEchoSend,
+  stillPending,
+  transcriptStarted,
+} from "./optimisticEcho";
 import type { RawMessage } from "./types";
 
 function user(text: string, isMeta?: boolean): RawMessage {
@@ -19,6 +25,28 @@ describe("shouldEchoSend", () => {
     expect(shouldEchoSend("enqueue", "queued")).toBe(false);
     // A backend too old to report which path it took: keep the old behaviour.
     expect(shouldEchoSend("enqueue")).toBe(false);
+  });
+});
+
+describe("transcriptStarted", () => {
+  const assistant = {
+    type: "assistant",
+    timestamp: "2026-09-07T01:31:00.000Z",
+    message: { role: "assistant", content: [{ type: "text", text: "working" }] },
+  } as RawMessage;
+
+  it("is false for an empty transcript or harness preamble only", () => {
+    expect(transcriptStarted([])).toBe(false);
+    expect(transcriptStarted([user("<fleet_recent_sessions>…", true)])).toBe(false);
+  });
+
+  it("is true once a real user row lands", () => {
+    expect(transcriptStarted([user("修一下花费明细")])).toBe(true);
+  });
+
+  it("is true for a tail window holding only assistant rows", () => {
+    // A long single-turn session: its one user row sits above the loaded tail.
+    expect(transcriptStarted([assistant, assistant])).toBe(true);
   });
 });
 
