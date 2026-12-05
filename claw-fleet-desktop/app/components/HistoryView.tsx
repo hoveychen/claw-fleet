@@ -1178,6 +1178,10 @@ export function HistoryView() {
                 launchPrompt={
                   launchPrompt?.id === activeSession.id ? launchPrompt.prompt : null
                 }
+                onLaunchLanded={() => {
+                  const id = activeSession.id;
+                  setLaunchPrompt((p) => (p?.id === id ? null : p));
+                }}
                 taskCards={taskCards}
                 projectName={activeRow?.projectName ?? null}
                 task={activeRow?.kind === "task" ? activeRow : null}

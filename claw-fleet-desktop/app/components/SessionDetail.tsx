@@ -17,7 +17,13 @@ import { canResumeSession, canEnqueueSession, preferredSessionTitle, shouldFollo
 import type { DecisionHistoryRecord, Delivery, LiveThinking, NoteFile, PendingDecision, RawMessage, SessionInfo, TailDelta, TaskPlanDetail } from "../types";
 import { isRenderableRow } from "../messageRows";
 import { reconcileMessages } from "../messageReuse";
-import { landedUserTexts, settlePending, shouldEchoSend, stillPending } from "../optimisticEcho";
+import {
+  landedUserTexts,
+  settlePending,
+  shouldEchoSend,
+  stillPending,
+  transcriptStarted,
+} from "../optimisticEcho";
 import { appendTailDelta } from "../tailDelta";
 import { arrivedSince, nextLiveTail, recordId } from "../liveTailWindow";
 import { withStallWatch } from "../loadDeadline";
@@ -144,10 +150,11 @@ function byCreation(a: SessionInfo, b: SessionInfo): number {
 }
 
 /** Is this echo still waiting for its transcript row? A launch prompt is
- *  matched by "any user row has landed", not by text: the CLI records it with
- *  the attached-file list appended, so a text match would never retire it. */
-function echoPending(o: OptimisticSend, landed: Set<string>): boolean {
-  if (o.id.startsWith(LAUNCH_ECHO_PREFIX)) return landed.size === 0;
+ *  matched by "the transcript has started", not by text: the CLI records it
+ *  with the attached-file list appended, so a text match would never retire it.
+ *  See `transcriptStarted` for why user rows alone are not the test. */
+function echoPending(o: OptimisticSend, landed: Set<string>, started: boolean): boolean {
+  if (o.id.startsWith(LAUNCH_ECHO_PREFIX)) return !started;
   return stillPending(o.text, landed);
 }
 
@@ -227,6 +234,7 @@ export function SessionDetail({
   paused = false,
   chromeAdaptive = true,
   launchPrompt = null,
+  onLaunchLanded,
   taskCards = null,
   projectName = null,
   task = null,
@@ -251,6 +259,10 @@ export function SessionDetail({
    *  ago, echoed as its first bubble until the transcript records it. Read
    *  when the pane switches to the session; later changes are ignored. */
   launchPrompt?: string | null;
+  /** Called once the transcript has started, so the host can forget
+   *  `launchPrompt` and not re-seed the echo when the pane comes back to this
+   *  session later. */
+  onLaunchLanded?: () => void;
   /** May this pane fold the window's chrome away when a doc reader leaves the
    *  transcript too narrow (see useChromeYield)? True for the two hosts that ARE
    *  the page—the standalone pane and Tasks detail column. False for the
@@ -485,22 +497,31 @@ export function SessionDetail({
   // which optimistic sends have landed and drop them (dedup by trimmed text).
   // See `optimisticEcho.ts` for why folded meta rows do not count.
   const realUserTexts = useMemo(() => landedUserTexts(messages), [messages]);
+  const started = useMemo(() => transcriptStarted(messages), [messages]);
 
   // Optimistic sends that haven't yet appeared in the real transcript.
   const pendingOptimistic = useMemo(
-    () => optimisticSends.filter((o) => echoPending(o, realUserTexts)),
-    [optimisticSends, realUserTexts],
+    () => optimisticSends.filter((o) => echoPending(o, realUserTexts, started)),
+    [optimisticSends, realUserTexts, started],
   );
+
+  // The launch prompt is delivered for good once the transcript starts; tell
+  // the host so a later visit to this session does not echo it again.
+  const onLaunchLandedRef = useRef(onLaunchLanded);
+  onLaunchLandedRef.current = onLaunchLanded;
+  useEffect(() => {
+    if (started && launchPromptRef.current) onLaunchLandedRef.current?.();
+  }, [started]);
 
   // Once a send has landed in the real transcript, prune it from state so the
   // list doesn't keep re-appending it (and the memo above stays cheap). Only
   // set state when something actually changed, to avoid a render loop.
   useEffect(() => {
     setOptimisticSends((prev) => {
-      const next = prev.filter((o) => echoPending(o, realUserTexts));
+      const next = prev.filter((o) => echoPending(o, realUserTexts, started));
       return next.length === prev.length ? prev : next;
     });
-  }, [realUserTexts]);
+  }, [realUserTexts, started]);
 
   // Let the grace window expire so the pollers fall back to status-driven
   // arming once the resumed turn is well underway (or has already gone live).
