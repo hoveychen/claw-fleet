@@ -218,7 +218,7 @@ fleet handoff --note "<本链交接文档：与老板对齐的结论、踩过的
   - **等的东西数得出进度，就传 `--progress '<命令>'`**（多个 step 做完、处理了多少条、几个 job 绿了）：每次轮询顺带跑一次，stdout 第一行打印 `3/8` 或 `42%` 就会显示成进度条，也可以打印一句简短状态。它只给老板看，不触发也不唤醒你；不传的话，一等半小时老板只能看到轮询次数，还得来问你进度。
 - **等其他会话（或你 spawn 出去的会话）结束后继续*本*会话 → 同样用 `fleet watch`，但给 `--sessions` 而不是 `--until`**：`fleet watch create --sessions <id1>,<id2> [--mode all|any] --note '<在等什么>'`（MCP：`sessions` 数组 + `mode`）。claude / codex / dsh 会话都能等，目标交过棒会自动追到链尾，停在决策卡上不算结束；限流、5xx、断网这类 Fleet 会自动重试的情况继续等，真失败（403、进程中途死、重试耗尽、被打断）立刻唤醒你并附原因。中途要改等谁用 `fleet watch add/remove <watch-id> <会话 id…>`。**绝不写 Bash 循环去扫别的会话的 transcript 或 `fleet inspect`**——那是前台工具调用，老板的追问你一条都收不到。
 - **把工作交给全新后继者 → `fleet handoff`**。
-- **现在就在另一个 workspace 起一个会话干活 → `fleet spawn`**（MCP 工具 `fleet__spawn`）：`fleet spawn --workspace <项目目录> --prompt '<完整简报>' --title <几个字>`。当场 spawn 一个 detached 会话并把它的 session id 回给你（之后用 `fleet send <id>` 转达、`fleet interrupt <id>` 打断）。刚写完一个属于别的项目的计划、想立刻交给那个项目的会话去执行，就用它——别拿 `fleet schedule --in 60s` 当「立刻」使。
+- **现在就在另一个 workspace 起一个会话干活 → `fleet spawn`**（MCP 工具 `fleet__spawn`）：`fleet spawn --workspace <项目目录> --prompt '<完整简报>' --title <几个字>`。当场 spawn 一个 detached 会话并把它的 session id 回给你（之后用 `fleet send <id>` 转达、`fleet interrupt <id>` 打断）。它起的**永远是你的子任务**：挂在你的任务下面，不会作为那个项目的任务出现，也不能向老板发卡。要交给老板一个**新任务**（把项目迁到独立 workspace、在别的项目开下一阶段、老板要能单独看到和推进的活），用 `fleet__task action=split`，不要用 spawn。别拿 `fleet schedule --in 60s` 当「立刻」使。
 
 **要落在别的 workspace，用 `--workspace`，不要 `cd` + 清 `FLEET_SESSION_ID`。**`fleet spawn` / `loop create` / `schedule create` / `plan`（以及对应的 MCP 工具）都接受它；不给就沿用你自己的 workspace。路径支持 `~/foo`，目录不存在会当场报错。
 

@@ -410,7 +410,10 @@ enum Commands {
     /// the immediate sibling of `fleet schedule` (once, later) and `fleet loop`
     /// (repeatedly). Reach for this for "go work on that, over there": pass
     /// `--workspace <path>` and the new session runs in that project instead of
-    /// this one. Prints the new session id, which `fleet send` / `fleet
+    /// this one. The new session is a sub-task of the creating session's task
+    /// (it does not show up as a task of the project it runs in, and it cannot
+    /// ask the boss); to start a new top-level task use `fleet task split`.
+    /// Prints the new session id, which `fleet send` / `fleet
     /// interrupt` / `fleet agent` take. Model / effort / harness are inherited
     /// from the creating session unless overridden (reads FLEET_SESSION_ID).
     Spawn {
