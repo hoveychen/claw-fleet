@@ -8,6 +8,7 @@ on:
   workflow_call:
 
 permissions:
+  actions: write
   contents: read
   pages: write
   id-token: write
@@ -50,6 +51,19 @@ jobs:
           --output "$RUNNER_TEMP/pages"
           --origin https://hoveychen.github.io/claw-fleet
       - uses: actions/configure-pages@v5
+      # deploy-pages refuses to run when the run holds more than one
+      # "github-pages" artifact, and a re-run keeps the artifact the failed
+      # attempt uploaded. Drop any left-over copy so "Re-run failed jobs"
+      # works after a transient Pages outage.
+      - name: Remove stale github-pages artifacts from earlier attempts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for id in $(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts" \
+              --jq '.artifacts[] | select(.name == "github-pages") | .id'); do
+            echo "Deleting stale artifact $id"
+            gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id"
+          done
       - uses: actions/upload-pages-artifact@v3
         with:
           path: ${{ runner.temp }}/pages

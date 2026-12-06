@@ -375,6 +375,7 @@ jobs:
     if: ${{ always() && needs.publish.result == 'success' && !contains(needs.resolve.outputs.tag, '-') }}
     uses: ./.github/workflows/pages.yml
     permissions:
+      actions: write
       contents: read
       pages: write
       id-token: write
