@@ -419,12 +419,31 @@ fn incognito_settings(mut v: Value, fleet_bin: Option<&str>) -> Value {
     v
 }
 
-fn mcp_value(fleet_bin: &str) -> Value {
-    json!({
-        "mcpServers": {
-            crate::mcp_injector::FLEET_SERVER_KEY: crate::mcp_injector::build_fleet_entry(fleet_bin),
+/// The `--mcp-config` content: the user's forwarded servers (see
+/// [`Shape::user_mcp`]) plus Fleet's own server when `fleet_bin` is given.
+fn mcp_value(fleet_bin: Option<&str>, user_mcp: &serde_json::Map<String, Value>) -> Value {
+    let mut servers = user_mcp.clone();
+    if let Some(bin) = fleet_bin {
+        servers.insert(
+            crate::mcp_injector::FLEET_SERVER_KEY.to_string(),
+            crate::mcp_injector::build_fleet_entry(bin),
+        );
+    }
+    json!({ "mcpServers": servers })
+}
+
+/// Keep a launch file owner-only: a forwarded MCP server entry can carry the
+/// same tokens (`env`, `headers`) `~/.claude.json` keeps to its owner.
+fn restrict_to_owner(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
+            crate::log_debug(&format!("claude_launch: chmod {}: {e}", path.display()));
         }
-    })
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 /// Write `content` to `path` unless it already holds exactly that. Atomic, so
@@ -446,7 +465,8 @@ fn has_flag(args: &[String], flag: &str) -> bool {
 
 /// Whether `args` names a `--setting-sources` list without the user layer —
 /// the chat workspace's launch does. Such a session loads none of the user's
-/// global settings, CLAUDE.md or MCP servers.
+/// global settings, CLAUDE.md or MCP servers on its own; the launch hands the
+/// user-scope MCP servers back over (see [`Shape::user_mcp`]).
 fn excludes_user_settings(args: &[String]) -> bool {
     args.iter().enumerate().any(|(i, a)| {
         let list = if a == "--setting-sources" {
@@ -485,6 +505,13 @@ struct Shape {
     incognito: bool,
     /// The chat workspace's launch.
     chat: bool,
+    /// User-scope MCP servers from `~/.claude.json` to pass in the launch's
+    /// `--mcp-config`. Filled only for a launch that excludes the user layer:
+    /// `--setting-sources` without `user` is there to keep the global
+    /// `CLAUDE.md` out, and dropping the user's MCP servers with it was a side
+    /// effect nobody wanted. Empty for incognito, which carries nothing global,
+    /// and for a normal launch, which loads them itself.
+    user_mcp: serde_json::Map<String, Value>,
 }
 
 /// The session id a launch argv runs as, for picking its role. `--resume`
@@ -638,6 +665,11 @@ pub fn fleet_launch_args_local(existing: &[String], workspace_path: &str) -> Vec
         subtask_layer,
         incognito,
         chat,
+        user_mcp: if isolated && !incognito {
+            crate::mcp_injector::user_mcp_servers()
+        } else {
+            Default::default()
+        },
     };
     let fleet_bin = crate::hooks::resolve_fleet_binary();
     launch_args_shaped(existing, fleet_bin.as_deref(), &shape)
@@ -675,6 +707,7 @@ fn launch_args_with(
         subtask_layer: None,
         incognito: false,
         chat: false,
+        user_mcp: Default::default(),
     };
     launch_args_shaped(existing, fleet_bin, &shape)
 }
@@ -706,11 +739,16 @@ fn launch_args_shaped(existing: &[String], fleet_bin: Option<&str>, shape: &Shap
     emit("--settings", SETTINGS_FILE, settings);
 
     // A second server under the same `fleet` key would clash with the global one.
-    let mcp_ok = global.mcp
-        || fleet_bin.is_some_and(|bin| {
-            let mcp = serde_json::to_string_pretty(&mcp_value(bin)).unwrap_or_default();
-            emit("--mcp-config", MCP_FILE, mcp)
-        });
+    let fleet_entry = fleet_bin.filter(|_| !global.mcp);
+    let mcp_emitted = (fleet_entry.is_some() || !shape.user_mcp.is_empty()) && {
+        let mcp = serde_json::to_string_pretty(&mcp_value(fleet_entry, &shape.user_mcp))
+            .unwrap_or_default();
+        emit("--mcp-config", MCP_FILE, mcp)
+    };
+    if mcp_emitted && !shape.user_mcp.is_empty() {
+        restrict_to_owner(&dir.join(format!("{}{MCP_FILE}", shape.file_prefix)));
+    }
+    let mcp_ok = global.mcp || (fleet_entry.is_some() && mcp_emitted);
 
     let prompt = if shape.incognito {
         Some(incognito_system_prompt_text(shape.subtask, shape.chat))
@@ -967,6 +1005,7 @@ mod tests {
             subtask_layer: None,
             incognito: false,
             chat: false,
+            user_mcp: Default::default(),
         };
         let args = launch_args_shaped(&[], Some(BIN), &shape);
         let path = value_after(&args, "--append-system-prompt-file").unwrap();
@@ -996,6 +1035,7 @@ mod tests {
             subtask_layer: None,
             incognito: true,
             chat: false,
+            user_mcp: Default::default(),
         };
         let args = launch_args_shaped(&[], Some(BIN), &shape);
 
@@ -1056,6 +1096,7 @@ mod tests {
             subtask_layer: layer,
             incognito: false,
             chat: false,
+            user_mcp: Default::default(),
         };
         let args = launch_args_shaped(&[], Some(BIN), &shape);
         let path = value_after(&args, "--append-system-prompt-file").unwrap();
@@ -1087,6 +1128,7 @@ mod tests {
             subtask_layer: None,
             incognito: false,
             chat: false,
+            user_mcp: Default::default(),
         };
         let args = launch_args_shaped(&[], Some(BIN), &plain);
         let plain_path = value_after(&args, "--append-system-prompt-file").unwrap();
@@ -1257,6 +1299,49 @@ mod tests {
             value_after(&args, "--append-system-prompt-file").is_none(),
             "the chat brief replaces the guidance"
         );
+    }
+
+    #[test]
+    fn an_isolated_launch_hands_the_user_mcp_servers_over() {
+        let _h = Home::new("user-mcp");
+        let mut user_mcp = serde_json::Map::new();
+        user_mcp.insert(
+            "sharp-search".to_string(),
+            json!({ "type": "stdio", "command": "/bin/sharp-search", "env": { "K": "secret" } }),
+        );
+        let shape = |global: GlobalCarriers, prefix: &str| Shape {
+            global,
+            system_prompt: false,
+            file_prefix: prefix.to_string(),
+            subtask: false,
+            subtask_layer: None,
+            incognito: false,
+            chat: true,
+            user_mcp: user_mcp.clone(),
+        };
+
+        // With Fleet's own server alongside.
+        let args = launch_args_shaped(&[], Some(BIN), &shape(none(), "isolated-"));
+        let path = value_after(&args, "--mcp-config").expect("--mcp-config");
+        let servers = read_json(path)["mcpServers"].clone();
+        assert_eq!(servers["sharp-search"]["command"], json!("/bin/sharp-search"));
+        assert_eq!(servers["fleet"]["command"], json!(BIN));
+        assert!(has_flag(&args, "--permission-prompt-tool"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "forwarded entries can carry tokens");
+        }
+
+        // No fleet binary: the user's servers still arrive, but no tool of
+        // Fleet's is named.
+        let args = launch_args_shaped(&[], None, &shape(none(), "isolated-nobin-"));
+        let path = value_after(&args, "--mcp-config").expect("--mcp-config");
+        let servers = read_json(path)["mcpServers"].clone();
+        assert!(servers.get("fleet").is_none());
+        assert!(servers.get("sharp-search").is_some());
+        assert!(!has_flag(&args, "--permission-prompt-tool"));
     }
 
     #[test]
