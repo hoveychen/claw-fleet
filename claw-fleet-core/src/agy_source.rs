@@ -790,6 +790,11 @@ pub struct RunOutcome {
     /// The structured `AGY_ERROR: {…}` line agy prints to stderr for API
     /// failures (quota, HTTP errors). Filled by [`RunOutcome::absorb_stderr`].
     pub api_error: Option<AgyApiError>,
+    /// Number of `step_update` events this run streamed.
+    pub step_count: usize,
+    /// Whether any streamed step of this run failed (`state: ERROR` or an
+    /// `error_message` step).
+    pub saw_error_step: bool,
 }
 
 /// agy's machine-readable API error, from its `AGY_ERROR: {json}` stderr line.
@@ -827,12 +832,30 @@ impl RunOutcome {
             .is_some_and(|r| r.eq_ignore_ascii_case(reason))
     }
 
-    pub fn failed(&self) -> bool {
+    fn result_says_failed(&self) -> bool {
         self.error.as_deref().is_some_and(|e| !e.is_empty())
             || self
                 .status
                 .as_deref()
                 .is_some_and(|s| s.eq_ignore_ascii_case("error"))
+    }
+
+    /// agy's `result` event carries the conversation's last-ever error
+    /// forward: once a conversation hit e.g. a quota error, every later
+    /// resume ends with `status: ERROR` and that same error text (frozen
+    /// "Resets in …" countdown included) even when the turn ran cleanly.
+    /// Such a result is a carry-over when this run streamed steps, none of
+    /// them failed, agy printed no `AGY_ERROR`, and it was not interrupted.
+    pub fn carried_over_error(&self) -> bool {
+        self.result_says_failed()
+            && !self.finished_with("interrupted")
+            && self.step_count > 0
+            && !self.saw_error_step
+            && self.api_error.is_none()
+    }
+
+    pub fn failed(&self) -> bool {
+        self.result_says_failed() && !self.carried_over_error()
     }
 }
 
@@ -857,6 +880,13 @@ pub fn parse_run_output(text: &str) -> RunOutcome {
             .unwrap_or_default();
         if out.conversation_id.is_none() {
             out.conversation_id = non_empty(v.get("conversation_id"));
+        }
+        if let Some(step) = v.get("step_update") {
+            out.step_count += 1;
+            let field = |k: &str| step.get(k).and_then(Value::as_str).unwrap_or_default();
+            if field("state").eq_ignore_ascii_case("error") || field("step_type") == "error_message" {
+                out.saw_error_step = true;
+            }
         }
         if event == "result" {
             let r = v.get("result").unwrap_or(&v);
@@ -903,6 +933,9 @@ impl RunRecord {
     /// Raw error text of a failed turn, verbatim from agy.
     pub fn error_text(&self) -> Option<String> {
         if self.meta.settled_clean {
+            return None;
+        }
+        if self.outcome.carried_over_error() && self.meta.exit_code.is_none_or(|c| c == 0) {
             return None;
         }
         if let Some(e) = self.outcome.error.as_deref().filter(|e| !e.is_empty()) {
@@ -3461,6 +3494,92 @@ AGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429): Individual quota reach
             Some(119 * 3600 + 44 * 60 + 28)
         );
         assert!(format_agy_error_preview(&r, QUOTA).contains("恢复"));
+    }
+
+    /// Shape of a real resume (run e417e046, 2026-12-06): every step DONE,
+    /// exit 0, empty stderr — yet `result` repeats a quota error the
+    /// conversation hit three days earlier, frozen countdown and all.
+    fn resume_stream(steps: &[&str], error: &str) -> String {
+        let mut out: Vec<String> = steps
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                format!(r#"{{"event":"step_update","step_update":{{"conversation_id":"c1","step_index":{i},{s}}}}}"#)
+            })
+            .collect();
+        out.push(format!(
+            r#"{{"event":"result","result":{{"conversation_id":"c1","status":"ERROR","response":"done","error":"{error}","finished_reason":"error"}}}}"#
+        ));
+        out.join("\n")
+    }
+
+    fn record(stdout: &str, exit_code: Option<i32>, stderr: &str) -> RunRecord {
+        let mut outcome = parse_run_output(stdout);
+        outcome.absorb_stderr(stderr);
+        RunRecord {
+            meta: RunMeta {
+                run_id: "r".into(),
+                started_ms: 1_796_000_000_000,
+                ended_ms: Some(1_796_000_000_000),
+                exit_code,
+                ..Default::default()
+            },
+            outcome,
+            stderr_tail: last_non_empty_line(stderr),
+        }
+    }
+
+    const STALE_QUOTA: &str = "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 119h44m28s.";
+
+    #[test]
+    fn carried_over_result_error_on_a_clean_resume_is_not_a_failure() {
+        let clean = resume_stream(
+            &[
+                r#""state":"DONE","step_type":"tool","tool_name":"call_mcp_tool""#,
+                r#""state":"DONE","step_type":"agent_response","text_delta":"ok""#,
+            ],
+            STALE_QUOTA,
+        );
+        let r = record(&clean, Some(0), "");
+        assert!(r.outcome.carried_over_error());
+        assert!(!r.outcome.failed());
+        assert_eq!(r.error_text(), None);
+    }
+
+    #[test]
+    fn a_failure_inside_this_run_still_counts() {
+        use crate::session_probe::TailVerdict;
+        // An error_message step in this run's stream.
+        let with_error_step = resume_stream(
+            &[
+                r#""state":"DONE","step_type":"agent_response""#,
+                r#""state":"DONE","step_type":"error_message""#,
+            ],
+            STALE_QUOTA,
+        );
+        let r = record(&with_error_step, Some(0), "");
+        assert!(r.outcome.failed());
+        assert_eq!(r.error_text().as_deref(), Some(STALE_QUOTA));
+
+        // A clean-looking stream but agy printed AGY_ERROR and exited non-zero.
+        let clean = resume_stream(&[r#""state":"DONE","step_type":"agent_response""#], QUOTA);
+        let r = record(&clean, Some(3), QUOTA_STDERR);
+        assert!(r.outcome.failed());
+        assert_eq!(agy_error_verdict(&r, QUOTA), TailVerdict::RateLimited);
+
+        // No steps at all (eligibility failure shape): nothing to vouch for the turn.
+        let r = record(&resume_stream(&[], STALE_QUOTA), Some(0), "");
+        assert!(r.outcome.failed());
+
+        // A parked (interrupted) turn keeps its interrupt reading.
+        let mut parked = record(
+            &resume_stream(&[r#""state":"DONE","step_type":"agent_response""#], "interrupted"),
+            Some(0),
+            "",
+        );
+        parked.outcome.finished_reason = Some("interrupted".into());
+        assert!(!parked.outcome.carried_over_error());
+        assert!(parked.error_text().is_some());
     }
 
     #[test]
