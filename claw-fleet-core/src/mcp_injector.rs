@@ -69,6 +69,36 @@ pub fn build_fleet_entry(fleet_path: &str) -> serde_json::Value {
     })
 }
 
+/// The user-scope `mcpServers` in `~/.claude.json` (the top-level map, not
+/// the per-project `projects.<path>.mcpServers`), without Fleet's own entry.
+///
+/// A launch that excludes the user setting layer (`--setting-sources` without
+/// `user`, as the chat workspace's does) loses these along with the global
+/// `CLAUDE.md` it meant to drop, so the launch hands them over in its own
+/// `--mcp-config`. An unreadable or absent file yields an empty map.
+pub fn user_mcp_servers() -> serde_json::Map<String, serde_json::Value> {
+    let Some(path) = claude_json_path() else {
+        return Default::default();
+    };
+    let Ok(content) = fs::read_to_string(&path) else {
+        return Default::default();
+    };
+    user_mcp_servers_in(&content)
+}
+
+fn user_mcp_servers_in(content: &str) -> serde_json::Map<String, serde_json::Value> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(content) else {
+        return Default::default();
+    };
+    let mut servers = v
+        .get("mcpServers")
+        .and_then(|m| m.as_object())
+        .cloned()
+        .unwrap_or_default();
+    servers.remove(FLEET_SERVER_KEY);
+    servers
+}
+
 /// True when `mcpServers.fleet` is currently registered in `~/.claude.json`
 /// **and its `command` can actually be launched** — i.e. a spawned `claude`
 /// child will see the `fleet` MCP server and its tools. Spawn sites use this
@@ -207,6 +237,24 @@ pub(crate) fn strip_fleet_server() -> std::io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_mcp_servers_are_the_top_level_map_minus_fleet() {
+        let content = serde_json::json!({
+            "mcpServers": {
+                "fleet": { "command": "/bin/fleet", "args": ["mcp"] },
+                "sharp-search": { "type": "stdio", "command": "/bin/sharp-search" },
+            },
+            "projects": {
+                "/w": { "mcpServers": { "local-only": { "command": "/bin/x" } } }
+            }
+        })
+        .to_string();
+        let servers = user_mcp_servers_in(&content);
+        assert_eq!(servers.keys().collect::<Vec<_>>(), vec!["sharp-search"]);
+        assert!(user_mcp_servers_in("not json").is_empty());
+        assert!(user_mcp_servers_in("{}").is_empty());
+    }
 
     fn with_temp_home<F: FnOnce()>(f: F) {
         let _guard = crate::session::fleet_home_lock();
