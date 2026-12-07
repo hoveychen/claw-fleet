@@ -338,6 +338,8 @@ pub fn serve(opts: ServeOptions) {
     crate::account::start_background_sampler(std::time::Duration::from_secs(600));
     // Codex parallel sampler — self-gates on codex being installed each tick.
     crate::codex_source::start_codex_background_sampler(std::time::Duration::from_secs(600));
+    // Delete job/proc records that ended more than a week ago, off-thread.
+    crate::proc_runner::start_retention_sweeper();
 
     // Bring up the mobile relay channel if it's configured — on a probe-only
     // machine (no desktop app) this serve process is the agent-side publisher
