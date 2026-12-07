@@ -4,24 +4,30 @@
 //! recovered by the scanner from `~/.claude/projects/<encoded-cwd>/`. So "a
 //! session not tied to any project" still needs a real directory to stand in,
 //! because [`crate::session_launch`] refuses to spawn into a path that isn't a
-//! directory. This module owns that directory and the launch flags that make a
-//! session inside it behave like a chat rather than a coding agent.
+//! directory. This module owns that directory and the memory exclusion that
+//! makes a session inside it behave like a chat rather than a coding agent.
 //!
-//! ## Why the launch flags exist
+//! ## Why the global `CLAUDE.md` is excluded
 //!
-//! `~/.claude/CLAUDE.md` (plus its `@`-imports) carries the user's engineering
-//! doctrine — worktree workflow, PRD discipline, test-first, decision cards.
-//! Measured at ~22k tokens. All of it is noise in a chat, and a project-level
+//! `~/.claude/CLAUDE.md` (plus its `@`-imports) may carry the user's
+//! engineering doctrine — worktree workflow, PRD discipline, test-first,
+//! decision cards; measured at ~22k tokens on a host that still had Fleet's
+//! guidance imported there. All of it is noise in a chat, and a project-level
 //! `CLAUDE.md` cannot cancel it: memory files are **concatenated, not
 //! overridden** (verified: a project CLAUDE.md reading "ignore all global
 //! instructions" still left the global doctrine fully present in context).
 //!
-//! `--setting-sources project` does drop it — along with the user
-//! `settings.json` and `~/.claude.json`. Fleet's hooks and MCP server no longer
-//! live there anyway: like every Fleet session, a chat gets them from
-//! `claude_launch::fleet_launch_args_for`, which sees the excluded user layer
-//! and hands every piece over (minus the system-prompt guidance, which this
-//! workspace's brief replaces).
+//! Chat sessions used to launch with `--setting-sources project`, which drops
+//! that file but also the whole user layer — `settings.json` (enabled plugins
+//! and their config), `~/.claude/skills`, and the user-scope MCP servers. The
+//! boss never wanted that. Now a chat loads the user layer like any session and
+//! only the global `CLAUDE.md` is kept out, via Claude Code's
+//! `claudeMdExcludes` setting in the chat launch's `--settings` file
+//! ([`chat_memory_excludes`]). Verified against Claude Code 2.1.323
+//! (2026-12-07): the setting is honoured from a `--settings` file, applies to
+//! the user memory type, and excluding a `CLAUDE.md` also drops its
+//! `@`-imports. The system-prompt guidance is still withheld by
+//! `claude_launch` — this workspace's brief replaces it.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -37,11 +43,10 @@ const CHAT_DIR: &str = "chat";
 /// with a localized string of its own.
 pub const CHAT_WORKSPACE_NAME: &str = "Chat";
 
-/// The chat workspace's own `CLAUDE.md`. This is the *only* memory file a chat
-/// session loads (the user's global doctrine is excluded by
-/// [`chat_session_args`]), so it carries the whole brief — including the things
-/// the global file would otherwise supply, like how to address the user and
-/// which language to answer in. Assume nothing else is loaded.
+/// The chat workspace's own `CLAUDE.md`. The user's global `CLAUDE.md` is
+/// excluded ([`chat_memory_excludes`]), so this carries the whole brief —
+/// including the things the global file would otherwise supply, like how to
+/// address the user and which language to answer in.
 ///
 /// The rules below deliberately track the design of Anthropic's own published
 /// claude.ai system prompt (platform.claude.com/docs/en/release-notes/system-prompts):
@@ -182,7 +187,7 @@ mermaid 别用 classDef/style 自定浅色填充配白字，配色交给默认�
 ///
 /// The title instruction has to be appended here because otherwise it only
 /// reaches a session inside the engineering guidance, which a chat launch
-/// deliberately goes without — so before this, chat sessions
+/// deliberately goes without (no system-prompt guidance, no global `CLAUDE.md`) — so before this, chat sessions
 /// never learned to name themselves and their titles fell all the way back to a
 /// raw prompt excerpt (`ai_title ?? slug ?? last_message_preview`, and Claude
 /// Code stopped writing `ai-title` on 2026-09-06). The wording still has a
@@ -303,23 +308,25 @@ pub fn ensure_chat_workspace() -> Result<String, String> {
     Ok(path.to_string_lossy().to_string())
 }
 
-/// [`chat_session_args`] when `workspace_path` is the chat workspace, empty
-/// otherwise. Every spawn site (new session, resume, handoff, the mobile relay)
-/// runs its args through this, so a chat stays a chat across all of its turns —
-/// a resume that skipped these flags would silently reload the 22k-token
-/// doctrine on turn two and contradict the brief the first turn was given.
-pub fn chat_launch_args(workspace_path: &str) -> Vec<String> {
-    if is_chat_workspace(workspace_path) {
-        chat_session_args()
-    } else {
-        Vec::new()
+/// The `claudeMdExcludes` entries a chat launch sets: the user's global
+/// `CLAUDE.md` (its `@`-imports go with it), under both its link path and its
+/// resolved path when the Claude config dir is a symlink. Claude Code matches
+/// them against absolute file paths. Every launch of a chat — spawn, resume,
+/// fork — renders these through `claude_launch`, so the doctrine never comes
+/// back on turn two.
+pub fn chat_memory_excludes() -> Vec<String> {
+    let Some(dir) = crate::session::get_claude_dir() else {
+        return Vec::new();
+    };
+    let md = dir.join("CLAUDE.md");
+    let mut out = vec![md.to_string_lossy().to_string()];
+    if let Some(real) = resolved(&dir).map(|d| d.join("CLAUDE.md")) {
+        let real = real.to_string_lossy().to_string();
+        if !out.contains(&real) {
+            out.push(real);
+        }
     }
-}
-
-/// Extra `claude` args that turn a spawn inside the chat workspace into a chat:
-/// exclude the user's global memory/doctrine.
-pub fn chat_session_args() -> Vec<String> {
-    vec!["--setting-sources".to_string(), "project".to_string()]
+    out
 }
 
 #[cfg(test)]
@@ -360,8 +367,8 @@ mod tests {
     }
 
     /// Regression (2026-09-08): a chat session showed up in the task list titled
-    /// with a raw excerpt of its own prompt. `chat_session_args` drops the
-    /// user's global `CLAUDE.md`, which is the only place the "call
+    /// with a raw excerpt of its own prompt. A chat launch drops the
+    /// engineering guidance, which is the only place the "call
     /// `fleet__set_session_title`" instruction lives, so the agent never learned
     /// to name itself — and Claude Code stopped writing its own `ai-title`
     /// record on 2026-09-06, leaving `last_message_preview` as the only
@@ -390,8 +397,8 @@ mod tests {
         });
     }
 
-    /// The `[?…]` marks section lives in the interaction-mode file, which the
-    /// chat launch flags drop with the rest of `~/.claude/*.md`; the brief has
+    /// The `[?…]` marks section lives in the interaction-mode guidance, which a
+    /// chat launch does not carry; the brief has
     /// to carry it itself or chat replies never get marks — and a chat session
     /// is exactly what the boss was reading when they asked for the feature.
     #[test]
@@ -456,8 +463,8 @@ mod tests {
             // The brief must actively cancel the doctrine the chat session no
             // longer loads, or the model falls back to coding-agent habits.
             assert!(body.contains("worktree"));
-            // It is also the ONLY memory file a chat session sees, so it must
-            // carry what the excluded global file would have supplied.
+            // The global CLAUDE.md is excluded, so the brief must carry what
+            // it would have supplied.
             assert!(body.contains("老板"), "must carry the form of address");
             // The load-bearing chat-mode rules, tracked from Anthropic's own
             // published claude.ai prompt. Losing these silently turns the chat
@@ -565,19 +572,14 @@ mod tests {
     }
 
     #[test]
-    fn chat_session_args_only_drop_the_user_setting_source() {
-        // Fleet's hooks and MCP server come from `claude_launch`, not from a
-        // copy of the user's global settings.
-        assert_eq!(chat_session_args(), vec!["--setting-sources", "project"]);
-    }
-
-    #[test]
-    fn chat_launch_args_are_empty_outside_the_chat_workspace() {
+    fn memory_excludes_name_the_global_claude_md() {
         let tmp = tempfile::tempdir().unwrap();
         with_home(tmp.path(), || {
-            assert!(chat_launch_args("/Users/foo/my-project").is_empty());
-            let chat = tmp.path().join(".fleet/chat");
-            assert!(!chat_launch_args(&chat.to_string_lossy()).is_empty());
+            with_claude_dir(&tmp.path().join(".claude"), || {
+                let ex = chat_memory_excludes();
+                let md = tmp.path().join(".claude/CLAUDE.md");
+                assert_eq!(ex, vec![md.to_string_lossy().to_string()]);
+            });
         });
     }
 }

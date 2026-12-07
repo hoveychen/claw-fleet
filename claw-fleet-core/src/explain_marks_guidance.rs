@@ -14,10 +14,11 @@
 //! - Claude engineering sessions: inside the interaction-mode file
 //!   ([`crate::interaction_mode::render_guidance`]) — 老板's call, so it shares
 //!   that feature's on/off switch rather than getting its own.
-//! - Claude chat sessions: `~/.fleet/chat/CLAUDE.md`. The chat workspace drops
-//!   the user's global `~/.claude/*.md` (`--setting-sources project`), so the
-//!   section is appended to the brief by [`crate::chat_workspace`], read back
-//!   from the interaction-mode file on disk via [`installed_section`].
+//! - Claude chat sessions: `~/.fleet/chat/CLAUDE.md`. A chat launch carries no
+//!   system-prompt guidance and excludes the user's global `CLAUDE.md`
+//!   (`claudeMdExcludes`), so the section is appended to the brief by
+//!   [`crate::chat_workspace`], read back from the interaction-mode file on
+//!   disk via [`installed_section`].
 //! - codex / dsh: embedded in their interaction blocks
 //!   ([`crate::codex_guidance`], [`crate::dsh_guidance`]). Those blocks are
 //!   English-only, so they take the `en` variant. dsh chat sessions read the

@@ -70,7 +70,7 @@ Fleet 现有的 guidance 分四路，标注指令每路都要落，缺一路那�
 | 会话类型 | 载体 | 现状与约束 |
 |---|---|---|
 | Claude 工程会话 | `~/.claude/fleet-*.md`（control plane 的 11 个 Feature 之一，或并入 `interaction_mode.rs`） | 新建独立 Feature 要改 `control_plane_prefs.rs` / `control_plane.rs::apply` / `is_installed` / 底层 apply+remove 四处（见记忆 adding-a-control-plane-feature-surfaces）；并入 interaction-mode 最省事但语义上不属于「决策卡纪律」，且关掉交互模式就丢标注 |
-| **Claude Chat 会话（截图场景）** | `~/.fleet/chat/CLAUDE.md`，`chat_workspace.rs::CHAT_CLAUDE_MD` + `chat_claude_md()` 的 `installed_section` 拼接模式 | Chat 用 `--setting-sources project` **排除全局 `~/.claude/*.md`**，所以上一行的载体到不了这里，必须像 session-title 那样单独追加一段 |
+| **Claude Chat 会话（截图场景）** | `~/.fleet/chat/CLAUDE.md`，`chat_workspace.rs::CHAT_CLAUDE_MD` + `chat_claude_md()` 的 `installed_section` 拼接模式 | Chat 不带系统提示词指引，并用 `claudeMdExcludes` **排除全局 `~/.claude/CLAUDE.md`**（2026-12-07 起不再用 `--setting-sources project`，user 层的插件/skill/MCP 照常加载），所以上一行的载体到不了这里，必须像 session-title 那样单独追加一段 |
 | codex | `~/.codex/AGENTS.md` 的 fleet 哨兵块（`codex_guidance.rs`） | 文件已 **31,549 B，上限 32 KiB**（`project_doc_max_bytes`），余量约 1.2 KB；标注指令要压到 ~300 字，或从 interaction 块里挤空间 |
 | dsh | 启动注入 `dsh_guidance::render_dsh_sections`（无落盘）+ Chat 走 `dsh_chat_preset` | 加一个 section 即可；dsh chat preset 丢掉全局 AGENTS.md 只留项目 `CLAUDE.md`，所以 Chat 那段与 Claude 共用 `~/.fleet/chat/CLAUDE.md` |
 

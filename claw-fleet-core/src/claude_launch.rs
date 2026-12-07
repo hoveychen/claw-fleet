@@ -331,7 +331,12 @@ fn incognito_system_prompt_text(subtask: bool, chat: bool) -> String {
 
 /// The `--settings` document. `fleet_bin` is `None` when no fleet binary
 /// resolves, in which case only the settings that need no binary are kept.
-fn settings_value(fleet_bin: Option<&str>, global: &GlobalCarriers, incognito: bool) -> Value {
+fn settings_value(
+    fleet_bin: Option<&str>,
+    global: &GlobalCarriers,
+    incognito: bool,
+    chat: bool,
+) -> Value {
     let mut v = json!({
         "permissions": { "allow": crate::permissions_injector::INJECT_RULES },
         // Both spellings. Measured against Claude Code 2.1.263 on 2026-09-10:
@@ -345,6 +350,12 @@ fn settings_value(fleet_bin: Option<&str>, global: &GlobalCarriers, incognito: b
     });
     if incognito {
         return incognito_settings(v, fleet_bin);
+    }
+    if chat {
+        // The chat workspace loads the whole user layer (plugins, skills, MCP
+        // servers, settings) like any session; only the global `CLAUDE.md` —
+        // the engineering doctrine — is kept out. See `chat_workspace`.
+        v["claudeMdExcludes"] = json!(crate::chat_workspace::chat_memory_excludes());
     }
     if let Some(bin) = fleet_bin {
         // A sub-task's per-turn role line rides the prd-context hook. With that
@@ -419,31 +430,14 @@ fn incognito_settings(mut v: Value, fleet_bin: Option<&str>) -> Value {
     v
 }
 
-/// The `--mcp-config` content: the user's forwarded servers (see
-/// [`Shape::user_mcp`]) plus Fleet's own server when `fleet_bin` is given.
-fn mcp_value(fleet_bin: Option<&str>, user_mcp: &serde_json::Map<String, Value>) -> Value {
-    let mut servers = user_mcp.clone();
-    if let Some(bin) = fleet_bin {
-        servers.insert(
-            crate::mcp_injector::FLEET_SERVER_KEY.to_string(),
-            crate::mcp_injector::build_fleet_entry(bin),
-        );
-    }
+/// The `--mcp-config` content: Fleet's own server.
+fn mcp_value(fleet_bin: &str) -> Value {
+    let mut servers = serde_json::Map::new();
+    servers.insert(
+        crate::mcp_injector::FLEET_SERVER_KEY.to_string(),
+        crate::mcp_injector::build_fleet_entry(fleet_bin),
+    );
     json!({ "mcpServers": servers })
-}
-
-/// Keep a launch file owner-only: a forwarded MCP server entry can carry the
-/// same tokens (`env`, `headers`) `~/.claude.json` keeps to its owner.
-fn restrict_to_owner(path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Err(e) = fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
-            crate::log_debug(&format!("claude_launch: chmod {}: {e}", path.display()));
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = path;
 }
 
 /// Write `content` to `path` unless it already holds exactly that. Atomic, so
@@ -463,31 +457,15 @@ fn has_flag(args: &[String], flag: &str) -> bool {
         .any(|a| a == flag || a.starts_with(&format!("{flag}=")))
 }
 
-/// Whether `args` names a `--setting-sources` list without the user layer —
-/// the chat workspace's launch does. Such a session loads none of the user's
-/// global settings, CLAUDE.md or MCP servers on its own; the launch hands the
-/// user-scope MCP servers back over (see [`Shape::user_mcp`]).
-fn excludes_user_settings(args: &[String]) -> bool {
-    args.iter().enumerate().any(|(i, a)| {
-        let list = if a == "--setting-sources" {
-            args.get(i + 1).map(String::as_str)
-        } else {
-            a.strip_prefix("--setting-sources=")
-        };
-        list.is_some_and(|l| !l.split(',').any(|s| s.trim() == "user"))
-    })
-}
-
 /// How one launch is shaped, beyond the argv the caller built.
 struct Shape {
     global: GlobalCarriers,
     /// Hand over guidance and lessons. Off for the chat workspace, whose own
     /// `CLAUDE.md` brief is the whole of its doctrine.
     system_prompt: bool,
-    /// Prefix on the launch file names. A launch that excludes the user layer
-    /// gets different contents (every hook, not only the ones the global
-    /// config lacks), and two launches starting at once must not overwrite
-    /// each other's file between write and read. A sub-task's system prompt
+    /// Prefix on the launch file names. A chat launch gets different contents
+    /// (its `claudeMdExcludes`), and two launches starting at once must not
+    /// overwrite each other's file between write and read. A sub-task's system prompt
     /// differs from its coordinator's, so it gets its own prefix for the same
     /// reason.
     file_prefix: String,
@@ -505,13 +483,6 @@ struct Shape {
     incognito: bool,
     /// The chat workspace's launch.
     chat: bool,
-    /// User-scope MCP servers from `~/.claude.json` to pass in the launch's
-    /// `--mcp-config`. Filled only for a launch that excludes the user layer:
-    /// `--setting-sources` without `user` is there to keep the global
-    /// `CLAUDE.md` out, and dropping the user's MCP servers with it was a side
-    /// effect nobody wanted. Empty for incognito, which carries nothing global,
-    /// and for a normal launch, which loads them itself.
-    user_mcp: serde_json::Map<String, Value>,
 }
 
 /// The session id a launch argv runs as, for picking its role. `--resume`
@@ -553,8 +524,7 @@ fn subtask_layer_for(task_id: &str) -> Option<TaskType> {
 }
 
 /// The arguments that make a `claude` launch in `workspace_path` a Fleet
-/// session. `existing` is the argv the caller already built — including the
-/// chat workspace's `--setting-sources`; flags it sets itself (`--model`,
+/// session. `existing` is the argv the caller already built; flags it sets itself (`--model`,
 /// `--permission-prompt-tool`) are not added twice.
 ///
 /// Every spawn and resume must pass these: hooks, permissions and MCP servers
@@ -641,7 +611,6 @@ pub fn fleet_launch_args_local(existing: &[String], workspace_path: &str) -> Vec
     // Recognised from the argv's session id, so every launch of the session —
     // first spawn, resume, revive, fork — renders the same incognito files.
     let incognito = launch_session_id(existing).is_some_and(crate::incognito::is_incognito);
-    let isolated = chat || excludes_user_settings(existing);
     let parent_task = (!chat).then(|| launch_subtask_parent(existing)).flatten();
     let subtask = parent_task.is_some();
     // The task-type ablation switches the layer off with the rest of the
@@ -654,22 +623,17 @@ pub fn fleet_launch_args_local(existing: &[String], workspace_path: &str) -> Vec
     let shape = Shape {
         // The incognito config dir carries nothing global, whatever the
         // user's real one does.
-        global: if isolated || incognito {
+        global: if incognito {
             GlobalCarriers::default()
         } else {
             GlobalCarriers::probe()
         },
         system_prompt: !chat || incognito,
-        file_prefix: file_prefix(isolated, subtask, subtask_layer, incognito),
+        file_prefix: file_prefix(chat, subtask, subtask_layer, incognito),
         subtask,
         subtask_layer,
         incognito,
         chat,
-        user_mcp: if isolated && !incognito {
-            crate::mcp_injector::user_mcp_servers()
-        } else {
-            Default::default()
-        },
     };
     let fleet_bin = crate::hooks::resolve_fleet_binary();
     let mut out = launch_args_shaped(existing, fleet_bin.as_deref(), &shape);
@@ -741,12 +705,12 @@ fn stable_agent_name(
 
 /// One launch-file prefix per distinct file content, so two launches starting
 /// at once never overwrite each other's file between write and read.
-fn file_prefix(isolated: bool, subtask: bool, layer: Option<TaskType>, incognito: bool) -> String {
+fn file_prefix(chat: bool, subtask: bool, layer: Option<TaskType>, incognito: bool) -> String {
     let research = subtask && layer == Some(TaskType::Research);
     let mut prefix = String::new();
     for (on, part) in [
         (incognito, "incognito-"),
-        (isolated, "isolated-"),
+        (chat, "chat-"),
         (subtask, "subtask-"),
         (research, "research-"),
     ] {
@@ -771,7 +735,6 @@ fn launch_args_with(
         subtask_layer: None,
         incognito: false,
         chat: false,
-        user_mcp: Default::default(),
     };
     launch_args_shaped(existing, fleet_bin, &shape)
 }
@@ -798,21 +761,22 @@ fn launch_args_shaped(existing: &[String], fleet_bin: Option<&str>, shape: &Shap
     };
 
     let settings =
-        serde_json::to_string_pretty(&settings_value(fleet_bin, global, shape.incognito))
-            .unwrap_or_default();
+        serde_json::to_string_pretty(&settings_value(
+            fleet_bin,
+            global,
+            shape.incognito,
+            shape.chat,
+        ))
+        .unwrap_or_default();
     emit("--settings", SETTINGS_FILE, settings);
 
     // A second server under the same `fleet` key would clash with the global one.
     let fleet_entry = fleet_bin.filter(|_| !global.mcp);
-    let mcp_emitted = (fleet_entry.is_some() || !shape.user_mcp.is_empty()) && {
-        let mcp = serde_json::to_string_pretty(&mcp_value(fleet_entry, &shape.user_mcp))
-            .unwrap_or_default();
+    let mcp_emitted = fleet_entry.is_some_and(|bin| {
+        let mcp = serde_json::to_string_pretty(&mcp_value(bin)).unwrap_or_default();
         emit("--mcp-config", MCP_FILE, mcp)
-    };
-    if mcp_emitted && !shape.user_mcp.is_empty() {
-        restrict_to_owner(&dir.join(format!("{}{MCP_FILE}", shape.file_prefix)));
-    }
-    let mcp_ok = global.mcp || (fleet_entry.is_some() && mcp_emitted);
+    });
+    let mcp_ok = global.mcp || mcp_emitted;
 
     let prompt = if shape.incognito {
         Some(incognito_system_prompt_text(shape.subtask, shape.chat))
@@ -1069,7 +1033,6 @@ mod tests {
             subtask_layer: None,
             incognito: false,
             chat: false,
-            user_mcp: Default::default(),
         };
         let args = launch_args_shaped(&[], Some(BIN), &shape);
         let path = value_after(&args, "--append-system-prompt-file").unwrap();
@@ -1099,7 +1062,6 @@ mod tests {
             subtask_layer: None,
             incognito: true,
             chat: false,
-            user_mcp: Default::default(),
         };
         let args = launch_args_shaped(&[], Some(BIN), &shape);
 
@@ -1160,7 +1122,6 @@ mod tests {
             subtask_layer: layer,
             incognito: false,
             chat: false,
-            user_mcp: Default::default(),
         };
         let args = launch_args_shaped(&[], Some(BIN), &shape);
         let path = value_after(&args, "--append-system-prompt-file").unwrap();
@@ -1192,7 +1153,6 @@ mod tests {
             subtask_layer: None,
             incognito: false,
             chat: false,
-            user_mcp: Default::default(),
         };
         let args = launch_args_shaped(&[], Some(BIN), &plain);
         let plain_path = value_after(&args, "--append-system-prompt-file").unwrap();
@@ -1204,11 +1164,11 @@ mod tests {
     fn every_launch_shape_writes_its_own_files() {
         let mut seen = std::collections::HashSet::new();
         for incognito in [false, true] {
-            for isolated in [false, true] {
+            for chat in [false, true] {
                 for (subtask, layer) in [(false, None), (true, None), (true, Some(TaskType::Research))] {
                     assert!(
-                        seen.insert(file_prefix(isolated, subtask, layer, incognito)),
-                        "shared prefix for incognito={incognito} isolated={isolated} \
+                        seen.insert(file_prefix(chat, subtask, layer, incognito)),
+                        "shared prefix for incognito={incognito} chat={chat} \
                          subtask={subtask} layer={layer:?}"
                     );
                 }
@@ -1374,90 +1334,40 @@ mod tests {
     }
 
     #[test]
-    fn setting_sources_without_user_exclude_the_user_layer() {
-        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert!(excludes_user_settings(&v(&[
-            "--setting-sources",
-            "project"
-        ])));
-        assert!(excludes_user_settings(&v(&[
-            "--setting-sources=project,local"
-        ])));
-        assert!(!excludes_user_settings(&v(&[
-            "--setting-sources",
-            "user,project"
-        ])));
-        assert!(!excludes_user_settings(&v(&["-p", "hi"])));
-    }
-
-    #[test]
-    fn the_chat_workspace_gets_every_hook_and_no_guidance_in_its_own_files() {
-        // The chat launch excludes the user layer, so nothing global reaches
-        // it — even on a host whose global config still carries Fleet's hooks.
+    fn the_chat_workspace_loads_the_user_layer_but_excludes_the_global_claude_md() {
         let h = Home::new("chat");
         reconcile_guidance("Boss", "en").unwrap();
         let chat = crate::chat_workspace::ensure_chat_workspace().unwrap();
-        let existing = crate::chat_workspace::chat_session_args();
-        let args = fleet_launch_args_for(&existing, &chat);
+        let args = fleet_launch_args_for(&[], &chat);
 
+        assert!(
+            !has_flag(&args, "--setting-sources"),
+            "the user layer (plugins, skills, MCP, settings) must load: {args:?}"
+        );
         let settings_path = value_after(&args, "--settings").expect("--settings");
         assert!(
-            settings_path.ends_with("isolated-settings.json"),
+            settings_path.ends_with("chat-settings.json"),
             "must not share the regular launch file: {settings_path}"
         );
         assert!(Path::new(settings_path).starts_with(&h.dir));
-        if crate::hooks::resolve_fleet_binary().is_some() {
-            let hooks = subcommands(&read_json(settings_path));
-            assert!(hooks.contains("prd-context"), "every hook: {hooks}");
-            assert!(value_after(&args, "--mcp-config").is_some());
-        }
+        let excludes = read_json(settings_path)["claudeMdExcludes"].clone();
+        let global_md = crate::session::get_claude_dir().unwrap().join("CLAUDE.md");
+        assert!(
+            excludes
+                .as_array()
+                .unwrap()
+                .contains(&json!(global_md.to_string_lossy())),
+            "the global doctrine stays out: {excludes}"
+        );
         assert!(
             value_after(&args, "--append-system-prompt-file").is_none(),
             "the chat brief replaces the guidance"
         );
-    }
 
-    #[test]
-    fn an_isolated_launch_hands_the_user_mcp_servers_over() {
-        let _h = Home::new("user-mcp");
-        let mut user_mcp = serde_json::Map::new();
-        user_mcp.insert(
-            "sharp-search".to_string(),
-            json!({ "type": "stdio", "command": "/bin/sharp-search", "env": { "K": "secret" } }),
-        );
-        let shape = |global: GlobalCarriers, prefix: &str| Shape {
-            global,
-            system_prompt: false,
-            file_prefix: prefix.to_string(),
-            subtask: false,
-            subtask_layer: None,
-            incognito: false,
-            chat: true,
-            user_mcp: user_mcp.clone(),
-        };
-
-        // With Fleet's own server alongside.
-        let args = launch_args_shaped(&[], Some(BIN), &shape(none(), "isolated-"));
-        let path = value_after(&args, "--mcp-config").expect("--mcp-config");
-        let servers = read_json(path)["mcpServers"].clone();
-        assert_eq!(servers["sharp-search"]["command"], json!("/bin/sharp-search"));
-        assert_eq!(servers["fleet"]["command"], json!(BIN));
-        assert!(has_flag(&args, "--permission-prompt-tool"));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600, "forwarded entries can carry tokens");
-        }
-
-        // No fleet binary: the user's servers still arrive, but no tool of
-        // Fleet's is named.
-        let args = launch_args_shaped(&[], None, &shape(none(), "isolated-nobin-"));
-        let path = value_after(&args, "--mcp-config").expect("--mcp-config");
-        let servers = read_json(path)["mcpServers"].clone();
-        assert!(servers.get("fleet").is_none());
-        assert!(servers.get("sharp-search").is_some());
-        assert!(!has_flag(&args, "--permission-prompt-tool"));
+        // A regular workspace gets no exclusion.
+        let args = fleet_launch_args_for(&[], &h.dir.to_string_lossy());
+        let settings = read_json(value_after(&args, "--settings").unwrap());
+        assert!(settings.get("claudeMdExcludes").is_none());
     }
 
     #[test]
