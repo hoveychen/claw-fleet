@@ -239,6 +239,58 @@ fn roster_fetch_slot() -> &'static Mutex<()> {
     ROSTER_FETCH.get_or_init(|| Mutex::new(()))
 }
 
+/// How long a failing roster keeps serving the rows of the last scan that
+/// succeeded.
+///
+/// A `session/list` error is not dsh saying the sessions are gone: it is the
+/// server stalling, restarting or being backed off (see
+/// [`ROSTER_STALL_BACKOFF`]). Answering it with an empty list made every client
+/// drop all ~100 dsh rows for the 18–50s until dsh recovered, and then add them
+/// back. Past this bound the outage is no blip any more (dsh down for good, or
+/// uninstalled while the server lingered) and the rows go, so a dead harness
+/// does not keep its sessions listed forever.
+const LAST_GOOD_SCAN_GRACE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// The rows of the last successful roster scan, with the instant it landed.
+static LAST_GOOD_SCAN: OnceLock<Mutex<Option<(std::time::Instant, Vec<SessionInfo>)>>> =
+    OnceLock::new();
+
+fn last_good_scan_slot() -> &'static Mutex<Option<(std::time::Instant, Vec<SessionInfo>)>> {
+    LAST_GOOD_SCAN.get_or_init(|| Mutex::new(None))
+}
+
+/// What a roster scan hands its callers: the fresh rows on success (recorded as
+/// the last good scan), the last good rows on an error within
+/// [`LAST_GOOD_SCAN_GRACE`] of that success, and nothing after it.
+///
+/// The kept rows are returned unchanged, so a consumer that fingerprints scans
+/// (the desktop's `PollSkip`) sees an identical tick and skips it, exactly as
+/// it would for a quiet dsh — the outage costs no extra commit.
+fn keep_last_good(
+    slot: &mut Option<(std::time::Instant, Vec<SessionInfo>)>,
+    scanned: Result<Vec<SessionInfo>, String>,
+    now: std::time::Instant,
+) -> Vec<SessionInfo> {
+    match scanned {
+        Ok(rows) => {
+            *slot = Some((now, rows.clone()));
+            rows
+        }
+        Err(_) => match slot.as_ref() {
+            Some((at, rows)) if now.duration_since(*at) < LAST_GOOD_SCAN_GRACE => rows.clone(),
+            Some(_) => {
+                crate::log_debug(&format!(
+                    "dsh scan_sessions: roster failing for over {}s, dropping the kept rows",
+                    LAST_GOOD_SCAN_GRACE.as_secs()
+                ));
+                *slot = None;
+                Vec::new()
+            }
+            None => Vec::new(),
+        },
+    }
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -1618,6 +1670,84 @@ fn overlay_activity(info: &mut SessionInfo, last_event_at_ms: Option<u64>) {
     info.agent_last_activity_ms = info.agent_last_activity_ms.max(ms);
 }
 
+impl DshSource {
+    /// One roster scan: the Fleet-registered sessions `session/list` reports,
+    /// or why it could not be listed. [`AgentSource::scan_sessions`] decides
+    /// what an error means for the rows (see [`keep_last_good`]).
+    fn scan_roster(&self) -> Result<Vec<SessionInfo>, String> {
+        let value = self.roster()?;
+        value
+            .get("items")
+            .and_then(Value::as_array)
+            .map(|items| {
+                // One cheap read for the whole roster: the recorded spend
+                // of every session Fleet has ever priced. No RPC, and no
+                // file read at all when nothing has been priced since the
+                // last poll — see `dsh_cost::all_session_spend`.
+                let spend = crate::dsh_cost::all_session_spend();
+                let mut infos: Vec<SessionInfo> = Vec::with_capacity(items.len());
+                // The roster's own `updatedAt`, kept before the socket clock
+                // is overlaid on top of it. That is the clock the spend cache
+                // is keyed on: it moves once per persisted turn, whereas the
+                // overlaid activity clock ticks continuously through a turn
+                // and would mark a running session stale on every poll.
+                let mut roster_updated: Vec<i64> = Vec::with_capacity(items.len());
+                for item in items {
+                    let Some(mut info) = session_info_from_list_item(item) else {
+                        continue;
+                    };
+                    // A child `session_explain` forked for one side
+                    // question persists like any session (dsh has no
+                    // ephemeral fork and no delete RPC) but is not one.
+                    if crate::session_explain::is_fork_session(&info.id) {
+                        continue;
+                    }
+                    roster_updated.push(info.last_activity_ms as i64);
+                    // The poll only knows running/not-running; the downlinks
+                    // know which phase of the turn it is in.
+                    if let Some(phase) = self.live_phase(&info.id) {
+                        info.status = phase;
+                    }
+                    // …and the poll's `updatedAt` is only a persistence
+                    // timestamp, so the socket's event clock is what keeps a
+                    // mid-turn session's "last activity" alive.
+                    let live_ms = self.live_activity_ms(&info.id);
+                    overlay_activity(&mut info, live_ms);
+                    if let Some(s) = spend.get(&info.id) {
+                        info.total_cost_usd = s.usd.unwrap_or(0.0);
+                    }
+                    infos.push(info);
+                }
+                // Only the sessions Fleet started are listed (see
+                // `launch_spec::registry`) — and filtered before the spend
+                // refresh, which would otherwise spend RPCs on the rest.
+                // `roster_updated` is filtered alongside to stay aligned.
+                let registry = crate::launch_spec::registry();
+                let mut kept = infos.clone();
+                crate::launch_spec::retain_registered(&mut kept, &registry);
+                let kept: std::collections::HashSet<String> =
+                    kept.into_iter().map(|s| s.id).collect();
+                let (mut infos, roster_updated): (Vec<SessionInfo>, Vec<i64>) = infos
+                    .into_iter()
+                    .zip(roster_updated)
+                    .filter(|(info, _)| kept.contains(&info.id))
+                    .unzip();
+                for info in &infos {
+                    if registry
+                        .get(&info.id)
+                        .is_some_and(|s| s.workspace.is_none())
+                    {
+                        crate::launch_spec::note_workspace(&info.id, &info.workspace_path);
+                    }
+                }
+                refresh_one_stale_spend(&mut infos, &roster_updated, &spend);
+                overlay_speed(&mut infos);
+                infos
+            })
+            .ok_or_else(|| "dsh session/list answer has no `items` array".to_string())
+    }
+}
+
 impl AgentSource for DshSource {
     fn name(&self) -> &'static str {
         "dsh"
@@ -1653,81 +1783,15 @@ impl AgentSource for DshSource {
     }
 
     fn scan_sessions(&self) -> Vec<SessionInfo> {
-        match self.roster() {
-            Ok(value) => value
-                .get("items")
-                .and_then(Value::as_array)
-                .map(|items| {
-                    // One cheap read for the whole roster: the recorded spend
-                    // of every session Fleet has ever priced. No RPC, and no
-                    // file read at all when nothing has been priced since the
-                    // last poll — see `dsh_cost::all_session_spend`.
-                    let spend = crate::dsh_cost::all_session_spend();
-                    let mut infos: Vec<SessionInfo> = Vec::with_capacity(items.len());
-                    // The roster's own `updatedAt`, kept before the socket clock
-                    // is overlaid on top of it. That is the clock the spend cache
-                    // is keyed on: it moves once per persisted turn, whereas the
-                    // overlaid activity clock ticks continuously through a turn
-                    // and would mark a running session stale on every poll.
-                    let mut roster_updated: Vec<i64> = Vec::with_capacity(items.len());
-                    for item in items {
-                        let Some(mut info) = session_info_from_list_item(item) else {
-                            continue;
-                        };
-                        // A child `session_explain` forked for one side
-                        // question persists like any session (dsh has no
-                        // ephemeral fork and no delete RPC) but is not one.
-                        if crate::session_explain::is_fork_session(&info.id) {
-                            continue;
-                        }
-                        roster_updated.push(info.last_activity_ms as i64);
-                        // The poll only knows running/not-running; the downlinks
-                        // know which phase of the turn it is in.
-                        if let Some(phase) = self.live_phase(&info.id) {
-                            info.status = phase;
-                        }
-                        // …and the poll's `updatedAt` is only a persistence
-                        // timestamp, so the socket's event clock is what keeps a
-                        // mid-turn session's "last activity" alive.
-                        let live_ms = self.live_activity_ms(&info.id);
-                        overlay_activity(&mut info, live_ms);
-                        if let Some(s) = spend.get(&info.id) {
-                            info.total_cost_usd = s.usd.unwrap_or(0.0);
-                        }
-                        infos.push(info);
-                    }
-                    // Only the sessions Fleet started are listed (see
-                    // `launch_spec::registry`) — and filtered before the spend
-                    // refresh, which would otherwise spend RPCs on the rest.
-                    // `roster_updated` is filtered alongside to stay aligned.
-                    let registry = crate::launch_spec::registry();
-                    let mut kept = infos.clone();
-                    crate::launch_spec::retain_registered(&mut kept, &registry);
-                    let kept: std::collections::HashSet<String> =
-                        kept.into_iter().map(|s| s.id).collect();
-                    let (mut infos, roster_updated): (Vec<SessionInfo>, Vec<i64>) = infos
-                        .into_iter()
-                        .zip(roster_updated)
-                        .filter(|(info, _)| kept.contains(&info.id))
-                        .unzip();
-                    for info in &infos {
-                        if registry
-                            .get(&info.id)
-                            .is_some_and(|s| s.workspace.is_none())
-                        {
-                            crate::launch_spec::note_workspace(&info.id, &info.workspace_path);
-                        }
-                    }
-                    refresh_one_stale_spend(&mut infos, &roster_updated, &spend);
-                    overlay_speed(&mut infos);
-                    infos
-                })
-                .unwrap_or_default(),
-            Err(e) => {
-                crate::log_debug(&format!("dsh scan_sessions: {e}"));
-                Vec::new()
-            }
+        let scanned = self.scan_roster();
+        if let Err(e) = &scanned {
+            crate::log_debug(&format!("dsh scan_sessions: {e}"));
         }
+        keep_last_good(
+            &mut lock(last_good_scan_slot()),
+            scanned,
+            std::time::Instant::now(),
+        )
     }
 
     fn get_messages(&self, path: &str) -> Result<Vec<Value>, String> {
@@ -2967,6 +3031,96 @@ pub fn dsh_models() -> Result<DshModelCatalog, String> {
             .map_err(Into::into)
     })?;
     Ok(parse_model_catalog(&value))
+}
+
+#[cfg(test)]
+mod keep_last_good_tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn rows(ids: &[&str]) -> Vec<SessionInfo> {
+        ids.iter()
+            .map(|id| SessionInfo {
+                id: id.to_string(),
+                jsonl_path: format!("{DSH_URI_PREFIX}{id}"),
+                agent_source: "dsh".into(),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    fn ids(v: &[SessionInfo]) -> Vec<&str> {
+        v.iter().map(|s| s.id.as_str()).collect()
+    }
+
+    #[test]
+    fn a_failed_roster_serves_the_last_good_rows_unchanged() {
+        let mut slot = None;
+        let t0 = Instant::now();
+        let first = keep_last_good(&mut slot, Ok(rows(&["a", "b"])), t0);
+        let kept = keep_last_good(
+            &mut slot,
+            Err("stalled".into()),
+            t0 + Duration::from_secs(30),
+        );
+        assert_eq!(ids(&kept), ["a", "b"]);
+        // Byte-identical, so the desktop's fingerprint skip treats the outage
+        // tick like a quiet one instead of committing it.
+        assert_eq!(
+            serde_json::to_vec(&first).unwrap(),
+            serde_json::to_vec(&kept).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_successful_roster_with_fewer_rows_is_believed() {
+        let mut slot = None;
+        let t0 = Instant::now();
+        keep_last_good(&mut slot, Ok(rows(&["a", "b"])), t0);
+        let fewer = keep_last_good(&mut slot, Ok(rows(&["a"])), t0 + Duration::from_secs(3));
+        assert_eq!(ids(&fewer), ["a"]);
+        let empty = keep_last_good(&mut slot, Ok(Vec::new()), t0 + Duration::from_secs(6));
+        assert!(
+            empty.is_empty(),
+            "dsh reporting zero sessions is not an error"
+        );
+        let after = keep_last_good(&mut slot, Err("down".into()), t0 + Duration::from_secs(9));
+        assert!(
+            after.is_empty(),
+            "an error keeps the last *answer*, even an empty one"
+        );
+    }
+
+    #[test]
+    fn the_grace_is_measured_from_the_last_success() {
+        let mut slot = None;
+        let t0 = Instant::now();
+        keep_last_good(&mut slot, Ok(rows(&["a"])), t0);
+        let just_inside = t0 + LAST_GOOD_SCAN_GRACE - Duration::from_secs(1);
+        assert_eq!(
+            ids(&keep_last_good(&mut slot, Err("x".into()), just_inside)),
+            ["a"]
+        );
+        let past = t0 + LAST_GOOD_SCAN_GRACE;
+        assert!(keep_last_good(&mut slot, Err("x".into()), past).is_empty());
+        // Dropped for good: a later error does not resurrect them.
+        assert!(
+            keep_last_good(&mut slot, Err("x".into()), past + Duration::from_secs(3)).is_empty()
+        );
+        // A recovery serves and records the fresh roster again.
+        let back = keep_last_good(
+            &mut slot,
+            Ok(rows(&["a", "c"])),
+            past + Duration::from_secs(6),
+        );
+        assert_eq!(ids(&back), ["a", "c"]);
+    }
+
+    #[test]
+    fn an_error_before_any_success_is_empty() {
+        let mut slot = None;
+        assert!(keep_last_good(&mut slot, Err("never up".into()), Instant::now()).is_empty());
+    }
 }
 
 #[cfg(test)]
