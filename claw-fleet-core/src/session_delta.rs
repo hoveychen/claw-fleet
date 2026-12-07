@@ -206,6 +206,16 @@ impl DeltaTracker {
             .collect()
     }
 
+    /// The last list framed as `(id, content hash, row)`, in display order,
+    /// borrowed — what `mobile_relay::publish_session_rows` mirrors.
+    pub fn iter_rows(&self) -> impl Iterator<Item = (&str, u64, &Value)> + '_ {
+        self.order.iter().filter_map(|id| {
+            self.rows
+                .get_key_value(id)
+                .map(|(k, (h, v))| (k.as_str(), *h, v))
+        })
+    }
+
     /// A full frame of the last list framed, under the current seq. What a
     /// consumer that fell out of step fetches; consumes no seq, so deltas
     /// already in flight still apply on top of it.

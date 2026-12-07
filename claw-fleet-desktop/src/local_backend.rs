@@ -34,7 +34,14 @@ use crate::session::{SessionInfo, SessionStatus};
 // ── Struct ────────────────────────────────────────────────────────────────────
 
 /// Message sent to the dedicated indexer thread.
-type IndexRequest = Vec<(String, String)>; // Vec<(jsonl_path, session_id)>
+/// Work for the search indexer: `(jsonl_path, session_id)` pairs to index.
+/// A `full` request lists every session, so the indexer also drops entries
+/// for transcripts no longer listed; a partial one lists just the rows a
+/// rescan round touched.
+struct IndexRequest {
+    rows: Vec<(String, String)>,
+    full: bool,
+}
 
 /// Mutex on "a session scan is in flight". The initial scan thread and the
 /// polling thread share one of these so they never run concurrently — on
@@ -167,9 +174,9 @@ impl LocalBackend {
             claw_fleet_core::pending_message::enrich_sessions(&mut list);
             list.clone()
         };
-        let rows = emit_sessions(&self.app, &snapshot);
+        emit_sessions(&self.app, &snapshot);
         crate::update_tray(&self.app, &snapshot);
-        publish_mobile_rows(rows);
+        publish_mobile_from_tracker();
     }
 
     pub fn new(
@@ -202,6 +209,9 @@ impl LocalBackend {
                 let list = sess_for_relay.lock().ok()?;
                 Some(list.clone())
             });
+            // The trailing edge of the relay's 2s throttle re-reads the framed
+            // rows instead of replaying a held copy of the list.
+            claw_fleet_core::mobile_relay::set_session_rows_puller(publish_mobile_from_tracker);
         }
 
         install_relay_event_bridge(&app, sessions.clone());
@@ -307,8 +317,8 @@ impl LocalBackend {
             let sess_fs = sessions.clone();
             claw_fleet_core::fresh_spawns::set_listener(move || {
                 let snapshot = sess_fs.lock().unwrap().clone();
-                let rows = emit_sessions(&app_fs, &snapshot);
-                publish_mobile_rows(rows);
+                emit_sessions(&app_fs, &snapshot);
+                publish_mobile_from_tracker();
             });
         }
 
@@ -339,10 +349,10 @@ impl LocalBackend {
                     ));
                 }
                 *sess_bg.lock().unwrap() = initial.clone();
-                let rows = emit_sessions(&app_bg, &initial);
+                emit_sessions(&app_bg, &initial);
                 let _ = app_bg.emit("scan-ready", true);
                 crate::update_tray(&app_bg, &initial);
-                publish_mobile_rows(rows);
+                publish_mobile_from_tracker();
 
                 // Send to indexer thread (non-blocking).
                 let _ = idx_tx.send(sessions_to_index_request(&initial));
@@ -484,6 +494,9 @@ impl LocalBackend {
 
         // Index of the codex source, for the [CODEX-WATCH] probe below.
         let codex_source_idx = sources.iter().position(|s| s.name() == "codex");
+        // The Claude source rescans by transcript path, so its events are
+        // collected as paths rather than marking the whole source dirty.
+        let claude_source_idx = sources.iter().position(|s| s.name() == CLAUDE_SOURCE);
 
         // Filesystem watcher thread — batches events so we rescan at most once
         // every 2 seconds, while still tailing the viewed session immediately.
@@ -497,6 +510,8 @@ impl LocalBackend {
             let memory_rescan_interval = Duration::from_secs(1);
             // Track which source indices have pending changes (replaces boolean flag).
             let mut dirty_sources: HashSet<usize> = HashSet::new();
+            // Claude transcripts that moved since the last flush.
+            let mut dirty_paths: HashSet<std::path::PathBuf> = HashSet::new();
             let mut pending_memory_rescan = false;
             let mut last_skills_reconcile = Instant::now();
             let skills_reconcile_interval = Duration::from_secs(2);
@@ -527,7 +542,7 @@ impl LocalBackend {
             loop {
                 // Wait for events; use a short timeout when a rescan is pending
                 // so we flush it promptly after the coalescing window.
-                let has_pending = !dirty_sources.is_empty();
+                let has_pending = !dirty_sources.is_empty() || !dirty_paths.is_empty();
                 let timeout = if has_pending || pending_memory_rescan || pending_skills_reconcile {
                     let remaining_session = if has_pending {
                         rescan_interval.saturating_sub(last_rescan.elapsed())
@@ -604,10 +619,19 @@ impl LocalBackend {
                                 continue;
                             }
 
-                            // Mark only the source(s) whose watch dirs contain this path.
+                            // Mark only the source(s) whose watch dirs contain this
+                            // path. A Claude transcript goes in by path; anything
+                            // else under the Claude dirs is left to the periodic
+                            // full round.
                             for (idx, dirs) in &source_watch_dirs {
                                 if dirs.iter().any(|d| path.starts_with(d)) {
-                                    dirty_sources.insert(*idx);
+                                    if Some(*idx) == claude_source_idx {
+                                        if ext == "jsonl" {
+                                            dirty_paths.insert(path.clone());
+                                        }
+                                    } else {
+                                        dirty_sources.insert(*idx);
+                                    }
                                 }
                             }
 
@@ -667,7 +691,9 @@ impl LocalBackend {
                 }
 
                 // Flush the batched session rescan once the coalescing window has elapsed.
-                if !dirty_sources.is_empty() && last_rescan.elapsed() >= rescan_interval {
+                if (!dirty_sources.is_empty() || !dirty_paths.is_empty())
+                    && last_rescan.elapsed() >= rescan_interval
+                {
                     if codex_source_idx.is_some_and(|i| dirty_sources.contains(&i)) {
                         codex_probe_flushes += 1;
                     }
@@ -677,7 +703,9 @@ impl LocalBackend {
                         &sess2,
                         &so2,
                         &dirty_sources,
+                        &dirty_paths,
                         None,
+                        &idx_tx2,
                     );
                     detect_waiting_transitions(
                         &sess2,
@@ -693,10 +721,9 @@ impl LocalBackend {
                         &sess2, &ar2, &arif2, &arfail2, &arse2,
                     );
                     claw_fleet_core::headless_runtime::maybe_drain_pending_messages(&sess2);
-                    // Send to indexer thread (non-blocking).
-                    let _ = idx_tx2.send(sessions_to_index_request(&sess2.lock().unwrap()));
                     last_rescan = Instant::now();
                     dirty_sources.clear();
+                    dirty_paths.clear();
                 }
 
                 // Flush the batched memory rescan — just emit the event; the
@@ -859,13 +886,15 @@ impl LocalBackend {
                         }
                     };
                     let started = Instant::now();
-                    let committed = incremental_rescan_and_emit(
+                    incremental_rescan_and_emit(
                         &sources3,
                         &app3,
                         &sess3,
                         &so3,
                         &poll_source_indices,
+                        &HashSet::new(),
                         Some(&mut poll_skip),
+                        &idx_tx3,
                     );
                     if !emitted_scan_ready {
                         let _ = app3.emit("scan-ready", true);
@@ -889,11 +918,6 @@ impl LocalBackend {
                         &sess3, &ar3, &arif3, &arfail3, &arse3,
                     );
                     claw_fleet_core::headless_runtime::maybe_drain_pending_messages(&sess3);
-                    // Send to indexer thread (non-blocking). A skipped tick
-                    // changed nothing, so there is nothing new to index.
-                    if committed {
-                        let _ = idx_tx3.send(sessions_to_index_request(&sess3.lock().unwrap()));
-                    }
                 }
             });
         }
@@ -1579,10 +1603,23 @@ impl LocalBackend {
 
 /// Convert a session list into an index request (list of (path, id) pairs).
 fn sessions_to_index_request(sessions: &[SessionInfo]) -> IndexRequest {
-    sessions
-        .iter()
-        .map(|s| (s.jsonl_path.clone(), s.id.clone()))
-        .collect()
+    IndexRequest {
+        rows: sessions
+            .iter()
+            .map(|s| (s.jsonl_path.clone(), s.id.clone()))
+            .collect(),
+        full: true,
+    }
+}
+
+/// Fold `newer` into `acc` for the indexer's coalescing: a full request
+/// supersedes everything before it; a partial one adds its rows.
+fn coalesce_index_requests(acc: &mut IndexRequest, newer: IndexRequest) {
+    if newer.full {
+        *acc = newer;
+    } else {
+        acc.rows.extend(newer.rows);
+    }
 }
 
 /// The Tauri event the session list is pushed on, as
@@ -1605,10 +1642,9 @@ fn session_rows(sessions: &[SessionInfo]) -> Vec<Value> {
 }
 
 /// Push `sessions` to the frontend as the next frame. Emits nothing when the
-/// list is unchanged since the last frame. Returns the serialized rows (fresh
-/// spawns overlaid) for [`publish_mobile_rows`], so the phone mirror does not
-/// serialize the whole list a second time.
-fn emit_sessions(app: &AppHandle, sessions: &[SessionInfo]) -> Vec<Value> {
+/// list is unchanged since the last frame. The phone mirror reads the framed
+/// rows back out of the tracker ([`publish_mobile_from_tracker`]).
+fn emit_sessions(app: &AppHandle, sessions: &[SessionInfo]) {
     // A just-spawned session goes out as a provisional row until a scan finds
     // its transcript (see `fresh_spawns`), so the composer can switch to it now.
     claw_fleet_core::fresh_spawns::observe(sessions);
@@ -1619,7 +1655,6 @@ fn emit_sessions(app: &AppHandle, sessions: &[SessionInfo]) -> Vec<Value> {
     if let Some(frame) = tracker.frame(&rows) {
         let _ = app.emit(SESSIONS_FRAME_EVENT, &frame);
     }
-    rows
 }
 
 /// Feed a desktop tab on the relay (see `claw_fleet_core::relay_events`) from
@@ -1649,14 +1684,17 @@ fn install_relay_event_bridge(app: &AppHandle, sessions: Arc<Mutex<Vec<SessionIn
     });
 }
 
-/// Mirror a sessions snapshot onto the mobile relay channel, from the rows
-/// [`emit_sessions`] already serialized. The relay side additionally throttles
-/// (≥2s between pushes) and skips when no mobile client is online.
-fn publish_mobile_rows(rows: Vec<Value>) {
-    if !claw_fleet_core::mobile_relay::is_connected() {
+/// Mirror the last framed list onto the mobile relay channel, straight from
+/// [`SESSIONS_TRACKER`]'s rows and their content hashes, so only rows that
+/// changed get re-slimmed for the phone. Costs nothing while no phone is
+/// online; the relay side additionally throttles (≥2s between pushes, with a
+/// trailing edge that calls back in here — see `LocalBackend::new`).
+fn publish_mobile_from_tracker() {
+    if !claw_fleet_core::mobile_relay::sessions_push_wanted() {
         return;
     }
-    claw_fleet_core::mobile_relay::publish_sessions(&Value::Array(rows));
+    let tracker = SESSIONS_TRACKER.lock().unwrap();
+    claw_fleet_core::mobile_relay::publish_session_rows(tracker.iter_rows());
 }
 
 /// Mirror a new pending decision onto the mobile relay channel, alongside the
@@ -1686,20 +1724,28 @@ fn indexer_thread(
             Err(_) => break, // channel closed, exit
         };
 
-        // Drain any additional pending requests (coalescing).
-        // Only keep the latest one since it has the most up-to-date session list.
+        // Drain any additional pending requests (coalescing): the latest full
+        // list wins, partial rounds after it add their rows.
         let mut latest = first;
         while let Ok(newer) = rx.try_recv() {
-            latest = newer;
+            coalesce_index_requests(&mut latest, newer);
+        }
+        {
+            let mut seen = HashSet::new();
+            latest.rows.retain(|(path, _)| seen.insert(path.clone()));
         }
 
         // Now do the actual indexing work.
         if let Ok(idx) = search_index.lock() {
-            idx.index_batch(&latest);
+            idx.index_batch(&latest.rows);
 
-            let live: HashSet<String> = latest.iter().map(|(path, _)| path.clone()).collect();
-            if let Err(e) = idx.cleanup_stale(&live) {
-                log_debug(&format!("search index cleanup error: {e}"));
+            // Only a full list can tell which indexed transcripts are gone.
+            if latest.full {
+                let live: HashSet<String> =
+                    latest.rows.iter().map(|(path, _)| path.clone()).collect();
+                if let Err(e) = idx.cleanup_stale(&live) {
+                    log_debug(&format!("search index cleanup error: {e}"));
+                }
             }
         }
     }
@@ -1725,9 +1771,9 @@ fn rescan_and_emit(
     }
 
     *sessions.lock().unwrap() = s.clone();
-    let rows = emit_sessions(app, &s);
+    emit_sessions(app, &s);
     crate::update_tray(app, &s);
-    publish_mobile_rows(rows);
+    publish_mobile_from_tracker();
     // Pre-fold changed sessions so the cost-breakdown modal opens warm.
     claw_fleet_core::today_usage::warm_usage_cache(&s);
 }
@@ -1757,6 +1803,8 @@ fn build_incremental_sessions(
 
 /// Rescan just the dirty sources. The expensive half — a dsh tick spends 5–9s
 /// in here on a busy box — so it deliberately touches no shared state.
+/// (Production inlines this per source in [`incremental_rescan_and_emit`].)
+#[cfg(test)]
 fn scan_dirty_sources(
     sources: &[Box<dyn AgentSource>],
     dirty: &HashSet<usize>,
@@ -1930,13 +1978,22 @@ const POLL_FORCE_COMMIT_EVERY: Duration = Duration::from_secs(30);
 impl PollSkip {
     /// True when `scanned` matches the last committed scan and the forced
     /// refresh is not due yet. Otherwise records `scanned` as committed.
+    #[cfg(test)]
     fn should_skip(&mut self, scanned: &[SessionInfo], now: Instant) -> bool {
+        self.should_skip_parts(&[scanned], now)
+    }
+
+    /// [`should_skip`](Self::should_skip) over a scan that arrives in parts
+    /// (one per source), without concatenating them.
+    fn should_skip_parts(&mut self, parts: &[&[SessionInfo]], now: Instant) -> bool {
         use std::hash::{Hash, Hasher};
-        let fingerprint = serde_json::to_vec(scanned).ok().map(|bytes| {
+        let fingerprint = (|| {
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            bytes.hash(&mut h);
-            h.finish()
-        });
+            for part in parts {
+                serde_json::to_vec(part).ok()?.hash(&mut h);
+            }
+            Some(h.finish())
+        })();
         let fresh = self
             .last_commit
             .is_some_and(|t| now.duration_since(t) < POLL_FORCE_COMMIT_EVERY);
@@ -1949,67 +2006,236 @@ impl PollSkip {
     }
 }
 
-/// Incremental rescan: only rescan sources whose indices appear in `dirty`.
-/// Sessions from clean sources are kept as-is, avoiding expensive readdir/stat
-/// calls for directories that haven't changed.
+/// When the last full (calibrating) round ran, shared by the fs-watch and
+/// polling threads so the two together calibrate once per
+/// [`claw_fleet_core::session_pipeline::CALIBRATE_EVERY`], not once each.
+static LAST_CALIBRATION: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Whether this round should be a full one: true the first time and then once
+/// every `CALIBRATE_EVERY`, recording `now` as the calibration when it is.
+fn take_calibration(now: Instant) -> bool {
+    let mut last = LAST_CALIBRATION.lock().unwrap();
+    let due = last.is_none_or(|t| {
+        now.duration_since(t) >= claw_fleet_core::session_pipeline::CALIBRATE_EVERY
+    });
+    if due {
+        *last = Some(now);
+    }
+    due
+}
+
+/// The `name()` of the Claude Code source, the one source that rescans by
+/// transcript path.
+const CLAUDE_SOURCE: &str = "claude-code";
+
+/// One rescan round: rescan what changed, splice it into the shared list, and
+/// hand the change to every consumer — frontend frame, tray, phone, usage
+/// cache, search index.
 ///
-/// With `skip`, a scan identical to the last committed one is dropped before
-/// the merge; returns whether the rescan was committed and emitted.
+/// `dirty` are sources to rescan whole; `dirty_paths` are Claude transcripts
+/// the file watcher saw move. A round is normally *touched-rows*: the Claude
+/// source rescans only `dirty_paths` plus its time-sensitive rows
+/// (`session_pipeline::claude_round_paths`), and everything downstream
+/// handles only the rows that changed, so a round costs what changed rather
+/// than what exists. Every `CALIBRATE_EVERY` (shared by both callers), or
+/// when a caller marks the Claude source dirty as a whole, the round is
+/// *full* instead: every source in `dirty` plus the whole Claude source is
+/// rescanned and every row re-merged, re-enriched and re-framed — that is what
+/// picks up what a touched-rows round cannot see: time passing for rows
+/// nobody mentioned and state the CLI wrote outside any transcript (marks,
+/// titles, outcomes).
+///
+/// With `skip`, a touched-rows round whose `dirty` sources scanned identical
+/// to the last committed scan is dropped before the merge. Returns whether
+/// the round was committed.
+#[allow(clippy::too_many_arguments)]
 fn incremental_rescan_and_emit(
     sources: &[Box<dyn AgentSource>],
     app: &AppHandle,
     sessions: &Arc<Mutex<Vec<SessionInfo>>>,
     outcomes: &Arc<Mutex<HashMap<String, Vec<String>>>>,
     dirty: &HashSet<usize>,
+    dirty_paths: &HashSet<std::path::PathBuf>,
     skip: Option<&mut PollSkip>,
+    index_tx: &std::sync::mpsc::Sender<IndexRequest>,
 ) -> bool {
-    // Scan the dirty sources WITHOUT holding `sessions`. The scan takes tens of
-    // seconds on a busy box (`[POLL] scan slow: took 55s` is a routine log line
-    // here), and holding the mutex across it blocks every other consumer for the
-    // whole duration — including the 30s liveness ticker, whose first act is
+    use claw_fleet_core::session_pipeline::{self as pipeline, RoundChange, RoundInput};
+
+    // Scan WITHOUT holding `sessions`. The scan takes tens of seconds on a
+    // busy box (`[POLL] scan slow: took 55s` is a routine log line here), and
+    // holding the mutex across it blocks every other consumer for the whole
+    // duration — including the 30s liveness ticker, whose first act is
     // `sessions.lock()` inside `refresh_dead_codex_liveness_and_emit`. On
     // 2026-09-09 that is what left session a878d652 stamped `proc_alive = true`
     // for ~108s after its turn had ended: the composer kept saying "session running",
     // so a typed follow-up went into the pending-message queue instead of being
     // sent, and the queue could only drain once the ticker finally got the lock.
     let started = Instant::now();
-    let scanned = scan_dirty_sources(sources, dirty);
-    let scan_took = started.elapsed();
-    if skip.is_some_and(|s| s.should_skip(&scanned, Instant::now())) {
-        return false;
+    let claude_idx = sources.iter().position(|s| s.name() == CLAUDE_SOURCE);
+    let full = claude_idx.is_some_and(|i| dirty.contains(&i)) | take_calibration(started);
+    let mut whole: HashSet<usize> = dirty.clone();
+    if full {
+        whole.extend(claude_idx);
+    } else if let Some(i) = claude_idx {
+        whole.remove(&i);
     }
+
+    // Whole-source scans, one entry per source so an unavailable source
+    // still replaces (drops) its rows.
+    let mut scanned: Vec<(usize, Vec<SessionInfo>)> = Vec::new();
+    for &idx in &whole {
+        if let Some(source) = sources.get(idx) {
+            let rows = if source.is_available() {
+                source.scan_sessions()
+            } else {
+                Vec::new()
+            };
+            scanned.push((idx, rows));
+        }
+    }
+    if let Some(s) = skip {
+        // Fingerprint only what the caller asked about: the Claude rows a full
+        // round adds would otherwise make every calibration look like news.
+        let parts: Vec<&[SessionInfo]> = scanned
+            .iter()
+            .filter(|(i, _)| dirty.contains(i) && Some(*i) != claude_idx)
+            .map(|(_, rows)| rows.as_slice())
+            .collect();
+        if s.should_skip_parts(&parts, Instant::now()) && !full {
+            return false;
+        }
+    }
+
+    // Claude transcripts by path, for a touched-rows round.
+    let path_scan = match (full, claude_idx) {
+        (false, Some(i)) => {
+            let paths = {
+                let list = sessions.lock().unwrap();
+                pipeline::claude_round_paths(&list, dirty_paths)
+            };
+            if paths.is_empty() {
+                None
+            } else {
+                sources[i].scan_paths(&paths)
+            }
+        }
+        _ => None,
+    };
+    let scan_took = started.elapsed();
 
     // Read the outcome tags before taking `sessions`, so the two mutexes are
     // never held nested and the lock order can't matter.
     let outcome_tags = { outcomes.lock().unwrap().clone() };
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
 
     let lock_started = Instant::now();
-    let s = commit_rescan(sources, sessions, scanned, dirty, &outcome_tags);
-    let lock_took = lock_started.elapsed();
+    let list_len;
+    if full {
+        let scanned: Vec<SessionInfo> = scanned.into_iter().flat_map(|(_, rows)| rows).collect();
+        let snapshot = commit_rescan(sources, sessions, scanned, &whole, &outcome_tags);
+        let lock_took = lock_started.elapsed();
+        list_len = snapshot.len();
+        {
+            let mut tracker = SESSIONS_TRACKER.lock().unwrap();
+            if let Some(frame) = pipeline::frame_round(&mut tracker, &snapshot, &RoundChange::full()) {
+                let _ = app.emit(SESSIONS_FRAME_EVENT, &frame);
+            }
+        }
+        crate::update_tray(app, &snapshot);
+        publish_mobile_from_tracker();
+        // Pre-fold changed sessions so the cost-breakdown modal opens warm.
+        claw_fleet_core::today_usage::warm_usage_cache(&snapshot);
+        let _ = index_tx.send(sessions_to_index_request(&snapshot));
+        log_slow_round(started, lock_took, scan_took, dirty.len(), list_len, true);
+        return true;
+    }
 
-    let rows = emit_sessions(app, &s);
-    crate::update_tray(app, &s);
-    publish_mobile_rows(rows);
-    // Pre-fold changed sessions so the cost-breakdown modal opens warm.
-    claw_fleet_core::today_usage::warm_usage_cache(&s);
-    // This path runs on BOTH the fs-watch thread and the polling thread, and
-    // until now only the polling one was timed (`[POLL] scan slow`, >30s). A
-    // watch-path rescan that takes half a minute left no trace at all, which is
-    // exactly why the 2026-09-09 `proc_alive` stall could not be attributed to
-    // it either way. The threshold is deliberately low (5s): the point is to see
-    // the distribution of rescan cost, not only the pathological tail.
+    let poll_sources: HashSet<String> = sources
+        .iter()
+        .filter(|s| matches!(s.watch_strategy(), WatchStrategy::Poll(_)))
+        .map(|s| s.name().to_string())
+        .collect();
+    let input = RoundInput {
+        paths: path_scan,
+        sources: scanned
+            .into_iter()
+            .filter_map(|(i, rows)| sources.get(i).map(|s| (s.name().to_string(), rows)))
+            .collect(),
+        poll_sources,
+    };
+
+    // Splice and frame under the session lock: only the touched rows are
+    // serialized, and framing here keeps the frame in step with the list.
+    // Lock order: `sessions`, then the tracker (nothing takes them reversed).
+    let (frame, active, touched, tracker) = {
+        let mut list = sessions.lock().unwrap();
+        let change = pipeline::commit_round(&mut list, input, &outcome_tags, now_ms);
+        list_len = list.len();
+        if change.is_empty() {
+            return true;
+        }
+        let mut tracker = SESSIONS_TRACKER.lock().unwrap();
+        let frame = pipeline::frame_round(&mut tracker, &list, &change);
+        let active: Vec<SessionInfo> = list
+            .iter()
+            .filter(|s| crate::gui::is_session_active(s))
+            .cloned()
+            .collect();
+        let touched: Vec<SessionInfo> = change.touched_rows(&list).cloned().collect();
+        (frame, active, touched, tracker)
+    };
+    let lock_took = lock_started.elapsed();
+    // Still under the tracker lock, so frames leave in seq order.
+    if let Some(frame) = frame {
+        let _ = app.emit(SESSIONS_FRAME_EVENT, &frame);
+    }
+    drop(tracker);
+
+    crate::update_tray(app, &active);
+    publish_mobile_from_tracker();
+    if !touched.is_empty() {
+        let _ = index_tx.send(IndexRequest {
+            rows: touched
+                .iter()
+                .map(|s| (s.jsonl_path.clone(), s.id.clone()))
+                .collect(),
+            full: false,
+        });
+        claw_fleet_core::today_usage::warm_usage_rows(touched);
+    }
+    log_slow_round(started, lock_took, scan_took, dirty.len(), list_len, false);
+    true
+}
+
+/// This path runs on BOTH the fs-watch thread and the polling thread, and
+/// until the `[RESCAN]` line only the polling one was timed (`[POLL] scan
+/// slow`, >30s). A watch-path rescan that takes half a minute left no trace at
+/// all, which is exactly why the 2026-09-09 `proc_alive` stall could not be
+/// attributed to it either way. The threshold is deliberately low (5s): the
+/// point is to see the distribution of rescan cost, not only the tail.
+fn log_slow_round(
+    started: Instant,
+    lock_took: Duration,
+    scan_took: Duration,
+    dirty: usize,
+    sessions: usize,
+    full: bool,
+) {
     let total = started.elapsed();
     if total >= Duration::from_secs(5) {
         log_debug(&format!(
-            "[RESCAN] {:.1}s total (merge {:.1}s, scan {:.1}s, dirty={}, sessions={})",
+            "[RESCAN] {:.1}s total (merge {:.1}s, scan {:.1}s, dirty={}, sessions={}, full={})",
             total.as_secs_f64(),
             lock_took.as_secs_f64(),
             scan_took.as_secs_f64(),
-            dirty.len(),
-            s.len()
+            dirty,
+            sessions,
+            full,
         ));
     }
-    true
 }
 
 /// Returns true when `path` resides inside a known memory directory.
@@ -2221,9 +2447,9 @@ fn refresh_dead_codex_liveness_and_emit(sessions: &Arc<Mutex<Vec<SessionInfo>>>,
         }
     };
     if let Some(s) = updated {
-        let rows = emit_sessions(app, &s);
+        emit_sessions(app, &s);
         crate::update_tray(app, &s);
-        publish_mobile_rows(rows);
+        publish_mobile_from_tracker();
     }
 }
 
@@ -4674,42 +4900,105 @@ fn detect_waiting_transitions(
     locale: &Arc<Mutex<String>>,
     llm_config: &Arc<Mutex<crate::llm_provider::LlmConfig>>,
 ) {
-    let current = sessions.lock().unwrap().clone();
-    let mut alerts_changed = false;
-
-    for sess in &current {
-        if sess.is_subagent {
-            continue;
-        }
-
-        let prev = prev_statuses.get(&sess.id);
-        let is_waiting = sess.status == SessionStatus::WaitingInput;
-        let was_waiting = prev == Some(&SessionStatus::WaitingInput);
-        let was_busy = prev.map_or(false, |p| BUSY_STATUSES.contains(p));
-        let should_notify = should_notify_waiting_transition(prev, &sess.status, sess.proc_alive);
-
-        // Session just transitioned from a busy state into WaitingInput →
-        // run semantic analysis. Cold start / --resume (prev == None) is
-        // deliberately suppressed by should_notify_waiting_transition.
-        if should_notify {
-            let mut guard = analyzing.lock().unwrap();
-            if guard.contains(&sess.id) {
+    // What one round asks of the alerting below, worked out under the session
+    // lock without cloning the list: this runs after every rescan round, and
+    // copying ~1,500 rows to compare one status each was most of its cost.
+    struct Notify {
+        id: String,
+        display_name: String,
+        jsonl_path: String,
+        last_text: String,
+        agent_source: String,
+        incognito: bool,
+    }
+    let mut notify: Vec<Notify> = Vec::new();
+    let mut left_waiting: Vec<String> = Vec::new();
+    let mut busy_again: Vec<String> = Vec::new();
+    let mut waiting_ids: HashSet<String> = HashSet::new();
+    {
+        let current = sessions.lock().unwrap();
+        let mut mains = 0usize;
+        for sess in current.iter() {
+            if sess.is_subagent {
                 continue;
             }
-            guard.insert(sess.id.clone());
-            drop(guard);
+            mains += 1;
+            let prev = prev_statuses.get(&sess.id);
+            let is_waiting = sess.status == SessionStatus::WaitingInput;
+            let was_waiting = prev == Some(&SessionStatus::WaitingInput);
+            let was_busy = prev.map_or(false, |p| BUSY_STATUSES.contains(p));
+            if is_waiting {
+                waiting_ids.insert(sess.id.clone());
+            }
+            // Session just transitioned from a busy state into WaitingInput →
+            // run semantic analysis. Cold start / --resume (prev == None) is
+            // deliberately suppressed by should_notify_waiting_transition.
+            if should_notify_waiting_transition(prev, &sess.status, sess.proc_alive) {
+                notify.push(Notify {
+                    id: sess.id.clone(),
+                    display_name: sess
+                        .ai_title
+                        .clone()
+                        .unwrap_or_else(|| sess.workspace_name.clone()),
+                    jsonl_path: sess.jsonl_path.clone(),
+                    last_text: sess.last_message_preview.clone().unwrap_or_default(),
+                    agent_source: sess.agent_source.clone(),
+                    incognito: sess.incognito,
+                });
+            } else if !is_waiting && was_waiting {
+                left_waiting.push(sess.id.clone());
+            }
+            // Session became busy again → clear stale outcome tags.
+            if BUSY_STATUSES.contains(&sess.status) && !was_busy {
+                busy_again.push(sess.id.clone());
+            }
+            if prev != Some(&sess.status) {
+                prev_statuses.insert(sess.id.clone(), sess.status.clone());
+            }
+        }
+        // Every current main is in `prev_statuses` now; anything beyond them is
+        // a session that left the list.
+        if prev_statuses.len() != mains {
+            let ids: HashSet<&str> = current
+                .iter()
+                .filter(|s| !s.is_subagent)
+                .map(|s| s.id.as_str())
+                .collect();
+            prev_statuses.retain(|id, _| ids.contains(id.as_str()));
+        }
+    }
 
-            let session_id = sess.id.clone();
-            let display_name = sess
-                .ai_title
-                .clone()
-                .unwrap_or_else(|| sess.workspace_name.clone());
-            let jsonl_path = sess.jsonl_path.clone();
-            let last_text = sess.last_message_preview.clone().unwrap_or_default();
-            let agent_source = sess.agent_source.clone();
+    let mut alerts_changed = false;
+    for id in &left_waiting {
+        // Session left WaitingInput → clear alert.
+        if waiting_alerts.lock().unwrap().remove(id).is_some() {
+            alerts_changed = true;
+        }
+    }
+    if !busy_again.is_empty() {
+        let mut so = session_outcomes.lock().unwrap();
+        for id in &busy_again {
+            so.remove(id);
+        }
+    }
+
+    for n in notify {
+        {
+            let mut guard = analyzing.lock().unwrap();
+            if guard.contains(&n.id) {
+                continue;
+            }
+            guard.insert(n.id.clone());
+        }
+        {
+            let session_id = n.id;
+            let display_name = n.display_name;
+            let jsonl_path = n.jsonl_path;
+            let last_text = n.last_text;
+            let agent_source = n.agent_source;
             // An incognito session's text is never sent off for a summary;
             // its alert takes the generic fallback wording.
-            let incognito = sess.incognito;
+            let incognito = n.incognito;
             let wa = waiting_alerts.clone();
             let so = session_outcomes.clone();
             let an = analyzing.clone();
@@ -4788,26 +5077,11 @@ fn detect_waiting_transitions(
                     }
                 }
             });
-        } else if !is_waiting && was_waiting {
-            // Session left WaitingInput → clear alert.
-            if waiting_alerts.lock().unwrap().remove(&sess.id).is_some() {
-                alerts_changed = true;
-            }
-        }
-
-        // Session became busy again → clear stale outcome tags.
-        if BUSY_STATUSES.contains(&sess.status) && !was_busy {
-            session_outcomes.lock().unwrap().remove(&sess.id);
         }
     }
 
     {
         // Prune alerts for sessions that no longer exist or left WaitingInput.
-        let waiting_ids: HashSet<String> = current
-            .iter()
-            .filter(|s| s.status == SessionStatus::WaitingInput)
-            .map(|s| s.id.clone())
-            .collect();
         let mut wa = waiting_alerts.lock().unwrap();
         let before = wa.len();
         wa.retain(|id, _| waiting_ids.contains(id));
@@ -4819,13 +5093,6 @@ fn detect_waiting_transitions(
     if alerts_changed {
         let alerts: Vec<WaitingAlert> = waiting_alerts.lock().unwrap().values().cloned().collect();
         let _ = app.emit("waiting-alerts-updated", &alerts);
-    }
-
-    prev_statuses.clear();
-    for sess in &current {
-        if !sess.is_subagent {
-            prev_statuses.insert(sess.id.clone(), sess.status.clone());
-        }
     }
 }
 
@@ -5862,6 +6129,37 @@ mod tests {
             gate.try_enter().is_some(),
             "gate must be free after all contenders exit"
         );
+    }
+
+    #[test]
+    fn index_requests_coalesce_full_over_partial() {
+        let req = |rows: &[&str], full: bool| IndexRequest {
+            rows: rows.iter().map(|p| (p.to_string(), p.to_string())).collect(),
+            full,
+        };
+        let mut acc = req(&["a"], false);
+        coalesce_index_requests(&mut acc, req(&["b"], false));
+        assert!(!acc.full);
+        assert_eq!(acc.rows.len(), 2);
+        // A full list supersedes the partials before it…
+        coalesce_index_requests(&mut acc, req(&["x", "y"], true));
+        assert!(acc.full);
+        assert_eq!(acc.rows, req(&["x", "y"], true).rows);
+        // …and partials after it add to it, keeping it full.
+        coalesce_index_requests(&mut acc, req(&["z"], false));
+        assert!(acc.full);
+        assert_eq!(acc.rows.len(), 3);
+    }
+
+    #[test]
+    fn poll_skip_parts_matches_on_identical_parts() {
+        let mut skip = PollSkip::default();
+        let a = vec![mk_session("dsh-1", "dsh")];
+        let b = vec![mk_session("cx-1", "codex")];
+        let t0 = Instant::now();
+        assert!(!skip.should_skip_parts(&[a.as_slice(), b.as_slice()], t0));
+        assert!(skip.should_skip_parts(&[a.as_slice(), b.as_slice()], t0 + Duration::from_secs(3)));
+        assert!(!skip.should_skip_parts(&[a.as_slice()], t0 + Duration::from_secs(6)));
     }
 
     #[test]

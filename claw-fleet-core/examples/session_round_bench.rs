@@ -426,6 +426,10 @@ struct Incremental {
     ar_inflight: Arc<AtomicUsize>,
     ar_fail: Arc<Mutex<HashMap<String, u32>>>,
     ar_se: Arc<Mutex<HashMap<String, u32>>>,
+    /// The phone's per-row mirror and the delta baseline an online phone
+    /// holds (`mobile_relay::publish_session_rows`).
+    mirror: claw_fleet_core::mobile_relay::SessionsMirror,
+    phone_baseline: HashMap<String, u64>,
 }
 
 impl Incremental {
@@ -434,6 +438,7 @@ impl Incremental {
         let mut s = session::scan_claude_sessions(claude_dir, &self.cache);
         let change = session_pipeline::commit_full(&mut s, &HashMap::new());
         let _ = session_pipeline::frame_round(&mut self.tracker, &s, &change);
+        self.phone_baseline = self.mirror.sync(self.tracker.iter_rows()).baseline();
         claw_fleet_core::today_usage::warm_usage_cache_blocking(&s);
         let req: Vec<(String, String)> = s.iter().map(|s| (s.jsonl_path.clone(), s.id.clone())).collect();
         self.index.index_batch(&req);
@@ -475,10 +480,16 @@ impl Incremental {
             std::hint::black_box(active);
         });
         if mobile {
+            // What an online phone costs per round: mirror the framed rows,
+            // diff against its baseline and serialize the delta frame.
             steps.time("mobile slim", || {
-                let rows = self.tracker.rows();
-                let slim = claw_fleet_core::mobile_relay::slim_sessions_snapshot(&Value::Array(rows));
-                std::hint::black_box(slim.to_string());
+                let pick = self.mirror.sync(self.tracker.iter_rows());
+                let (upsert, remove) = pick.diff(&self.phone_baseline);
+                let frame = serde_json::json!({
+                    "event": "sessions_delta", "upsert": upsert, "remove": remove
+                });
+                std::hint::black_box(frame.to_string());
+                self.phone_baseline = pick.baseline();
             });
         }
         steps.time("usage warm", || {
@@ -635,6 +646,8 @@ fn main() {
         ar_inflight: Default::default(),
         ar_fail: Default::default(),
         ar_se: Default::default(),
+        mirror: claw_fleet_core::mobile_relay::SessionsMirror::new(),
+        phone_baseline: HashMap::new(),
     };
     inc.full(&synth.claude_dir);
     let mut steps = Steps::default();

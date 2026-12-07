@@ -805,6 +805,9 @@ type SessionCells = std::collections::HashMap<(String, String), LineAcc>;
 /// pass. Turn selection, msg-id dedup, `last_model` tracking and per-turn cost
 /// are identical to [`fold_session_turns_range`]; the only addition is bucketing
 /// each folded turn by its local date (`""` when the turn carries no timestamp).
+/// Production folds incrementally through [`ClaudeFold`]; this whole-file form
+/// is the reference the tests compare it against.
+#[cfg(test)]
 fn fold_claude_session_cells(jsonl: &str) -> SessionCells {
     let mut fold = ClaudeFold::default();
     fold.feed(jsonl);

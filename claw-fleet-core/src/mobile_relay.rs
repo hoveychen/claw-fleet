@@ -2401,6 +2401,85 @@ pub fn publish_sessions(sessions: &Value) {
     send_out(encode_payload(&frame));
 }
 
+/// Whether a sessions push would go anywhere right now: the socket is up, a
+/// client is present and at least one has said hello. Callers check it before
+/// taking whatever lock guards the rows they would hand to
+/// [`publish_session_rows`], so an offline phone costs nothing.
+pub fn sessions_push_wanted() -> bool {
+    CONNECTED.load(Ordering::SeqCst)
+        && CLIENTS.load(Ordering::SeqCst) > 0
+        && !live_devices().is_empty()
+}
+
+/// The per-row mirror [`publish_session_rows`] keeps between pushes.
+static SESSIONS_MIRROR: Mutex<Option<SessionsMirror>> = Mutex::new(None);
+
+/// Set when [`publish_session_rows`] landed inside the throttle window: the
+/// trailing-edge flush then asks the registered puller for the current rows
+/// instead of replaying a held copy (the row form borrows the caller's list,
+/// so there is nothing to hold).
+static SESSIONS_PULL_PENDING: AtomicBool = AtomicBool::new(false);
+
+type RowsPuller = Box<dyn Fn() + Send + Sync + 'static>;
+static SESSIONS_ROWS_PULLER: Mutex<Option<RowsPuller>> = Mutex::new(None);
+
+/// Register the callback the trailing-edge flush runs to re-publish the
+/// current rows (it should end in [`publish_session_rows`]).
+pub fn set_session_rows_puller(f: impl Fn() + Send + Sync + 'static) {
+    *SESSIONS_ROWS_PULLER.lock().unwrap() = Some(Box::new(f));
+}
+
+/// [`publish_sessions`] for a host that already keeps each row's content hash
+/// (`session_delta::DeltaTracker::iter_rows`): `rows` is the whole list in
+/// display order as `(id, content hash, row JSON)`. Only rows whose hash
+/// moved are re-slimmed (see [`SessionsMirror`]); everything else — presence
+/// gate, 2s throttle with trailing edge, whole-list dedup, full-vs-delta
+/// choice and baseline — matches [`publish_sessions`], whose per-id baseline
+/// uses the same slim-row hash, so the two paths can follow one another.
+pub fn publish_session_rows<'a>(rows: impl IntoIterator<Item = (&'a str, u64, &'a Value)>) {
+    if !sessions_push_wanted() {
+        return;
+    }
+    {
+        let mut last = SESSIONS_LAST_SENT.lock().unwrap();
+        if let Some(t) = *last {
+            if t.elapsed() < SESSIONS_THROTTLE {
+                // Trailing edge, as in `publish_sessions`.
+                SESSIONS_PULL_PENDING.store(true, Ordering::SeqCst);
+                ensure_sessions_flush_thread();
+                return;
+            }
+        }
+        *last = Some(std::time::Instant::now());
+    }
+    *SESSIONS_PENDING.lock().unwrap() = None;
+    SESSIONS_PULL_PENDING.store(false, Ordering::SeqCst);
+
+    let mut mirror_slot = SESSIONS_MIRROR.lock().unwrap();
+    let mirror = mirror_slot.get_or_insert_with(SessionsMirror::new);
+    let pick = mirror.sync(rows);
+    let hash = pick.hash();
+    if SESSIONS_LAST_HASH.swap(hash, Ordering::SeqCst) == hash {
+        return;
+    }
+    let mut baseline = SESSIONS_BASELINE.lock().unwrap();
+    let can_delta = all_clients_support_delta() && baseline.is_some();
+    let frame = if can_delta {
+        let (upsert, remove) = pick.diff(baseline.as_ref().unwrap());
+        *baseline = Some(pick.baseline());
+        if upsert.is_empty() && remove.is_empty() {
+            return;
+        }
+        json!({ "event": "sessions_delta", "upsert": upsert, "remove": remove })
+    } else {
+        *baseline = Some(pick.baseline());
+        json!({ "event": "sessions", "sessions": pick.slim_rows() })
+    };
+    drop(baseline);
+    drop(mirror_slot);
+    send_out(encode_payload(&frame));
+}
+
 /// The most recent snapshot the throttle held back, waiting for the window to
 /// close. At most one — a newer snapshot supersedes an older one, since both
 /// describe the same thing and only the latest is true.
@@ -2441,6 +2520,23 @@ fn flush_pending_sessions() {
         // same lock — holding it across the call would deadlock.
         let last = SESSIONS_LAST_SENT.lock().unwrap();
         if last.is_some_and(|t| t.elapsed() < SESSIONS_THROTTLE) {
+            return;
+        }
+    }
+    if SESSIONS_PULL_PENDING.swap(false, Ordering::SeqCst) {
+        // The row form held nothing back; ask the host for its current rows.
+        // Taken out of the lock first: the puller ends in
+        // `publish_session_rows`, which may register a new pull.
+        let puller = SESSIONS_ROWS_PULLER.lock().unwrap().take();
+        if let Some(pull) = puller {
+            pull();
+            let mut slot = SESSIONS_ROWS_PULLER.lock().unwrap();
+            if slot.is_none() {
+                *slot = Some(pull);
+            }
+            // A newer JSON snapshot parked meanwhile is older than the rows
+            // just pulled; drop it.
+            *SESSIONS_PENDING.lock().unwrap() = None;
             return;
         }
     }
@@ -7539,6 +7635,72 @@ mod tests {
         // Still most-recent first.
         assert_eq!(ids[0], format!("done-{}", n - 1));
         assert_eq!(*ids.last().unwrap(), "open-1");
+    }
+
+    /// `SessionsMirror` must pick and slim exactly what the whole-list
+    /// `slim_sessions_snapshot` does — across the cap, subagents, external
+    /// sessions and closed tasks — before and after a row changes or goes.
+    #[test]
+    fn sessions_mirror_matches_whole_list_snapshot() {
+        use crate::session_launch::NEW_SESSION_ENTRYPOINT;
+        let mut rows: Vec<Value> = (0..SNAPSHOT_MAX_SESSIONS as u64 + 20)
+            .map(|i| {
+                json!({
+                    "id": format!("s{i}"), "taskId": format!("t{i}"), "isSubagent": false,
+                    "lastActivityMs": 1_000 + i, "entrypoint": NEW_SESSION_ENTRYPOINT,
+                    "taskOutcome": if i % 3 == 0 { Value::from("completed") } else { Value::Null },
+                    "lastMessagePreview": "x".repeat(200),
+                })
+            })
+            .collect();
+        rows.push(json!({"id": "agent-a", "isSubagent": true, "parentSessionId": "s510",
+            "lastActivityMs": 5, "entrypoint": NEW_SESSION_ENTRYPOINT}));
+        rows.push(json!({"id": "agent-orphan", "isSubagent": true, "parentSessionId": "gone",
+            "lastActivityMs": 6, "entrypoint": NEW_SESSION_ENTRYPOINT}));
+        rows.push(json!({"id": "ext", "isSubagent": false, "lastActivityMs": 9_999,
+            "entrypoint": "vscode"}));
+        rows.push(json!({"id": "old-open", "taskId": "old-open", "isSubagent": false,
+            "lastActivityMs": 1, "entrypoint": NEW_SESSION_ENTRYPOINT}));
+
+        let hashed = |rows: &[Value]| -> Vec<(String, u64, Value)> {
+            rows.iter()
+                .map(|r| (r["id"].as_str().unwrap().to_string(), snapshot_hash(r), r.clone()))
+                .collect()
+        };
+        let mut mirror = SessionsMirror::new();
+        let check = |mirror: &mut SessionsMirror, rows: &[Value]| {
+            let h = hashed(rows);
+            let pick = mirror.sync(h.iter().map(|(id, hash, v)| (id.as_str(), *hash, v)));
+            let want = slim_sessions_snapshot(&Value::Array(rows.to_vec()));
+            assert_eq!(Value::Array(pick.slim_rows()), want);
+            assert_eq!(pick.baseline(), per_id_hashes(&want));
+            pick.hash()
+        };
+        let h0 = check(&mut mirror, &rows);
+        assert!(h0 != 0);
+
+        // One row changes: it moves to the top and its preview changes.
+        rows[3]["lastActivityMs"] = json!(50_000);
+        rows[3]["lastMessagePreview"] = json!("fresh");
+        let h1 = check(&mut mirror, &rows);
+        assert_ne!(h0, h1);
+        {
+            let h = hashed(&rows);
+            let base = per_id_hashes(&slim_sessions_snapshot(&Value::Array(rows.clone())));
+            // A diff against its own baseline is empty.
+            let pick = mirror.sync(h.iter().map(|(id, hash, v)| (id.as_str(), *hash, v)));
+            let (up, rm) = pick.diff(&base);
+            assert!(up.is_empty() && rm.is_empty());
+        }
+
+        // A kept parent goes away: it and its subagent drop out.
+        rows.retain(|r| r["id"] != "s510");
+        check(&mut mirror, &rows);
+        let h = hashed(&rows);
+        let pick = mirror.sync(h.iter().map(|(id, hash, v)| (id.as_str(), *hash, v)));
+        let ids: Vec<String> = pick.slim_rows().iter().map(|r| r["id"].as_str().unwrap().to_string()).collect();
+        assert!(!ids.iter().any(|i| i == "s510" || i == "agent-a"));
+        assert!(ids.iter().any(|i| i == "old-open"));
     }
 
     #[test]
