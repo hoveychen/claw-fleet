@@ -15,7 +15,7 @@
 //! The mobile relay diffs its slimmed snapshot with the same helpers
 //! ([`per_id_hashes`], [`diff_snapshot`], [`snapshot_hash`]).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -55,24 +55,38 @@ impl SessionsFrame {
 /// Turns successive session lists into frames. Not thread-safe on its own;
 /// callers that emit from several threads hold it behind one mutex and emit
 /// while holding it, so frames leave in seq order.
+///
+/// Two ways in: [`frame`](Self::frame) takes the whole list and hashes every
+/// row; [`frame_partial`](Self::frame_partial) takes the id order plus just
+/// the rows that may have changed, so a round that touched two rows of 1,500
+/// serializes and hashes two rows.
 #[derive(Debug, Default)]
 pub struct DeltaTracker {
     seq: u64,
-    /// id → content hash of the last list framed. `None` until the first frame,
-    /// and after [`reset`](Self::reset): the next frame is then a full one.
-    baseline: Option<HashMap<String, u64>>,
+    /// False until the first frame, and after [`reset`](Self::reset): the
+    /// next frame is then a full one.
+    seeded: bool,
+    /// id → (content hash, row) of the last list framed, kept so
+    /// [`snapshot`](Self::snapshot) can answer a resync without a rescan.
+    rows: BTreeMap<String, (u64, Value)>,
     order: Vec<String>,
-    /// The last list framed, kept so [`snapshot`](Self::snapshot) can answer a
-    /// resync without a rescan.
-    last: Vec<Value>,
-    /// Baselines (seq, id → hash, id order) of the frames before the current
-    /// one, newest last, so [`delta_since`](Self::delta_since) can answer a
-    /// poller that is a few frames behind with one delta instead of the whole
-    /// list.
-    history: VecDeque<(u64, HashMap<String, u64>, Vec<String>)>,
+    /// One entry per frame since the oldest one still answerable, newest last:
+    /// the seq the frame was based on, the ids it upserted or removed, and —
+    /// when the frame changed it — the id order as of that base. [`delta_since`](Self::delta_since) unions the
+    /// changed ids from a base onwards, so a poller a few frames behind gets one
+    /// delta instead of the whole list — without a per-frame copy of every hash.
+    history: VecDeque<HistoryEntry>,
 }
 
-/// How many past baselines [`DeltaTracker`] keeps for
+#[derive(Debug)]
+struct HistoryEntry {
+    base_seq: u64,
+    changed: Vec<String>,
+    /// The order before this frame, when this frame changed it.
+    base_order: Option<Vec<String>>,
+}
+
+/// How many past frames [`DeltaTracker`] keeps for
 /// [`DeltaTracker::delta_since`]. A poller every 3s against a list that
 /// reframes about as often is rarely more than one or two behind.
 const DELTA_HISTORY: usize = 16;
@@ -82,41 +96,114 @@ impl DeltaTracker {
     pub const fn new() -> Self {
         Self {
             seq: 0,
-            baseline: None,
+            seeded: false,
+            rows: BTreeMap::new(),
             order: Vec::new(),
-            last: Vec::new(),
             history: VecDeque::new(),
         }
+    }
+
+    /// Has a list been framed since construction or the last
+    /// [`reset`](Self::reset)? [`frame_partial`](Self::frame_partial) needs one.
+    pub fn is_seeded(&self) -> bool {
+        self.seeded
     }
 
     /// Frame `sessions` (a JSON array of session objects, in display order).
     /// `None` when nothing changed since the last frame — no seq is consumed.
     pub fn frame(&mut self, sessions: &[Value]) -> Option<SessionsFrame> {
         let order = ids_of(sessions);
-        let Some(baseline) = self.baseline.as_ref() else {
+        if !self.seeded {
             return Some(self.seed(sessions, order));
-        };
-        let (upsert, remove) = diff_rows(baseline, sessions);
+        }
+        let present: HashSet<&str> = order.iter().map(String::as_str).collect();
+        let removed: Vec<String> = self
+            .rows
+            .keys()
+            .filter(|id| !present.contains(id.as_str()))
+            .cloned()
+            .collect();
+        self.apply(order, sessions.iter().cloned(), removed)
+    }
+
+    /// Frame a list given as its full id order (display order) plus every row
+    /// that may have changed since the last frame. Rows not in `candidates` are
+    /// taken to be unchanged; ids missing from `order` are removed. A candidate
+    /// whose content hashes the same as before is not resent.
+    ///
+    /// `None` when nothing changed. Must not be called before the tracker is
+    /// [seeded](Self::is_seeded) — the caller frames the whole list first.
+    pub fn frame_partial(
+        &mut self,
+        order: Vec<String>,
+        candidates: Vec<Value>,
+    ) -> Option<SessionsFrame> {
+        debug_assert!(self.seeded, "frame_partial before a full frame");
+        let present: HashSet<&str> = order.iter().map(String::as_str).collect();
+        let removed: Vec<String> = self
+            .rows
+            .keys()
+            .filter(|id| !present.contains(id.as_str()))
+            .cloned()
+            .collect();
+        drop(present);
+        self.apply(order, candidates.into_iter(), removed)
+    }
+
+    fn apply(
+        &mut self,
+        order: Vec<String>,
+        candidates: impl Iterator<Item = Value>,
+        removed: Vec<String>,
+    ) -> Option<SessionsFrame> {
+        let mut upsert = Vec::new();
+        let mut changed: Vec<String> = Vec::new();
+        for row in candidates {
+            let Some(id) = row.get("id").and_then(Value::as_str).map(str::to_string) else {
+                continue;
+            };
+            let h = snapshot_hash(&row);
+            if self.rows.get(&id).map(|(old, _)| *old) == Some(h) {
+                continue;
+            }
+            upsert.push(row.clone());
+            self.rows.insert(id.clone(), (h, row));
+            changed.push(id);
+        }
+        for id in &removed {
+            self.rows.remove(id);
+        }
         let order_changed = order != self.order;
-        if upsert.is_empty() && remove.is_empty() && !order_changed {
+        if upsert.is_empty() && removed.is_empty() && !order_changed {
             return None;
         }
         let base_seq = self.seq;
         self.seq += 1;
-        let prev = self.baseline.replace(hashes_of(sessions)).unwrap_or_default();
-        self.history.push_back((base_seq, prev, std::mem::take(&mut self.order)));
+        changed.extend(removed.iter().cloned());
+        let base_order = order_changed.then(|| std::mem::replace(&mut self.order, order));
+        self.history.push_back(HistoryEntry {
+            base_seq,
+            changed,
+            base_order,
+        });
         if self.history.len() > DELTA_HISTORY {
             self.history.pop_front();
         }
-        self.last = sessions.to_vec();
-        self.order = order.clone();
         Some(SessionsFrame::Delta {
             seq: self.seq,
             base_seq,
             upsert,
-            remove,
-            order: order_changed.then_some(order),
+            remove: removed,
+            order: order_changed.then(|| self.order.clone()),
         })
+    }
+
+    /// The rows of the last list framed, in display order.
+    pub fn rows(&self) -> Vec<Value> {
+        self.order
+            .iter()
+            .filter_map(|id| self.rows.get(id).map(|(_, v)| v.clone()))
+            .collect()
     }
 
     /// A full frame of the last list framed, under the current seq. What a
@@ -125,7 +212,7 @@ impl DeltaTracker {
     pub fn snapshot(&self) -> SessionsFrame {
         SessionsFrame::Full {
             seq: self.seq,
-            sessions: self.last.clone(),
+            sessions: self.rows(),
         }
     }
 
@@ -134,27 +221,58 @@ impl DeltaTracker {
     /// should send [`snapshot`](Self::snapshot) instead (unknown or too old
     /// a seq, or `base` already current).
     pub fn delta_since(&self, base: u64) -> Option<SessionsFrame> {
-        let (_, hashes, order) = self.history.iter().find(|(seq, _, _)| *seq == base)?;
-        let (upsert, remove) = diff_rows(hashes, &self.last);
+        let start = self.history.iter().position(|e| e.base_seq == base)?;
+        // The order at `base` is the one the first order-changing frame since
+        // then replaced; no such frame means it is still the current one.
+        let base_order = self
+            .history
+            .iter()
+            .skip(start)
+            .find_map(|e| e.base_order.as_ref())
+            .unwrap_or(&self.order);
+        let mut ids: HashSet<&str> = HashSet::new();
+        for e in self.history.iter().skip(start) {
+            ids.extend(e.changed.iter().map(String::as_str));
+        }
+        // Current order keeps the upserts in list order, as a full diff would.
+        let upsert = self
+            .order
+            .iter()
+            .filter(|id| ids.contains(id.as_str()))
+            .filter_map(|id| self.rows.get(id).map(|(_, v)| v.clone()))
+            .collect();
+        // Only ids the base state had: one added and dropped again since then
+        // is news to nobody.
+        let base_ids: HashSet<&str> = base_order.iter().map(String::as_str).collect();
+        let mut remove: Vec<String> = ids
+            .iter()
+            .filter(|id| !self.rows.contains_key(**id) && base_ids.contains(**id))
+            .map(|id| id.to_string())
+            .collect();
+        remove.sort();
         Some(SessionsFrame::Delta {
             seq: self.seq,
             base_seq: base,
             upsert,
             remove,
-            order: (*order != self.order).then(|| self.order.clone()),
+            order: (*base_order != self.order).then(|| self.order.clone()),
         })
     }
 
     /// Make the next [`frame`](Self::frame) a full one.
     pub fn reset(&mut self) {
-        self.baseline = None;
+        self.seeded = false;
     }
 
     fn seed(&mut self, sessions: &[Value], order: Vec<String>) -> SessionsFrame {
         self.seq += 1;
-        self.baseline = Some(hashes_of(sessions));
-        self.last = sessions.to_vec();
+        self.seeded = true;
+        self.rows = sessions
+            .iter()
+            .filter_map(|s| Some((s.get("id")?.as_str()?.to_string(), (snapshot_hash(s), s.clone()))))
+            .collect();
         self.order = order;
+        self.history.clear();
         SessionsFrame::Full {
             seq: self.seq,
             sessions: sessions.to_vec(),

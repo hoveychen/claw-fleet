@@ -58,6 +58,11 @@ impl AgentSource for ClaudeCodeSource {
         }
     }
 
+    fn scan_paths(&self, paths: &[std::path::PathBuf]) -> Option<crate::session::PathScan> {
+        let dir = get_claude_dir()?;
+        Some(crate::session::scan_claude_paths(&dir, self.scan_cache(), paths))
+    }
+
     fn get_messages(&self, path: &str) -> Result<Vec<Value>, String> {
         let content = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
         let mut messages: Vec<Value> = content

@@ -410,6 +410,60 @@ pub fn enrich_summaries(sessions: &mut [SessionInfo]) {
     );
 }
 
+/// [`enrich_summaries`] for the top-level tasks in `tops` only, for a rescan
+/// round that touched a few rows: a task's summary rolls up every session of
+/// that task, so it is recomputed over exactly those sessions instead of the
+/// whole list. Launch notes are read one by one (`launch_spec::get`) rather
+/// than through the registry, which clones every note there is.
+///
+/// Returns the indices of the rows whose summary changed.
+pub fn enrich_summaries_for(
+    sessions: &mut [SessionInfo],
+    tops: &HashSet<String>,
+) -> Vec<usize> {
+    if tops.is_empty() {
+        return Vec::new();
+    }
+    let idx: Vec<usize> = sessions
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            s.task_id
+                .as_deref()
+                .is_some_and(|line| tops.contains(s.parent_task_id.as_deref().unwrap_or(line)))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let mut subset: Vec<SessionInfo> = idx.iter().map(|&i| sessions[i].clone()).collect();
+    let profiles = crate::task_profile::load_all();
+    stamp_summaries(
+        &mut subset,
+        crate::task_progress::read,
+        |id| {
+            let spec = crate::launch_spec::get(id)?;
+            Some((spec.spawned_for_plan?, spec.spawned_for_step?))
+        },
+        |task| profiles.get(task).map(Into::into),
+        |task| crate::launch_spec::get(task)?.split_from_task,
+    );
+    // The split-from title names a task outside this subset; look it up in
+    // the whole list, as the full pass does.
+    for s in subset.iter_mut() {
+        if let Some(from) = s.task_summary.as_mut().and_then(|t| t.split_from.as_mut()) {
+            from.title = line_title(sessions, &from.task_id, true);
+        }
+    }
+    let mut changed = Vec::new();
+    for (k, &i) in idx.iter().enumerate() {
+        let new = subset[k].task_summary.take();
+        if sessions[i].task_summary != new {
+            sessions[i].task_summary = new;
+            changed.push(i);
+        }
+    }
+    changed
+}
+
 /// Refresh just the profile slice of already-stamped summaries, after a
 /// profile write, without re-running the whole summary pass.
 pub fn restamp_profiles(sessions: &mut [SessionInfo]) {

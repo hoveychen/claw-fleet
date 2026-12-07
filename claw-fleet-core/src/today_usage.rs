@@ -318,7 +318,7 @@ pub struct TodayUsageBreakdown {
 }
 
 /// Mutable accumulator for one receipt line while folding turns.
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Clone)]
 struct LineAcc {
     input: u64,
     cache_creation: u64,
@@ -806,103 +806,172 @@ type SessionCells = std::collections::HashMap<(String, String), LineAcc>;
 /// are identical to [`fold_session_turns_range`]; the only addition is bucketing
 /// each folded turn by its local date (`""` when the turn carries no timestamp).
 fn fold_claude_session_cells(jsonl: &str) -> SessionCells {
-    use crate::model_cost::{turn_cost_usd, TurnUsage};
-    use std::collections::HashSet;
+    let mut fold = ClaudeFold::default();
+    fold.feed(jsonl);
+    fold.cells
+}
 
-    let mut cells = SessionCells::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut last_model: Option<String> = None;
+/// A Claude transcript folded up to some point: the cells so far plus what the
+/// fold needs to carry on — the message ids already counted (a streamed turn is
+/// written several times under one id) and the model in flight.
+#[derive(Default)]
+struct ClaudeFold {
+    cells: SessionCells,
+    seen: std::collections::HashSet<String>,
+    last_model: Option<String>,
+}
 
-    for line in jsonl.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
+impl ClaudeFold {
+    fn feed(&mut self, text: &str) {
+        use crate::model_cost::{turn_cost_usd, TurnUsage};
+        let ClaudeFold {
+            cells,
+            seen,
+            last_model,
+        } = self;
+    for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            if v.get("type").and_then(|t| t.as_str()) != Some("assistant") {
+                continue;
+            }
+            let Some(msg) = v.get("message").and_then(|m| m.as_object()) else {
+                continue;
+            };
+            if msg.get("stop_reason").map_or(true, |s| s.is_null()) {
+                continue;
+            }
+            let msg_id = msg.get("id").and_then(|i| i.as_str()).unwrap_or_default();
+            if !msg_id.is_empty() && !seen.insert(msg_id.to_string()) {
+                continue;
+            }
+    
+            // Advance model tracking even for undated turns (matches the range folder).
+            // Placeholder ids (`<synthetic>` control turns, `unknown`) never open a
+            // line of their own; their usage folds under the real model in flight.
+            let turn_model = msg
+                .get("model")
+                .and_then(|m| m.as_str())
+                .filter(|m| crate::session::is_real_model_id(m));
+            if let Some(m) = turn_model {
+                *last_model = Some(m.to_string());
+            }
+    
+            // Empty date bucket = no timestamp: today includes it, range excludes it.
+            let date = v
+                .get("timestamp")
+                .and_then(|t| t.as_str())
+                .and_then(parse_iso_ms)
+                .map(local_date_str)
+                .unwrap_or_default();
+    
+            let usage = msg.get("usage");
+            let input = usage
+                .and_then(|u| u.get("input_tokens"))
+                .and_then(|t| t.as_u64())
+                .unwrap_or(0);
+            let output = usage
+                .and_then(|u| u.get("output_tokens"))
+                .and_then(|t| t.as_u64())
+                .unwrap_or(0);
+            let cache_creation = usage
+                .and_then(|u| u.get("cache_creation_input_tokens"))
+                .and_then(|t| t.as_u64())
+                .unwrap_or(0);
+            let cache_read = usage
+                .and_then(|u| u.get("cache_read_input_tokens"))
+                .and_then(|t| t.as_u64())
+                .unwrap_or(0);
+            let web_search = usage
+                .and_then(|u| u.get("server_tool_use"))
+                .and_then(|s| s.get("web_search_requests"))
+                .and_then(|t| t.as_u64())
+                .unwrap_or(0);
+    
+            let cache_creation_1h = crate::model_cost::parse_cache_creation_1h(usage);
+    
+            let model = turn_model
+                .map(|s| s.to_string())
+                .or_else(|| last_model.clone())
+                .unwrap_or_default();
+            let cost = turn_cost_usd(
+                &model,
+                &TurnUsage {
+                    input_tokens: input,
+                    output_tokens: output,
+                    cache_creation_tokens: cache_creation,
+                    cache_creation_1h_tokens: cache_creation_1h,
+                    cache_read_tokens: cache_read,
+                    web_search_requests: web_search,
+                },
+            );
+    
+            cells.entry((date, model)).or_default().add(
+                input,
+                cache_creation,
+                cache_creation_1h,
+                cache_read,
+                output,
+                cost,
+            );
         }
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        if v.get("type").and_then(|t| t.as_str()) != Some("assistant") {
-            continue;
+    }
+}
+
+/// Fold states kept between calls, so a transcript that grew is folded from
+/// where the last fold stopped instead of from byte zero (a busy session's
+/// transcript is several MB, and it was re-read whole every round it moved).
+/// Bounded: only the most recently folded transcripts keep their state, since
+/// each carries the id set of every turn it has seen.
+const CLAUDE_FOLD_KEEP: usize = 64;
+
+fn fold_claude_file(path: &str) -> SessionCells {
+    use std::io::{Read, Seek, SeekFrom};
+    static FOLDS: std::sync::Mutex<Option<std::collections::HashMap<String, (u64, u64, ClaudeFold)>>> =
+        std::sync::Mutex::new(None);
+    static TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return SessionCells::new();
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let prev = FOLDS
+        .lock()
+        .unwrap()
+        .get_or_insert_with(Default::default)
+        .remove(path)
+        .filter(|(off, _, _)| *off <= len);
+    let (mut offset, mut fold) = match prev {
+        Some((off, _, fold)) => (off, fold),
+        None => (0, ClaudeFold::default()),
+    };
+    let mut buf = Vec::new();
+    if file.seek(SeekFrom::Start(offset)).is_err() || file.read_to_end(&mut buf).is_err() {
+        return SessionCells::new();
+    }
+    // Complete lines only; a line still being written is folded next time.
+    let complete = buf.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    fold.feed(&String::from_utf8_lossy(&buf[..complete]));
+    offset += complete as u64;
+    let cells = fold.cells.clone();
+
+    let tick = TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut guard = FOLDS.lock().unwrap();
+    let folds = guard.get_or_insert_with(Default::default);
+    folds.insert(path.to_string(), (offset, tick, fold));
+    if folds.len() > CLAUDE_FOLD_KEEP {
+        if let Some(oldest) = folds
+            .iter()
+            .min_by_key(|(_, (_, t, _))| *t)
+            .map(|(k, _)| k.clone())
+        {
+            folds.remove(&oldest);
         }
-        let Some(msg) = v.get("message").and_then(|m| m.as_object()) else {
-            continue;
-        };
-        if msg.get("stop_reason").map_or(true, |s| s.is_null()) {
-            continue;
-        }
-        let msg_id = msg.get("id").and_then(|i| i.as_str()).unwrap_or_default();
-        if !msg_id.is_empty() && !seen.insert(msg_id.to_string()) {
-            continue;
-        }
-
-        // Advance model tracking even for undated turns (matches the range folder).
-        // Placeholder ids (`<synthetic>` control turns, `unknown`) never open a
-        // line of their own; their usage folds under the real model in flight.
-        let turn_model = msg
-            .get("model")
-            .and_then(|m| m.as_str())
-            .filter(|m| crate::session::is_real_model_id(m));
-        if let Some(m) = turn_model {
-            last_model = Some(m.to_string());
-        }
-
-        // Empty date bucket = no timestamp: today includes it, range excludes it.
-        let date = v
-            .get("timestamp")
-            .and_then(|t| t.as_str())
-            .and_then(parse_iso_ms)
-            .map(local_date_str)
-            .unwrap_or_default();
-
-        let usage = msg.get("usage");
-        let input = usage
-            .and_then(|u| u.get("input_tokens"))
-            .and_then(|t| t.as_u64())
-            .unwrap_or(0);
-        let output = usage
-            .and_then(|u| u.get("output_tokens"))
-            .and_then(|t| t.as_u64())
-            .unwrap_or(0);
-        let cache_creation = usage
-            .and_then(|u| u.get("cache_creation_input_tokens"))
-            .and_then(|t| t.as_u64())
-            .unwrap_or(0);
-        let cache_read = usage
-            .and_then(|u| u.get("cache_read_input_tokens"))
-            .and_then(|t| t.as_u64())
-            .unwrap_or(0);
-        let web_search = usage
-            .and_then(|u| u.get("server_tool_use"))
-            .and_then(|s| s.get("web_search_requests"))
-            .and_then(|t| t.as_u64())
-            .unwrap_or(0);
-
-        let cache_creation_1h = crate::model_cost::parse_cache_creation_1h(usage);
-
-        let model = turn_model
-            .map(|s| s.to_string())
-            .or_else(|| last_model.clone())
-            .unwrap_or_default();
-        let cost = turn_cost_usd(
-            &model,
-            &TurnUsage {
-                input_tokens: input,
-                output_tokens: output,
-                cache_creation_tokens: cache_creation,
-                cache_creation_1h_tokens: cache_creation_1h,
-                cache_read_tokens: cache_read,
-                web_search_requests: web_search,
-            },
-        );
-
-        cells.entry((date, model)).or_default().add(
-            input,
-            cache_creation,
-            cache_creation_1h,
-            cache_read,
-            output,
-            cost,
-        );
     }
     cells
 }
@@ -1265,8 +1334,7 @@ fn fold_session_cells(s: &SessionInfo) -> SessionCells {
         // `agy://` URI as well; usage lives in the conversation database.
         fold_agy_session_cells(s)
     } else {
-        let jsonl = std::fs::read_to_string(&s.jsonl_path).unwrap_or_default();
-        fold_claude_session_cells(&jsonl)
+        fold_claude_file(&s.jsonl_path)
     }
 }
 
@@ -1515,6 +1583,50 @@ pub fn warm_usage_cache(sessions: &[SessionInfo]) {
 #[doc(hidden)]
 pub fn warm_usage_cache_blocking(sessions: &[SessionInfo]) {
     warm_now(sessions);
+}
+
+/// [`warm_usage_cache`] for the rows one incremental round touched: folds just
+/// those, never prunes (that needs the whole list — the periodic full round
+/// does it), and writes the cache to disk at most every
+/// [`TOUCHED_PERSIST_EVERY`] instead of every round. The cache file is ~400KB
+/// on a busy box and only feeds the next process start.
+pub fn warm_usage_rows(rows: Vec<SessionInfo>) {
+    use std::sync::atomic::Ordering;
+    if rows.is_empty() || WARMING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    std::thread::spawn(move || {
+        struct WarmGuard;
+        impl Drop for WarmGuard {
+            fn drop(&mut self) {
+                WARMING.store(false, Ordering::Release);
+            }
+        }
+        let _guard = WarmGuard;
+        warm_rows_now(&rows);
+    });
+}
+
+/// [`warm_usage_rows`] on the calling thread, for benchmarks.
+#[doc(hidden)]
+pub fn warm_usage_rows_blocking(rows: &[SessionInfo]) {
+    warm_rows_now(rows);
+}
+
+/// Minimum gap between cache writes from [`warm_usage_rows`].
+const TOUCHED_PERSIST_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn warm_rows_now(rows: &[SessionInfo]) {
+    static LAST_PERSIST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let mut cache = usage_cache().lock().unwrap();
+    for s in rows {
+        let _ = cache.cells(s);
+    }
+    let mut last = LAST_PERSIST.lock().unwrap();
+    if last.is_none_or(|t| t.elapsed() >= TOUCHED_PERSIST_EVERY) {
+        *last = Some(std::time::Instant::now());
+        persist_cache(&mut cache);
+    }
 }
 
 fn warm_now(owned: &[SessionInfo]) {
@@ -3973,6 +4085,64 @@ mod range_breakdown_tests {
         assert_eq!(
             claude.cache_creation_1h_tokens, 2,
             "claude TTL split preserved"
+        );
+    }
+}
+
+#[cfg(test)]
+mod claude_fold_resume_tests {
+    use super::*;
+    use std::fs;
+    use std::io::Write;
+
+    fn turn(id: &str, model: &str, out: u64) -> String {
+        serde_json::json!({
+            "type": "assistant",
+            "timestamp": "2026-12-07T01:00:00.000Z",
+            "message": {
+                "id": id, "model": model, "stop_reason": "end_turn",
+                "usage": {"input_tokens": 10, "output_tokens": out}
+            }
+        })
+        .to_string()
+    }
+
+    fn totals(c: &SessionCells) -> Vec<(String, String, u64, u64)> {
+        let mut v: Vec<_> = c
+            .iter()
+            .map(|((d, m), a)| (d.clone(), m.clone(), a.input, a.output))
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// Folding a transcript that grew, from where the last fold stopped, gives
+    /// what a fold of the whole file gives — a turn rewritten under the same
+    /// message id after the resume point included, and a half-written last
+    /// line left for the next call.
+    #[test]
+    fn resumed_fold_equals_a_whole_fold() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("t.jsonl");
+        let p = path.to_string_lossy().into_owned();
+        fs::write(&path, format!("{}\n{}\n", turn("m1", "claude-opus-5-5", 5), turn("m2", "claude-opus-5-5", 7))).unwrap();
+        let first = fold_claude_file(&p);
+        assert_eq!(totals(&first), totals(&fold_claude_session_cells(&fs::read_to_string(&path).unwrap())));
+
+        let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let tail = turn("m3", "claude-sonnet-5-5", 11);
+        write!(f, "{}\n{}\n{}", turn("m2", "claude-opus-5-5", 7), tail, &tail[..10]).unwrap();
+        let resumed = fold_claude_file(&p);
+        let whole_text = fs::read_to_string(&path).unwrap();
+        let complete = &whole_text[..whole_text.rfind('\n').unwrap() + 1];
+        assert_eq!(totals(&resumed), totals(&fold_claude_session_cells(complete)));
+
+        write!(f, "{}\n", &tail[10..]).unwrap();
+        let _ = fold_claude_file(&p);
+        // m3 appears twice now in full; the dedup keeps it once either way.
+        assert_eq!(
+            totals(&fold_claude_file(&p)),
+            totals(&fold_claude_session_cells(&fs::read_to_string(&path).unwrap()))
         );
     }
 }

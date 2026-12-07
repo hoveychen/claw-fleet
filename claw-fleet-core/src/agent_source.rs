@@ -129,6 +129,13 @@ pub trait AgentSource: Send + Sync {
     /// Scan for all sessions from this source.
     fn scan_sessions(&self) -> Vec<SessionInfo>;
 
+    /// Rescan just the transcripts at `paths` (see
+    /// [`crate::session::scan_claude_paths`]). `None` means this source can
+    /// only rescan whole — the caller falls back to [`scan_sessions`](Self::scan_sessions).
+    fn scan_paths(&self, _paths: &[std::path::PathBuf]) -> Option<crate::session::PathScan> {
+        None
+    }
+
     /// Read messages for a session identified by its path/URI.
     fn get_messages(&self, path: &str) -> Result<Vec<Value>, String>;
 

@@ -29,6 +29,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use claw_fleet_core::session::{self, SessionInfo};
+use claw_fleet_core::session_pipeline;
 use serde_json::{json, Value};
 
 fn cpu_now() -> Duration {
@@ -403,6 +404,96 @@ impl Legacy {
     }
 }
 
+// ── Incremental round ────────────────────────────────────────────────────────
+
+/// What the desktop does per fs-watch round now: rescan the reported
+/// transcript plus the time-sensitive Claude rows by path, splice them in,
+/// enrich and frame just the touched rows, and hand only those downstream.
+struct Incremental {
+    cache: session::ScanCache,
+    store: Arc<Mutex<Vec<SessionInfo>>>,
+    tracker: claw_fleet_core::session_delta::DeltaTracker,
+    index: claw_fleet_core::search_index::SearchIndex,
+    ar_last: Arc<Mutex<HashMap<String, Instant>>>,
+    ar_inflight: Arc<AtomicUsize>,
+    ar_fail: Arc<Mutex<HashMap<String, u32>>>,
+    ar_se: Arc<Mutex<HashMap<String, u32>>>,
+}
+
+impl Incremental {
+    /// The calibration round, also the first one: the legacy full path.
+    fn full(&mut self, claude_dir: &Path) {
+        let mut s = session::scan_claude_sessions(claude_dir, &self.cache);
+        let change = session_pipeline::commit_full(&mut s, &HashMap::new());
+        let _ = session_pipeline::frame_round(&mut self.tracker, &s, &change);
+        claw_fleet_core::today_usage::warm_usage_cache_blocking(&s);
+        let req: Vec<(String, String)> = s.iter().map(|s| (s.jsonl_path.clone(), s.id.clone())).collect();
+        self.index.index_batch(&req);
+        *self.store.lock().unwrap() = s;
+    }
+
+    fn round(&mut self, claude_dir: &Path, changed: &Path, steps: &mut Steps, mobile: bool) {
+        let scan = steps.time("scan (claude paths)", || {
+            let changed: HashSet<PathBuf> = [changed.to_path_buf()].into();
+            let paths = {
+                let list = self.store.lock().unwrap();
+                session_pipeline::claude_round_paths(&list, &changed)
+            };
+            session::scan_claude_paths(claude_dir, &self.cache, &paths)
+        });
+        let change = steps.time("merge + enrich", || {
+            let mut list = self.store.lock().unwrap();
+            let input = session_pipeline::RoundInput {
+                paths: Some(scan),
+                ..Default::default()
+            };
+            session_pipeline::commit_round(&mut list, input, &HashMap::new(), now_ms())
+        });
+        steps.time("serialize + frame", || {
+            let list = self.store.lock().unwrap();
+            let _ = session_pipeline::frame_round(&mut self.tracker, &list, &change);
+        });
+        let touched: Vec<SessionInfo> = {
+            let list = self.store.lock().unwrap();
+            change.touched_rows(&list).cloned().collect()
+        };
+        steps.time("tray model", || {
+            let list = self.store.lock().unwrap();
+            let active: Vec<SessionInfo> = list
+                .iter()
+                .filter(|s| s.status != session::SessionStatus::Idle)
+                .cloned()
+                .collect();
+            std::hint::black_box(active);
+        });
+        if mobile {
+            steps.time("mobile slim", || {
+                let rows = self.tracker.rows();
+                let slim = claw_fleet_core::mobile_relay::slim_sessions_snapshot(&Value::Array(rows));
+                std::hint::black_box(slim.to_string());
+            });
+        }
+        steps.time("usage warm", || {
+            claw_fleet_core::today_usage::warm_usage_rows_blocking(&touched);
+        });
+        steps.time("search index", || {
+            let req: Vec<(String, String)> =
+                touched.iter().map(|s| (s.jsonl_path.clone(), s.id.clone())).collect();
+            self.index.index_batch(&req);
+        });
+        steps.time("drain + auto-resume", || {
+            claw_fleet_core::headless_runtime::maybe_fire_auto_resume(
+                &self.store,
+                &self.ar_last,
+                &self.ar_inflight,
+                &self.ar_fail,
+                &self.ar_se,
+            );
+            claw_fleet_core::headless_runtime::maybe_drain_pending_messages(&self.store);
+        });
+    }
+}
+
 fn main() {
     let args = parse_args();
     let root = tempfile::tempdir().unwrap();
@@ -447,4 +538,63 @@ fn main() {
     }
     let rows = legacy.store.lock().unwrap().len();
     steps.report(&format!("LEGACY round, {rows} rows"), warmup);
+    let legacy_snapshot = legacy.store.lock().unwrap().clone();
+    drop(legacy);
+
+    // Same home, fresh caches: the incremental round starts the way the
+    // desktop does, from one full round.
+    let mut inc = Incremental {
+        cache: session::ScanCache::new(),
+        store: Arc::new(Mutex::new(Vec::new())),
+        tracker: claw_fleet_core::session_delta::DeltaTracker::new(),
+        index: claw_fleet_core::search_index::SearchIndex::open_at(&root.path().join("search-inc.db"))
+            .unwrap(),
+        ar_last: Default::default(),
+        ar_inflight: Default::default(),
+        ar_fail: Default::default(),
+        ar_se: Default::default(),
+    };
+    inc.full(&synth.claude_dir);
+    let mut steps = Steps::default();
+    for _ in 0..(warmup + args.rounds) {
+        synth.touch();
+        std::thread::sleep(Duration::from_millis(5));
+        inc.round(&synth.claude_dir, &synth.hot.clone(), &mut steps, args.mobile);
+    }
+    let rows = inc.store.lock().unwrap().len();
+    steps.report(&format!("INCREMENTAL round, {rows} rows"), warmup);
+
+    // The incremental list must be the list a full round would build now.
+    let mut full = session::scan_claude_sessions(&synth.claude_dir, &inc.cache);
+    session_pipeline::commit_full(&mut full, &HashMap::new());
+    let inc_list = inc.store.lock().unwrap().clone();
+    let strip = |v: &[SessionInfo]| -> Vec<Value> {
+        v.iter()
+            .map(|s| {
+                let mut j = serde_json::to_value(s).unwrap();
+                // Speed decays with wall-clock time between the two derivations.
+                for k in ["tokenSpeed", "agentTokenSpeed", "costSpeedUsdPerMin"] {
+                    j.as_object_mut().unwrap().remove(k);
+                }
+                j
+            })
+            .collect()
+    };
+    let same = strip(&full) == strip(&inc_list);
+    println!(
+        "\nincremental list == full rebuild: {same} ({} vs {} rows; legacy run ended with {})",
+        inc_list.len(),
+        full.len(),
+        legacy_snapshot.len()
+    );
+    if !same {
+        let a = strip(&full);
+        let b = strip(&inc_list);
+        for (x, y) in a.iter().zip(b.iter()) {
+            if x != y {
+                println!("first diff:\n full: {x}\n inc:  {y}");
+                break;
+            }
+        }
+    }
 }

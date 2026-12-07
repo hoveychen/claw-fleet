@@ -4073,4 +4073,99 @@ mod tests {
             "the transcript a scan found is written back to the note"
         );
     }
+
+    /// A path scan derives exactly the rows a full scan derives for the same
+    /// transcripts, and settles appearance and removal from the path alone:
+    /// a new registered transcript shows up, a deleted one is reported gone,
+    /// and a transcript no launch note claims lists nothing.
+    #[test]
+    fn path_scan_matches_full_scan_and_tracks_create_and_delete() {
+        use std::io::Write;
+        let tmp = tempfile::tempdir().unwrap();
+        let claude_dir = tmp.path().join("claude_home");
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let proj = claude_dir
+            .join("projects")
+            .join(super::paths::encode_workspace_path(&ws.to_string_lossy()));
+        let line = json!({
+            "type": "user",
+            "message": {"role": "user", "content": "hi"},
+            "timestamp": "2026-09-30T00:00:00.000Z"
+        });
+        let main_id = "88888888-8888-8888-8888-888888888888";
+        let hand_id = "99999999-9999-9999-9999-999999999999";
+        let main = proj.join(format!("{main_id}.jsonl"));
+        let hand = proj.join(format!("{hand_id}.jsonl"));
+        let sub_dir = proj.join(main_id).join("subagents");
+        let agent = sub_dir.join("agent-c1.jsonl");
+        let wf_agent = sub_dir.join("workflows").join("wf_1").join("agent-w1.jsonl");
+        fs::create_dir_all(wf_agent.parent().unwrap()).unwrap();
+        for p in [&main, &hand, &agent, &wf_agent] {
+            fs::write(p, format!("{line}\n")).unwrap();
+        }
+
+        let _home = crate::paths::fleet_home_guard(tmp.path().join("fleet_home"));
+        register_claude(main_id, &proj);
+        let cache = ScanCache::new();
+        let mut full = scan_claude_sessions(&claude_dir, &cache);
+        full.sort_by(|a, b| a.id.cmp(&b.id));
+
+        // Unchanged files: the cache-hit path, row for row the full scan's.
+        let paths = vec![main.clone(), agent.clone(), wf_agent.clone(), hand.clone()];
+        let scan = scan_claude_paths(&claude_dir, &cache, &paths);
+        let mut rows = scan.upserts;
+        rows.sort_by(|a, b| a.id.cmp(&b.id));
+        let as_json = |v: &[SessionInfo]| serde_json::to_value(v).unwrap();
+        // The full scan rolls subagents up onto the parent; the path scan
+        // leaves that to the caller.
+        promote_delegating_parents(&mut rows);
+        aggregate_subagent_rollup(&mut rows);
+        assert_eq!(as_json(&rows), as_json(&full));
+        assert_eq!(
+            scan.removed_paths,
+            vec![hand.to_string_lossy().into_owned()],
+            "a transcript no launch note claims lists nothing"
+        );
+
+        // A changed transcript is re-parsed.
+        let more = json!({
+            "type": "user",
+            "message": {"role": "user", "content": "more"},
+            "timestamp": "2026-09-30T00:01:00.000Z"
+        });
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&main)
+            .unwrap()
+            .write_all(format!("{more}\n").as_bytes())
+            .unwrap();
+        let scan = scan_claude_paths(&claude_dir, &cache, &[main.clone()]);
+        assert_eq!(scan.upserts.len(), 1);
+        let before = full.iter().find(|s| s.id == main_id).unwrap();
+        assert_ne!(
+            serde_json::to_value(&scan.upserts[0]).unwrap(),
+            serde_json::to_value(before).unwrap(),
+            "the appended line shows in the row"
+        );
+
+        // A new subagent appears; a deleted one is reported gone.
+        let new_agent = sub_dir.join("agent-c2.jsonl");
+        fs::write(&new_agent, format!("{line}\n")).unwrap();
+        fs::remove_file(&agent).unwrap();
+        let scan = scan_claude_paths(&claude_dir, &cache, &[new_agent.clone(), agent.clone()]);
+        assert_eq!(scan.upserts.len(), 1);
+        assert_eq!(scan.upserts[0].id, "agent-c2");
+        assert_eq!(scan.upserts[0].parent_session_id.as_deref(), Some(main_id));
+        assert_eq!(scan.removed_paths, vec![agent.to_string_lossy().into_owned()]);
+        assert!(
+            !cache.session_cache.lock().unwrap().contains_key(agent.to_string_lossy().as_ref()),
+            "a gone transcript leaves the cache"
+        );
+        assert_eq!(
+            parent_transcript_of(&wf_agent).as_deref(),
+            Some(main.as_path())
+        );
+    }
 }
