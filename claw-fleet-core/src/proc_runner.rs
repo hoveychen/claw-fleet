@@ -228,7 +228,11 @@ fn write_record(dir: &Path, rec: &ProcRecord) -> Result<(), String> {
     let path = meta_path(dir, &rec.id);
     let tmp = path.with_extension("json.tmp");
     fs::write(&tmp, json).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, &path).map_err(|e| e.to_string())
+    let res = fs::rename(&tmp, &path).map_err(|e| e.to_string());
+    // The desktop gates its listing of this dir on a watcher; tell it now, so
+    // a list right after our own write does not wait on the event.
+    crate::json_dir_cache::note_changed(&path);
+    res
 }
 
 fn require_dir() -> Result<PathBuf, String> {
@@ -471,17 +475,71 @@ pub fn list_procs() -> Vec<ProcRecord> {
 }
 
 pub fn list_procs_in(dir: &Path) -> Vec<ProcRecord> {
+    list_procs_in_since(dir, None).procs.unwrap_or_default()
+}
+
+/// One answer to a proc-list poll.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcListing {
+    /// Identifies this listing; pass it back as `since` on the next poll.
+    pub version: u64,
+    /// Every proc, newest first — or `None` when `since` named the current
+    /// version, i.e. nothing changed since the caller's last answer.
+    pub procs: Option<Vec<ProcRecord>>,
+}
+
+/// [`list_procs`] for a poller: `None` procs when nothing changed since the
+/// listing `since` names. The registry only grows (one record per job ever
+/// run, 14.6k on the machine profiled 2026-12-07, 8 MB of JSON), and the
+/// desktop polls it every 2s, so re-sending an unchanged list was most of
+/// what this cost.
+pub fn list_procs_since(since: Option<u64>) -> ProcListing {
+    let Some(dir) = procs_dir() else {
+        return ProcListing {
+            version: 0,
+            procs: Some(Vec::new()),
+        };
+    };
+    list_procs_in_since(&dir, since)
+}
+
+pub fn list_procs_in_since(dir: &Path, since: Option<u64>) -> ProcListing {
     static CACHE: crate::json_dir_cache::JsonDirCache<ProcRecord> =
         crate::json_dir_cache::JsonDirCache::new();
-    let mut out = Vec::new();
-    for (_, mut rec) in CACHE.load(dir) {
+    let (mut version, records) = CACHE.load_versioned(dir);
+    // Liveness is not in the files: a host that died without recording its
+    // exit still reads as running. Only unfinished records can be stale, and
+    // they are few, so they are checked on every poll.
+    let mut healed: std::collections::HashMap<String, ProcRecord> =
+        std::collections::HashMap::new();
+    for (_, rec) in records.iter().filter(|(_, r)| r.status != ProcStatus::Exited) {
+        let mut rec = rec.clone();
         if heal_stale(dir, &mut rec) {
             let _ = write_record(dir, &rec);
+            healed.insert(rec.id.clone(), rec);
         }
-        out.push(rec);
     }
+    if !healed.is_empty() {
+        // This answer differs from what `version` stands for, and the rewrite
+        // gives the next listing a new version: hand out one nobody can hold.
+        version = 0;
+    }
+    if version != 0 && since == Some(version) {
+        return ProcListing {
+            version,
+            procs: None,
+        };
+    }
+    let mut out: Vec<ProcRecord> = records
+        .iter()
+        .map(|(_, r)| healed.remove(&r.id).unwrap_or_else(|| r.clone()))
+        .collect();
     out.sort_by(|a, b| b.started_ms.cmp(&a.started_ms));
-    out
+    ProcListing {
+        version,
+        procs: Some(out),
+    }
 }
 
 /// One proc's current record, self-healed like [`list_procs`] does.
@@ -721,6 +779,7 @@ pub fn clear_proc_in(dir: &Path, id: &str) -> Result<(), String> {
     ] {
         let _ = fs::remove_file(p);
     }
+    crate::json_dir_cache::note_changed(&meta_path(dir, id));
     Ok(())
 }
 
@@ -1596,6 +1655,53 @@ mod tests {
         assert!(!meta_path(&dir, &rec.id).exists());
         assert!(!out_path(&dir, &rec.id).exists());
         assert!(list_procs_in(&dir).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn listing_since_its_own_version_is_empty_until_something_changes() {
+        let dir = temp_dir("since");
+        let mut rec = seed_record(&dir, "true", &std::env::temp_dir());
+        rec.status = ProcStatus::Exited;
+        write_record(&dir, &rec).unwrap();
+
+        let first = list_procs_in_since(&dir, None);
+        assert_eq!(first.procs.as_ref().map(Vec::len), Some(1));
+        assert_ne!(first.version, 0);
+        let again = list_procs_in_since(&dir, Some(first.version));
+        assert_eq!(again.version, first.version);
+        assert_eq!(again.procs, None, "unchanged registry answers no procs");
+        // A stale or foreign version gets the full list.
+        assert!(list_procs_in_since(&dir, Some(first.version + 1)).procs.is_some());
+        assert!(list_procs_in_since(&dir, Some(0)).procs.is_some());
+
+        // Output streaming into the log changes nothing in the listing...
+        fs::write(out_path(&dir, &rec.id), b"more output").unwrap();
+        assert_eq!(list_procs_in_since(&dir, Some(first.version)).procs, None);
+        // ...a new record does.
+        let second = seed_record(&dir, "true", &std::env::temp_dir());
+        let after = list_procs_in_since(&dir, Some(first.version));
+        assert_ne!(after.version, first.version);
+        let ids: Vec<String> = after.procs.unwrap().into_iter().map(|r| r.id).collect();
+        assert!(ids.contains(&second.id) && ids.contains(&rec.id));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_healed_record_is_never_answered_as_unchanged() {
+        let dir = temp_dir("sheal");
+        let mut rec = seed_record(&dir, "true", &std::env::temp_dir());
+        rec.status = ProcStatus::Running;
+        rec.host_pid = Some(u32::MAX - 1);
+        write_record(&dir, &rec).unwrap();
+        let healed = list_procs_in_since(&dir, None);
+        assert_eq!(healed.version, 0, "a heal hands out a version nobody holds");
+        assert_eq!(healed.procs.unwrap()[0].status, ProcStatus::Exited);
+        // The healed record was written back: the next listing is a new,
+        // stable version showing it exited.
+        let next = list_procs_in_since(&dir, Some(0));
+        assert_ne!(next.version, 0);
+        assert_eq!(next.procs.unwrap()[0].status, ProcStatus::Exited);
         let _ = fs::remove_dir_all(&dir);
     }
 }

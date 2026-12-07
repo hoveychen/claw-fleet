@@ -49,7 +49,15 @@ pub(crate) fn route_procs(
     json_header: tiny_http::Header,
     path: &str,
 ) {
-    let body = serde_json::to_string(&crate::proc_runner::list_procs()).unwrap_or_default();
+    // `since` present (the desktop UI's poll): answer a `ProcListing`, with no
+    // procs when nothing changed. Absent: the plain list, as before.
+    let body = match query.get("since") {
+        Some(since) => serde_json::to_string(&crate::proc_runner::list_procs_since(
+            since.parse::<u64>().ok(),
+        )),
+        None => serde_json::to_string(&crate::proc_runner::list_procs()),
+    }
+    .unwrap_or_default();
     let _ = request.respond(tiny_http::Response::from_string(body).with_header(json_header));
 }
 

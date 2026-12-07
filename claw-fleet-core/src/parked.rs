@@ -693,13 +693,36 @@ fn contains_tool_result(bytes: &[u8], tool_use_id: &str) -> bool {
 
 // ── Interrupting the session ─────────────────────────────────────────────────
 
-/// The pid of the process Fleet spawned for `session_id` (Claude or Codex),
-/// if it is still up — the launch note's pid, checked against its recorded
-/// start time so a reused pid is never SIGINTed. A note with no pid (an older
-/// build spawned the process) falls back to the process table.
+/// The pid of the process Fleet spawned for `session_id` (Claude, Codex or an
+/// agy turn), if it is still up — the launch note's pid, checked against its
+/// recorded start time so a reused pid is never SIGINTed. A note with no pid
+/// (an older build spawned the process) falls back to the process table.
+///
+/// agy writes no spawn note (its turns are found from agy's own run records),
+/// so a note naming another agent settles the question without consulting
+/// agy. A session with no note, or one whose agent is unknown, still does.
 pub fn session_pid(session_id: &str) -> Option<u32> {
-    crate::launch_spec::live_pid_or_scan(session_id)
-        .or_else(|| crate::agy_source::live_turn_pid(session_id))
+    let spec = crate::launch_spec::get(session_id);
+    if let Some(pid) = spec
+        .as_ref()
+        .and_then(|s| crate::launch_spec::live_pid_or_scan_spec(session_id, s))
+    {
+        return Some(pid);
+    }
+    if spec
+        .as_ref()
+        .is_some_and(|s| note_rules_out_agy(s.source.as_deref()))
+    {
+        return None;
+    }
+    crate::agy_source::live_turn_pid(session_id)
+}
+
+/// Whether a launch note's agent proves the session is not an agy one. Only
+/// the agents whose spawn paths record themselves count; an absent or
+/// `unknown` source proves nothing.
+fn note_rules_out_agy(source: Option<&str>) -> bool {
+    matches!(source, Some("claude" | "codex" | "dsh"))
 }
 
 /// Whether the Fleet-owned process for this session is still live, across
@@ -1514,6 +1537,38 @@ mod tests {
         assert_eq!(parkable_workspace("agy-conv-1").as_deref(), Some("/ws/agy-fleet"));
         assert_eq!(resume_source("agy-conv-1"), "agy");
         assert_eq!(parkable_workspace("agy-missing"), None);
+    }
+
+    /// The liveness gate still finds a running agy turn — agy writes no spawn
+    /// note, and `launch_spec::record` (model/effort) leaves the source empty —
+    /// while a note naming another agent never consults agy's records.
+    #[test]
+    fn session_pid_finds_live_agy_turns_and_skips_agy_for_other_agents() {
+        let home = TmpHome::new("agy-live");
+        let dir = home.dir.join(".fleet").join("agy-runs");
+        fs::create_dir_all(&dir).unwrap();
+        let me = std::process::id();
+        let meta = serde_json::json!({
+            "runId": "run-live",
+            "kind": "new",
+            "workspace": "/ws/agy",
+            "prompt": "hi",
+            "startedMs": 1_000,
+            "pid": me,
+            "conversationId": "agy-live-conv",
+        });
+        fs::write(dir.join("run-live.json"), meta.to_string()).unwrap();
+
+        assert_eq!(session_pid("agy-live-conv"), Some(me), "no note");
+        crate::launch_spec::record("agy-live-conv", Some("gemini-4-carbon"), None);
+        assert_eq!(session_pid("agy-live-conv"), Some(me), "model-only note");
+        assert!(session_alive("agy-live-conv"));
+
+        assert!(note_rules_out_agy(Some("claude")));
+        assert!(note_rules_out_agy(Some("codex")));
+        assert!(note_rules_out_agy(Some("dsh")));
+        assert!(!note_rules_out_agy(None));
+        assert!(!note_rules_out_agy(Some("unknown")));
     }
 
     /// The in-flight guard must block a *second* live owner (a double-submit put a

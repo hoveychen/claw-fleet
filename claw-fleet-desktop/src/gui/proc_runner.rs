@@ -18,10 +18,11 @@ pub(crate) fn host_features() -> claw_fleet_core::feature_flags::HostFeatures {
 /// workers during the 2026-09-10 cold start.
 #[tauri::command]
 pub(crate) async fn list_workspace_procs(
+    since: Option<u64>,
     state: tauri::State<'_, AppState>,
-) -> Result<Vec<claw_fleet_core::proc_runner::ProcRecord>, String> {
+) -> Result<claw_fleet_core::proc_runner::ProcListing, String> {
     let backend = state.backend.clone();
-    super::blocking::run_blocking(move || backend.list_procs()).await
+    super::blocking::run_blocking(move || backend.list_procs_since(since)).await
 }
 
 #[tauri::command(async)]
