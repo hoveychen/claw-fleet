@@ -17,8 +17,9 @@
 //! across these dirs that was most of what a quiet desktop rescan cost
 //! (measured 2026-10-15, every 2s). A process that watches a dir for changes
 //! can [`gate_dir`] it: while no change has been reported (see [`note_changed`])
-//! a load reuses the last listing without touching the disk. A full listing
-//! still runs every [`GATE_FULL_EVERY`] in case an event was lost.
+//! a load reuses the last listing without touching the disk. In case an event
+//! was lost, the dir's own mtime is checked every [`GATE_CHECK_EVERY`] and a
+//! full listing still runs every [`GATE_FULL_EVERY`].
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -200,11 +201,70 @@ impl<T: DeserializeOwned + Clone> Default for JsonDirCache<T> {
     }
 }
 
+/// A value derived from one dir's listing (typically an id → field map),
+/// rebuilt only when the listing's version moves. `JsonDirCache::load` copies
+/// the whole listing and callers then built a map from it on every call: with
+/// ~12k title and ~8.5k mark records that was ~40 ms per desktop rescan round
+/// in a debug build even while the gate served the listing from memory.
+pub struct DerivedIndex<R> {
+    slot: Mutex<Option<(PathBuf, u64, Arc<R>)>>,
+}
+
+impl<R> DerivedIndex<R> {
+    pub const fn new() -> Self {
+        Self {
+            slot: Mutex::new(None),
+        }
+    }
+
+    /// `build(listing)` for `dir`'s current listing, reused while the listing
+    /// version is unchanged. Versions are unique within the process, so a hit
+    /// means exactly the listing the cached value was built from.
+    pub fn get<T: DeserializeOwned + Clone>(
+        &self,
+        cache: &JsonDirCache<T>,
+        dir: &Path,
+        build: impl FnOnce(&[(String, T)]) -> R,
+    ) -> Arc<R> {
+        let (version, listing) = cache.load_versioned(dir);
+        let mut slot = self.slot.lock().unwrap();
+        if let Some((d, v, value)) = slot.as_ref() {
+            if *v == version && d == dir {
+                return value.clone();
+            }
+        }
+        let value = Arc::new(build(&listing));
+        *slot = Some((dir.to_path_buf(), version, value.clone()));
+        value
+    }
+}
+
+impl<R> Default for DerivedIndex<R> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 // ── Change gate ──────────────────────────────────────────────────────────────
 
-/// How long a gated dir's listing may be reused before a full one runs anyway.
-/// Bounds the damage of a lost filesystem event to this much staleness.
-pub const GATE_FULL_EVERY: Duration = Duration::from_secs(30);
+/// How often a gated dir's listing is re-validated even with no change
+/// reported. Bounds the damage of a lost filesystem event to this much
+/// staleness for anything that changes the dir's own mtime — a file created,
+/// removed or renamed into place, which is how every writer of a gated dir
+/// writes (`atomic_json::write_atomic` or its own write-then-rename).
+///
+/// Re-validation is one `stat` of the dir. It used to be a full listing: one
+/// `lstat` per file, ~20k of them for `session-title` + `session-mark` — about
+/// 280 ms per 30 s in a debug build on an idle machine and close to a second
+/// when the box is busy, which was most of what a quiet desktop still spent in
+/// `enrich_rows` (sample, 2026-12-07).
+pub const GATE_CHECK_EVERY: Duration = Duration::from_secs(30);
+
+/// How long a gated dir's listing may be reused before a full one runs anyway,
+/// however quiet the dir looks. Covers an in-place rewrite (which leaves the
+/// dir mtime alone — an older `fleet` binary still writes that way) whose
+/// event was also lost.
+pub const GATE_FULL_EVERY: Duration = Duration::from_secs(300);
 
 struct Gate {
     dir: PathBuf,
@@ -212,7 +272,13 @@ struct Gate {
     /// path, when `~/.fleet` sits behind a symlink.
     aliases: Vec<PathBuf>,
     dirty: bool,
+    /// When the listing was last known current: a full listing, or a
+    /// re-validation that found the dir's mtime unchanged.
+    last_check: Option<Instant>,
     last_full: Option<Instant>,
+    /// The dir's mtime as of the last full listing, taken before it read the
+    /// disk so a change landing mid-listing shows up as a mismatch later.
+    dir_mtime: Option<SystemTime>,
     /// Bumped by every full listing, so a value derived from a listing can be
     /// cached against it (see [`listing_generation`]).
     generation: u64,
@@ -230,6 +296,29 @@ impl Gate {
             }
             path.starts_with(d) || d.starts_with(path)
         })
+    }
+
+    /// Whether the last listing can still be served at `now`, re-validating it
+    /// against the dir's mtime once [`GATE_CHECK_EVERY`] has passed.
+    fn fresh_at(&mut self, now: Instant) -> bool {
+        if self.dirty {
+            return false;
+        }
+        let (Some(check), Some(full)) = (self.last_check, self.last_full) else {
+            return false;
+        };
+        if now.saturating_duration_since(check) < GATE_CHECK_EVERY {
+            return true;
+        }
+        if now.saturating_duration_since(full) >= GATE_FULL_EVERY {
+            return false;
+        }
+        let mtime = fs::metadata(&self.dir).and_then(|m| m.modified()).ok();
+        if mtime.is_some() && mtime == self.dir_mtime {
+            self.last_check = Some(now);
+            return true;
+        }
+        false
     }
 }
 
@@ -274,7 +363,9 @@ pub fn gate_dir(dir: &Path) {
         dir: dir.to_path_buf(),
         aliases,
         dirty: true,
+        last_check: None,
         last_full: None,
+        dir_mtime: None,
         generation: 0,
     });
 }
@@ -298,19 +389,19 @@ pub fn note_all_changed() {
 }
 
 /// True when `dir` is gated, nothing changed since its last full listing, and
-/// that listing is younger than [`GATE_FULL_EVERY`]. An ungated dir is never
-/// fresh — every load lists it, as before gates existed.
+/// that listing is still known current (see [`GATE_CHECK_EVERY`] and
+/// [`GATE_FULL_EVERY`]). An ungated dir is never fresh — every load lists it,
+/// as before gates existed.
 pub fn listing_fresh(dir: &Path) -> bool {
     listing_fresh_at(dir, Instant::now())
 }
 
 fn listing_fresh_at(dir: &Path, now: Instant) -> bool {
-    GATES.lock().unwrap().iter().any(|g| {
-        g.dir == dir
-            && !g.dirty
-            && g.last_full
-                .is_some_and(|t| now.duration_since(t) < GATE_FULL_EVERY)
-    })
+    GATES
+        .lock()
+        .unwrap()
+        .iter_mut()
+        .any(|g| g.dir == dir && g.fresh_at(now))
 }
 
 /// The generation of `dir`'s current listing while that listing is
@@ -321,13 +412,11 @@ fn listing_fresh_at(dir: &Path, now: Instant) -> bool {
 /// without a watcher never reuses anything.
 pub fn listing_generation(dir: &Path) -> Option<u64> {
     let now = Instant::now();
-    GATES.lock().unwrap().iter().find_map(|g| {
-        (g.dir == dir
-            && !g.dirty
-            && g.last_full
-                .is_some_and(|t| now.duration_since(t) < GATE_FULL_EVERY))
-        .then_some(g.generation)
-    })
+    GATES
+        .lock()
+        .unwrap()
+        .iter_mut()
+        .find_map(|g| (g.dir == dir && g.fresh_at(now)).then_some(g.generation))
 }
 
 /// Record that a full listing of `dir` starts now. Clears the dirty bit
@@ -341,7 +430,9 @@ fn begin_full_listing_at(dir: &Path, now: Instant) {
     for g in GATES.lock().unwrap().iter_mut() {
         if g.dir == dir {
             g.dirty = false;
+            g.last_check = Some(now);
             g.last_full = Some(now);
+            g.dir_mtime = fs::metadata(dir).and_then(|m| m.modified()).ok();
             g.generation += 1;
         }
     }
@@ -473,6 +564,37 @@ mod tests {
     }
 
     #[test]
+    fn derived_index_is_rebuilt_only_when_the_listing_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = JsonDirCache::<Rec>::new();
+        let index: DerivedIndex<HashMap<String, u32>> = DerivedIndex::new();
+        let builds = std::cell::Cell::new(0);
+        let get = || {
+            index.get(&cache, dir.path(), |l| {
+                builds.set(builds.get() + 1);
+                l.iter().map(|(k, r)| (k.clone(), r.v)).collect()
+            })
+        };
+        fs::write(dir.path().join("a.json"), r#"{"v":1}"#).unwrap();
+        let first = get();
+        let second = get();
+        assert!(Arc::ptr_eq(&first, &second), "unchanged listing reuses the index");
+        assert_eq!(builds.get(), 1);
+
+        fs::write(dir.path().join("b.json"), r#"{"v":2}"#).unwrap();
+        let third = get();
+        assert_eq!(builds.get(), 2, "a new file rebuilds it");
+        assert_eq!(third.get("b"), Some(&2));
+
+        // A second dir through the same index is not served the first's value.
+        let other = tempfile::tempdir().unwrap();
+        let o = index.get(&cache, other.path(), |l| {
+            l.iter().map(|(k, r)| (k.clone(), r.v)).collect()
+        });
+        assert!(o.is_empty());
+    }
+
+    #[test]
     fn missing_dir_is_empty() {
         let cache = JsonDirCache::<Rec>::new();
         assert!(cache.load(Path::new("/nonexistent/fleet-json-dir-cache")).is_empty());
@@ -506,7 +628,99 @@ mod tests {
         let t0 = Instant::now();
         begin_full_listing_at(dir.path(), t0);
         assert!(listing_fresh_at(dir.path(), t0 + Duration::from_secs(1)));
+        assert!(
+            listing_fresh_at(dir.path(), t0 + GATE_CHECK_EVERY),
+            "an untouched dir passes the cheap re-validation"
+        );
         assert!(!listing_fresh_at(dir.path(), t0 + GATE_FULL_EVERY));
+    }
+
+    #[test]
+    fn revalidation_catches_an_unreported_file_added_or_renamed_into_place() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.json"), r#"{"v":1}"#).unwrap();
+        gate_dir(dir.path());
+        let t0 = Instant::now();
+        begin_full_listing_at(dir.path(), t0);
+        // Nobody calls `note_changed`: the event was lost.
+        crate::atomic_json::write_atomic(&dir.path().join("a.json"), br#"{"v":2}"#).unwrap();
+        assert!(
+            listing_fresh_at(dir.path(), t0 + Duration::from_secs(1)),
+            "between checks the listing is served as-is"
+        );
+        assert!(
+            !listing_fresh_at(dir.path(), t0 + GATE_CHECK_EVERY),
+            "an atomic rewrite moves the dir mtime"
+        );
+
+        begin_full_listing_at(dir.path(), t0);
+        fs::write(dir.path().join("b.json"), r#"{"v":3}"#).unwrap();
+        assert!(!listing_fresh_at(dir.path(), t0 + GATE_CHECK_EVERY), "a new file");
+    }
+
+    #[test]
+    fn in_place_rewrite_with_a_lost_event_waits_for_the_full_listing() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.json");
+        fs::write(&p, r#"{"v":1}"#).unwrap();
+        gate_dir(dir.path());
+        let t0 = Instant::now();
+        begin_full_listing_at(dir.path(), t0);
+        fs::write(&p, r#"{"v":22}"#).unwrap();
+        assert!(listing_fresh_at(dir.path(), t0 + GATE_CHECK_EVERY));
+        assert!(!listing_fresh_at(dir.path(), t0 + GATE_FULL_EVERY));
+    }
+
+    #[test]
+    fn title_and_mark_writers_move_the_dir_mtime() {
+        // The cheap re-validation relies on every writer of a gated dir
+        // creating, removing or renaming a file, never rewriting in place.
+        let base = tempfile::tempdir().unwrap();
+        let titles = base.path().join("titles");
+        let marks = base.path().join("marks");
+        let outcomes = base.path().join("outcomes");
+        crate::session_title::set_title_in(&titles, "s", "/w", Some("one".into())).unwrap();
+        crate::session_mark::set_mark_in(
+            &marks,
+            "s",
+            "/w",
+            Some(crate::session_mark::SessionMark::Pending),
+        )
+        .unwrap();
+        crate::task_outcome::set_outcome_in(
+            &outcomes,
+            "s",
+            "/w",
+            Some(crate::task_outcome::TaskOutcome::Completed),
+            "card",
+            false,
+        )
+        .unwrap();
+        let mtime = |d: &Path| fs::metadata(d).unwrap().modified().unwrap();
+        let before = [mtime(&titles), mtime(&marks), mtime(&outcomes)];
+        // Some filesystems keep second-granular mtimes.
+        std::thread::sleep(Duration::from_millis(1100));
+        crate::session_title::set_title_in(&titles, "s", "/w", Some("two".into())).unwrap();
+        crate::session_mark::set_mark_in(
+            &marks,
+            "s",
+            "/w",
+            Some(crate::session_mark::SessionMark::Done),
+        )
+        .unwrap();
+        crate::task_outcome::set_outcome_in(
+            &outcomes,
+            "s",
+            "/w",
+            Some(crate::task_outcome::TaskOutcome::Abandoned),
+            "card",
+            false,
+        )
+        .unwrap();
+        let after = [mtime(&titles), mtime(&marks), mtime(&outcomes)];
+        for (i, (b, a)) in before.iter().zip(&after).enumerate() {
+            assert_ne!(b, a, "writer #{i} rewrote its file in place");
+        }
     }
 
     #[test]

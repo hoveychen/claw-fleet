@@ -209,7 +209,8 @@ pub(crate) fn set_outcome_in(
                 updated: now_ms(),
             };
             let json = serde_json::to_string(&rec).map_err(|e| format!("serialize: {e}"))?;
-            let res = fs::write(&path, json).map_err(|e| format!("write task-outcome: {e}"));
+            let res = crate::atomic_json::write_atomic(&path, json.as_bytes())
+                .map_err(|e| format!("write task-outcome: {e}"));
             crate::json_dir_cache::note_changed(&path);
             res
         }

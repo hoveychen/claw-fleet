@@ -152,7 +152,8 @@ pub(crate) fn set_mark_in(
                 updated: now_ms(),
             };
             let json = serde_json::to_string(&rec).map_err(|e| format!("serialize: {e}"))?;
-            let res = fs::write(&path, json).map_err(|e| format!("write session-mark: {e}"));
+            let res = crate::atomic_json::write_atomic(&path, json.as_bytes())
+                .map_err(|e| format!("write session-mark: {e}"));
             crate::json_dir_cache::note_changed(&path);
             res
         }
@@ -176,18 +177,20 @@ pub(crate) fn clear_done_on_resume_in(
 
 /// Read the whole `session-mark/` directory into `session_id → mark`. Malformed
 /// or non-`.json` entries are skipped.
-fn mark_index(dir: &std::path::Path) -> HashMap<String, SessionMark> {
-    mark_index_records(dir)
-        .into_iter()
-        .map(|(id, rec)| (id, rec.mark))
-        .collect()
+fn mark_index(dir: &std::path::Path) -> std::sync::Arc<HashMap<String, SessionMark>> {
+    static INDEX: crate::json_dir_cache::DerivedIndex<HashMap<String, SessionMark>> =
+        crate::json_dir_cache::DerivedIndex::new();
+    INDEX.get(&MARK_CACHE, dir, |listing| {
+        listing.iter().map(|(id, rec)| (id.clone(), rec.mark)).collect()
+    })
 }
+
+static MARK_CACHE: crate::json_dir_cache::JsonDirCache<SessionMarkRecord> =
+    crate::json_dir_cache::JsonDirCache::new();
 
 /// Every mark record in `dir`, keyed by session id.
 pub(crate) fn mark_index_records(dir: &std::path::Path) -> Vec<(String, SessionMarkRecord)> {
-    static CACHE: crate::json_dir_cache::JsonDirCache<SessionMarkRecord> =
-        crate::json_dir_cache::JsonDirCache::new();
-    CACHE.load(dir).into_iter().collect()
+    MARK_CACHE.load(dir)
 }
 
 #[cfg(test)]
