@@ -491,12 +491,13 @@ fn registered_claude_transcripts(
     let name_of = |id: &str| format!("{id}.jsonl");
     let mut groups: std::collections::BTreeMap<PathBuf, Vec<RegisteredTranscript>> =
         Default::default();
-    for (id, spec) in crate::launch_spec::registry() {
+    let registry = crate::launch_spec::registry();
+    for (id, spec) in registry.iter() {
         if spec.source.as_deref() != Some("claude") {
             continue;
         }
         // An incognito session writes under its own config dir.
-        let incognito_projects = crate::incognito::projects_dir(&id);
+        let incognito_projects = crate::incognito::projects_dir(id);
         let projects_dir = incognito_projects.as_deref().unwrap_or(projects_dir);
         let found = match spec.transcript.as_deref() {
             Some(stored) => Some(PathBuf::from(stored)).filter(|p| p.is_file()),
@@ -534,9 +535,9 @@ fn registered_claude_transcripts(
         };
         let live_pid = spec.live_pid();
         groups.entry(dir).or_default().push(RegisteredTranscript {
-            id,
+            id: id.clone(),
             transcript,
-            workspace: spec.workspace,
+            workspace: spec.workspace.clone(),
             live_pid,
         });
     }

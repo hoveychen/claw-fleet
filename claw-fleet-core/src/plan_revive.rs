@@ -923,9 +923,9 @@ pub(crate) fn gather_coverage(owners: &HashSet<String>) -> Coverage {
     // Liveness: the process each launch note records (every Fleet spawn,
     // Claude and Codex alike) plus the CLI's own registrations (interactive
     // terminal sessions).
-    for (id, spec) in crate::launch_spec::registry() {
+    for (id, spec) in crate::launch_spec::registry().iter() {
         if spec.live_pid().is_some() {
-            c.alive.insert(id);
+            c.alive.insert(id.clone());
         }
     }
     c.alive.extend(crate::live_inject::live_registered_session_ids());
