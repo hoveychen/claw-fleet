@@ -364,37 +364,60 @@ pub fn all() -> Vec<(String, LaunchSpec)> {
 /// questions rather than sessions of their own.
 ///
 /// This is what every source's `scan_sessions` iterates, so it runs on every
-/// poll. Notes are re-read only when their file changed since the last call
-/// (keyed on mtime + length); an unchanged registry costs one `read_dir` and a
-/// `stat` per note.
-pub fn registry() -> std::collections::HashMap<String, LaunchSpec> {
+/// poll — the dsh roster alone every 3 s. Notes are re-read only when their
+/// file changed since the last call (keyed on mtime + length), and the map
+/// handed out is shared: it is rebuilt only when a note was added, removed or
+/// re-read, or a fill pass wrote one. An unchanged round costs a gate check
+/// (or, ungated, one `read_dir` plus a `stat` per note) and an `Arc` bump.
+///
+/// It used to return an owned map, cloning every note on every call: with
+/// ~15k notes that clone was ~90% of `registry`'s samples and ~12% of an
+/// idle desktop's busy samples (sample, 2026-12-07).
+pub fn registry() -> std::sync::Arc<std::collections::HashMap<String, LaunchSpec>> {
     use std::collections::HashMap;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
     use std::time::SystemTime;
 
-    type Cached = HashMap<String, (SystemTime, u64, LaunchSpec)>;
-    static CACHE: Mutex<Option<(PathBuf, Cached)>> = Mutex::new(None);
+    struct Cache {
+        dir: PathBuf,
+        notes: NoteMap,
+        /// What callers get: `notes` minus forks.
+        out: Arc<HashMap<String, LaunchSpec>>,
+        /// Non-fork notes with no source — the only ones a fill pass can
+        /// touch, kept apart so a quiet round does not walk every note to
+        /// find them (normally there are none).
+        sourceless: Vec<String>,
+    }
+    static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
     // Notes a fill pass could not place, at the (mtime, len) it saw them, so
     // one is looked up once per change rather than on every poll.
     static UNPLACED: Mutex<Option<HashMap<String, (SystemTime, u64)>>> = Mutex::new(None);
 
     let Some(dir) = spec_dir() else {
-        return HashMap::new();
+        return Arc::default();
     };
     let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     // A different directory (tests swap FLEET_HOME) invalidates everything.
-    if guard.as_ref().is_some_and(|(d, _)| *d != dir) {
+    if guard.as_ref().is_some_and(|c| c.dir != dir) {
         *guard = None;
     }
     // A watched dir with no change reported since the last listing is reused
     // as it stands — the per-note `stat`s below were most of what an idle
     // registry cost with thousands of notes (see `json_dir_cache::gate_dir`).
     let reuse = guard.is_some() && crate::json_dir_cache::listing_fresh(&dir);
-    let old = guard.take().map(|(_, c)| c).unwrap_or_default();
-    let mut fresh: Cached = if reuse {
-        old
+    let prev = guard.take();
+    let (mut notes, mut changed, prev_out, sourceless) = match prev {
+        Some(c) if reuse => (c.notes, false, Some(c.out), c.sourceless),
+        Some(c) => {
+            let (notes, changed) = list_notes(&dir, c.notes);
+            (notes, changed, Some(c.out), c.sourceless)
+        }
+        None => (list_notes(&dir, NoteMap::new()).0, true, None, Vec::new()),
+    };
+    let sourceless = if changed {
+        sourceless_ids(&notes)
     } else {
-        list_notes(&dir, old)
+        sourceless
     };
     // A note with no source is invisible to every source's scan. Fill it in
     // from the agent stores — on every change, not once per host: a Fleet
@@ -406,11 +429,11 @@ pub fn registry() -> std::collections::HashMap<String, LaunchSpec> {
         .unwrap_or(SystemTime::UNIX_EPOCH);
     let mut unplaced = UNPLACED.lock().unwrap_or_else(|e| e.into_inner());
     let unplaced = unplaced.get_or_insert_with(HashMap::new);
-    let pending: Vec<(String, SystemTime)> = fresh
+    let pending: Vec<(String, SystemTime)> = sourceless
         .iter()
-        .filter(|(_, (m, _, s))| s.source.is_none() && s.kind.as_deref() != Some("fork") && *m <= settled)
-        .filter(|(id, (m, l, _))| unplaced.get(*id) != Some(&(*m, *l)))
-        .map(|(id, (m, _, _))| (id.clone(), *m))
+        .filter_map(|id| notes.get(id).map(|(m, l, _)| (id, *m, *l)))
+        .filter(|(id, m, l)| *m <= settled && unplaced.get(*id) != Some(&(*m, *l)))
+        .map(|(id, m, _)| (id.clone(), m))
         .collect();
     if !pending.is_empty() {
         let filled = fill_sources(&pending);
@@ -426,31 +449,56 @@ pub fn registry() -> std::collections::HashMap<String, LaunchSpec> {
             if !filled.contains(id) {
                 unplaced.insert(id.clone(), (mtime, meta.len()));
             }
-            fresh.insert(id.clone(), (mtime, meta.len(), spec));
+            notes.insert(id.clone(), (mtime, meta.len(), spec));
+            changed = true;
         }
     }
-
-    let out = fresh
-        .iter()
-        .filter(|(_, (_, _, s))| s.kind.as_deref() != Some("fork"))
-        .map(|(id, (_, _, s))| (id.clone(), s.clone()))
-        .collect();
-    *guard = Some((dir, fresh));
+    let (out, sourceless) = match prev_out {
+        Some(out) if !changed => (out, sourceless),
+        _ => {
+            let out: HashMap<String, LaunchSpec> = notes
+                .iter()
+                .filter(|(_, (_, _, s))| s.kind.as_deref() != Some("fork"))
+                .map(|(id, (_, _, s))| (id.clone(), s.clone()))
+                .collect();
+            (Arc::new(out), sourceless_ids(&notes))
+        }
+    };
+    *guard = Some(Cache {
+        dir,
+        notes,
+        out: out.clone(),
+        sourceless,
+    });
     out
 }
 
+/// Every note [`registry`] read, keyed by id, with the `(mtime, len)` it was
+/// read at.
+type NoteMap =
+    std::collections::HashMap<String, (std::time::SystemTime, u64, LaunchSpec)>;
+
+/// Non-fork notes with no source, in no particular order.
+fn sourceless_ids(notes: &NoteMap) -> Vec<String> {
+    notes
+        .iter()
+        .filter(|(_, (_, _, s))| s.source.is_none() && s.kind.as_deref() != Some("fork"))
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
 /// One full pass over the notes dir for [`registry`]: notes whose `(mtime,
-/// len)` match `old` are carried over, the rest are read.
-fn list_notes(
-    dir: &std::path::Path,
-    old: std::collections::HashMap<String, (std::time::SystemTime, u64, LaunchSpec)>,
-) -> std::collections::HashMap<String, (std::time::SystemTime, u64, LaunchSpec)> {
+/// len)` match `old` are carried over, the rest are read. Also says whether
+/// the result differs from `old` — a note was read, or one went away.
+fn list_notes(dir: &std::path::Path, mut old: NoteMap) -> (NoteMap, bool) {
     use std::time::SystemTime;
     crate::json_dir_cache::begin_full_listing(dir);
-    let mut fresh = std::collections::HashMap::with_capacity(old.len());
+    let mut fresh = NoteMap::with_capacity(old.len());
     let Ok(entries) = fs::read_dir(dir) else {
-        return fresh;
+        let changed = !old.is_empty();
+        return (fresh, changed);
     };
+    let mut changed = false;
     for entry in entries.flatten() {
         let Ok(name) = entry.file_name().into_string() else {
             continue;
@@ -463,12 +511,13 @@ fn list_notes(
         };
         let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
         let len = meta.len();
-        if let Some((m, l, spec)) = old.get(id) {
-            if *m == mtime && *l == len {
-                fresh.insert(id.to_string(), (mtime, len, spec.clone()));
+        if let Some((key, (m, l, spec))) = old.remove_entry(id) {
+            if m == mtime && l == len {
+                fresh.insert(key, (mtime, len, spec));
                 continue;
             }
         }
+        changed = true;
         let Some(spec) = fs::read_to_string(entry.path())
             .ok()
             .and_then(|s| serde_json::from_str::<LaunchSpec>(&s).ok())
@@ -477,7 +526,8 @@ fn list_notes(
         };
         fresh.insert(id.to_string(), (mtime, len, spec));
     }
-    fresh
+    // Whatever is left in `old` is gone from disk.
+    (fresh, changed || !old.is_empty())
 }
 
 impl LaunchSpec {
@@ -1208,6 +1258,46 @@ mod tests {
         assert_eq!(reg["n1"].transcript, None);
         note_transcript("n1", "/w/n1.jsonl");
         assert_eq!(registry()["n1"].transcript.as_deref(), Some("/w/n1.jsonl"));
+    }
+
+    /// An unchanged round hands back the same map without copying it, gated
+    /// or not; a note written, rewritten or removed shows up on the very next
+    /// call — a spawn's row must not wait for a watcher or a re-validation.
+    #[test]
+    fn registry_is_shared_until_a_note_changes() {
+        let _home = TmpHome::new("shared");
+        let spawn = |kind| Spawn {
+            source: "claude",
+            kind,
+            workspace: "/w",
+            pid: None,
+            parent: None,
+            transcript: None,
+        };
+        note_spawn("s1", spawn(SpawnKind::New));
+        let dir = spec_dir().unwrap();
+        for gated in [false, true] {
+            if gated {
+                crate::json_dir_cache::gate_dir(&dir);
+            }
+            let a = registry();
+            let b = registry();
+            assert!(std::sync::Arc::ptr_eq(&a, &b), "unchanged round copies (gated={gated})");
+
+            let id = if gated { "s3" } else { "s2" };
+            note_spawn(id, spawn(SpawnKind::New));
+            let c = registry();
+            assert!(c.contains_key(id), "a just-written note is listed (gated={gated})");
+            assert!(!std::sync::Arc::ptr_eq(&b, &c));
+
+            note_transcript(id, "/w/t.jsonl");
+            assert_eq!(registry()[id].transcript.as_deref(), Some("/w/t.jsonl"));
+
+            fs::remove_file(spec_path(id).unwrap()).unwrap();
+            crate::json_dir_cache::note_changed(&spec_path(id).unwrap());
+            assert!(!registry().contains_key(id), "a removed note drops out (gated={gated})");
+            assert!(registry().contains_key("s1"));
+        }
     }
 
     #[test]

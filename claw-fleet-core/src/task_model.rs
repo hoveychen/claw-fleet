@@ -61,11 +61,12 @@ impl TaskGraph {
 
     /// Read both edge sets off disk (cached readers on both sides).
     pub fn load() -> Self {
-        Self::new(crate::handoff::chain_session_ids(), spawn_edges(crate::launch_spec::registry()))
+        Self::new(crate::handoff::chain_session_ids(), spawn_edges(crate::launch_spec::registry().iter()))
     }
 
     /// [`load`](Self::load), reused for as long as neither input dir has
-    /// changed. Cloning the launch-note registry and building the graph cost
+    /// changed. Cloning the launch-note registry (since shared, see
+    /// `launch_spec::registry`) and building the graph cost
     /// ~10ms at 1,500 notes (`examples/session_round_bench.rs --probe-enrich`)
     /// — and every incremental round paid it to stamp a single touched row.
     /// Reuse needs both dirs gated (`json_dir_cache::gate_dir`), which only a
@@ -240,12 +241,13 @@ pub fn note_assignment(session_id: &str) -> Option<(String, String)> {
 /// Sub-task edges `(child, spawner)` from launch notes. Only
 /// `spawned_by_session_id` makes one: a task split off another
 /// (`split_from_task`) is a top-level task of its own.
-fn spawn_edges(
-    notes: impl IntoIterator<Item = (String, crate::launch_spec::LaunchSpec)>,
-) -> impl Iterator<Item = (String, String)> {
+fn spawn_edges<'a>(
+    notes: impl IntoIterator<Item = (&'a String, &'a crate::launch_spec::LaunchSpec)>,
+) -> Vec<(String, String)> {
     notes
         .into_iter()
-        .filter_map(|(id, spec)| spec.spawned_by_session_id.map(|p| (id, p)))
+        .filter_map(|(id, spec)| Some((id.clone(), spec.spawned_by_session_id.clone()?)))
+        .collect()
 }
 
 /// What a task row shows besides its title and state: stamped on every hop of
@@ -826,7 +828,7 @@ mod tests {
                 LaunchSpec { spawned_by_session_id: Some("a1".into()), ..Default::default() },
             ),
         ];
-        let g = TaskGraph::new(vec![], spawn_edges(notes));
+        let g = TaskGraph::new(vec![], spawn_edges(notes.iter().map(|(id, s)| (id, s))));
         assert_eq!(g.place("split"), place("split", None));
         assert_eq!(g.place("sub"), place("sub", Some("a1")));
     }
