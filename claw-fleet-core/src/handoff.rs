@@ -620,7 +620,8 @@ fn record_link_in(
         handed_at: now,
     });
     let json = serde_json::to_string_pretty(&chain).map_err(|e| format!("serialize: {e}"))?;
-    fs::write(&path, json).map_err(|e| format!("write chain: {e}"))?;
+    crate::atomic_json::write_atomic(&path, json.as_bytes())
+        .map_err(|e| format!("write chain: {e}"))?;
     crate::json_dir_cache::note_changed(&path);
     Ok(())
 }
@@ -639,7 +640,7 @@ fn unlink_in(dir: &Path, chain_id: &str, from_session_id: &str, to_session_id: &
     if chain.links.is_empty() {
         let _ = fs::remove_file(&path);
     } else if let Ok(json) = serde_json::to_string_pretty(&chain) {
-        let _ = fs::write(&path, json);
+        let _ = crate::atomic_json::write_atomic(&path, json.as_bytes());
     }
     crate::json_dir_cache::note_changed(&path);
 }

@@ -201,7 +201,8 @@ fn write_title_in(
                 source,
             };
             let json = serde_json::to_string(&rec).map_err(|e| format!("serialize: {e}"))?;
-            let res = fs::write(&path, json).map_err(|e| format!("write session-title: {e}"));
+            let res = crate::atomic_json::write_atomic(&path, json.as_bytes())
+                .map_err(|e| format!("write session-title: {e}"));
             crate::json_dir_cache::note_changed(&path);
             res
         }
@@ -215,14 +216,16 @@ pub(crate) fn read_in(dir: &std::path::Path, session_id: &str) -> Option<Session
 
 /// Read the whole `session-title/` directory into `session_id → title`.
 /// Malformed or non-`.json` entries are skipped.
-fn title_index(dir: &std::path::Path) -> HashMap<String, String> {
-    static CACHE: crate::json_dir_cache::JsonDirCache<SessionTitleRecord> =
-        crate::json_dir_cache::JsonDirCache::new();
-    CACHE
-        .load(dir)
-        .into_iter()
-        .map(|(id, rec)| (id, rec.title))
-        .collect()
+fn title_index(dir: &std::path::Path) -> std::sync::Arc<HashMap<String, String>> {
+    use crate::json_dir_cache::{DerivedIndex, JsonDirCache};
+    static CACHE: JsonDirCache<SessionTitleRecord> = JsonDirCache::new();
+    static INDEX: DerivedIndex<HashMap<String, String>> = DerivedIndex::new();
+    INDEX.get(&CACHE, dir, |listing| {
+        listing
+            .iter()
+            .map(|(id, rec)| (id.clone(), rec.title.clone()))
+            .collect()
+    })
 }
 
 #[cfg(test)]
