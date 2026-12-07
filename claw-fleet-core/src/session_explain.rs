@@ -775,9 +775,8 @@ fn account(rec: &ExplainRecord, usage: Option<&TurnUsage>) {
 /// - `--model` must match, else the prefix is a different model's.
 /// - `--permission-mode`, `--max-turns` and `--no-session-persistence` do not
 ///   enter the prefix.
-/// Chat-workspace sessions add their setting-sources flag for the same reason
-/// (it shapes the system prompt), and the caller appends
-/// `claude_launch::fleet_launch_args_for` — the same hooks, MCP server and
+/// The caller appends `claude_launch::fleet_launch_args_for` — the same
+/// settings (a chat's `claudeMdExcludes` shapes the context too), hooks, MCP server and
 /// permission-prompt tool the session itself runs with. The stream flags are taken from
 /// `session_launch::live_thinking_stream_args` so the fork tracks whatever
 /// the real launches use, rather than a second hand-maintained list.
@@ -788,7 +787,6 @@ pub fn claude_fork_args(
     model: Option<&str>,
     effort: Option<&str>,
     stream_args: Vec<String>,
-    chat_args: Vec<String>,
 ) -> Vec<String> {
     let mut args = vec![
         "--resume".to_string(),
@@ -810,7 +808,6 @@ pub fn claude_fork_args(
     args.extend(stream_args);
     // `push_session_override_args` cannot fail without a permission mode.
     let _ = crate::session_launch::push_session_override_args(&mut args, model, effort, None);
-    args.extend(chat_args);
     args
 }
 
@@ -1121,7 +1118,6 @@ pub(crate) fn claude_fork_ask(
         model.as_deref(),
         effort.as_deref(),
         crate::session_launch::live_thinking_stream_args(),
-        crate::chat_workspace::chat_launch_args(&spec.workspace_path),
     );
     // The same launch files the session's own spawns use: the fleet MCP tools
     // and the permission-prompt tool are part of the cached prefix.
@@ -1446,7 +1442,6 @@ mod tests {
             Some("claude-fable-5-1"),
             Some("high"),
             crate::session_launch::live_thinking_stream_args(),
-            vec!["--setting-sources".into(), "project".into()],
         );
         let joined = args.join(" ");
         assert!(joined.starts_with(
@@ -1457,14 +1452,13 @@ mod tests {
         assert!(joined.contains("--thinking-display summarized"));
         assert!(joined.contains("--model claude-fable-5-1"));
         assert!(joined.contains("--effort high"));
-        assert!(joined.ends_with("--setting-sources project"));
         // Permission mode is deliberately absent: it does not enter the prefix.
         assert!(!joined.contains("--permission-mode"));
     }
 
     #[test]
     fn fork_args_without_overrides_stay_minimal() {
-        let args = claude_fork_args("sid", "fork-id", "ask", None, None, vec![], vec![]);
+        let args = claude_fork_args("sid", "fork-id", "ask", None, None, vec![]);
         assert!(!args.iter().any(|a| a == "--model" || a == "--effort"));
     }
 

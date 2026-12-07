@@ -930,13 +930,12 @@ pub(crate) fn spawn_new_session_impl(
     args.extend(live_thinking_stream_args());
     args.extend(override_args);
     // The pure-chat workspace is Fleet-owned and may not exist yet — create it
-    // before the `is_dir` gate below rejects the spawn — and launch it as a chat
-    // rather than a coding agent (see `chat_workspace`).
+    // before the `is_dir` gate below rejects the spawn. What makes it a chat
+    // (no global CLAUDE.md, no guidance) is rendered by `claude_launch`.
     if crate::chat_workspace::is_chat_workspace(workspace_path) {
         crate::chat_workspace::ensure_chat_workspace()?;
-        args.extend(crate::chat_workspace::chat_session_args());
     }
-    // Last, so it sees the caller's `--model` and the chat's setting sources.
+    // Last, so it sees the caller's `--model`.
     let launch = crate::claude_launch::fleet_launch_args_for(&args, workspace_path);
     args.extend(launch);
     crate::log_debug(&format!(

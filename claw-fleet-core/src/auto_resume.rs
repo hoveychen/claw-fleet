@@ -472,10 +472,6 @@ pub fn spawn_resume_tracked_prompt_at(
         effort,
         permission_mode,
     )?;
-    // Keep a chat a chat on every turn after the first: without these, the
-    // resumed process would reload the global doctrine the initial spawn
-    // deliberately excluded (no-op outside the chat workspace).
-    override_args.extend(crate::chat_workspace::chat_launch_args(workspace_path));
     // Hooks, permissions and the fleet MCP server are read per process, so a
     // resume that omitted them would run as a plain `claude`. Here rather than
     // in `spawn_resume_with_path`, whose test drives a stand-in binary.

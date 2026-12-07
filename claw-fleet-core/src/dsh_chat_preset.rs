@@ -1,7 +1,8 @@
 //! The dsh agent preset that makes a chat-workspace session a chat.
 //!
-//! [`crate::chat_workspace`] keeps a Claude session out of the user's 22k-token
-//! engineering doctrine with `--setting-sources project`. dsh has no such flag:
+//! [`crate::chat_workspace`] keeps a Claude session out of the user's global
+//! `CLAUDE.md` engineering doctrine with a `claudeMdExcludes` setting. dsh has
+//! no such setting:
 //! `@deepseek-ai/dsh-agent-instructions` loads `$DSH_HOME/AGENTS.md` — where
 //! [`crate::dsh_guidance`] writes Fleet's PRD / worktree / interaction blocks —
 //! unconditionally, so a "hi" in the chat workspace arrived carrying 19,397
