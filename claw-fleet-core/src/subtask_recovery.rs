@@ -307,9 +307,15 @@ pub fn descendants_from_edges(
 /// child is listed, with no time budget. This is the UI's list path, polled
 /// every 30 s per open task. The per-turn reminder stays on direct children
 /// ([`children_needing`]): each sub-task coordinates its own.
+///
+/// The graph is the shared one ([`TaskGraph::load_shared`]), rebuilt only when
+/// the launch-note or chain dir changed: a fresh build per poll was ~11% of a
+/// quiet desktop's busy samples with one task page open (2026-12-07).
+///
+/// [`TaskGraph::load_shared`]: crate::task_model::TaskGraph::load_shared
 pub fn descendants_of(coordinator_session_id: &str) -> Vec<SubtaskStatus> {
     let chain = crate::task_review::task_sessions(coordinator_session_id);
-    let graph = crate::task_model::TaskGraph::load();
+    let graph = crate::task_model::TaskGraph::load_shared();
     let edges: Vec<(String, String)> = graph.spawn_edges().collect();
     let cache = VerdictCache::open();
     descendants_from_edges(&chain, &edges, |id| graph.line_root(id))
@@ -704,6 +710,39 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The list reuses the shared task graph while the dirs are gated; a new
+    /// spawn edge must still show up on the next poll, not five minutes later.
+    #[test]
+    fn gated_list_reuses_the_graph_but_sees_a_new_spawn() {
+        let h = crate::paths::fleet_home_guard_with(|| {
+            let dir = std::env::temp_dir().join(format!(
+                "fleet-recovery-gated-{}-{}",
+                std::process::id(),
+                now_ms()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        });
+        for d in [crate::launch_spec::spec_dir(), crate::handoff::chain_dir()] {
+            let d = d.unwrap();
+            std::fs::create_dir_all(&d).unwrap();
+            crate::json_dir_cache::gate_dir(&d);
+        }
+        let ids = |rows: Vec<SubtaskStatus>| {
+            let mut v: Vec<String> = rows.into_iter().map(|r| r.session_id).collect();
+            v.sort();
+            v
+        };
+        crate::launch_spec::note_spawned_by("child-1", "coord");
+        assert_eq!(ids(descendants_of("coord")), vec!["child-1".to_string()]);
+        crate::launch_spec::note_spawned_by("child-2", "coord");
+        assert_eq!(
+            ids(descendants_of("coord")),
+            vec!["child-1".to_string(), "child-2".to_string()]
+        );
+        let _ = std::fs::remove_dir_all(h.home());
+    }
 
     #[test]
     fn fresh_interrupt_is_user_interrupted_not_blocked() {

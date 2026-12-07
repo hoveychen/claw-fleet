@@ -330,6 +330,10 @@ static GATES: Mutex<Vec<Gate>> = Mutex::new(Vec::new());
 /// (`subtask_recovery::descendants_of` → `handoff::chain_containing`);
 /// ungated, each lookup `stat`ed all ~1000 chain files under this cache's
 /// lock — ~40% of a 26 s phone `subtasks_recovery` (stall sample, 2026-11-01).
+/// The incognito markers are looked up once per launch note by every claude
+/// scan (`incognito::projects_dir`); ungated, each lookup opened a marker file
+/// that almost never exists — ~8% of a quiet desktop's busy samples
+/// (2026-12-07).
 pub fn gateable_dirs() -> Vec<PathBuf> {
     [
         crate::launch_spec::spec_dir(),
@@ -338,6 +342,7 @@ pub fn gateable_dirs() -> Vec<PathBuf> {
         crate::task_outcome::outcome_dir(),
         crate::handoff::chain_dir(),
         crate::proc_runner::procs_dir(),
+        crate::incognito::records_dir(),
     ]
     .into_iter()
     .flatten()
@@ -368,6 +373,14 @@ pub fn gate_dir(dir: &Path) {
         dir_mtime: None,
         generation: 0,
     });
+}
+
+/// Whether this process watches `dir` (see [`gate_dir`]). A gated dir's
+/// [`JsonDirCache`] load is free while nothing changed; an ungated one lists
+/// the disk on every load, so a caller looking up one id should read that one
+/// file instead.
+pub fn is_gated(dir: &Path) -> bool {
+    GATES.lock().unwrap().iter().any(|g| g.dir == dir)
 }
 
 /// Something under (or above) `path` changed: the next load of every gated

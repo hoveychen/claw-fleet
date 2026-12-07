@@ -78,6 +78,12 @@ fn records_root() -> Option<PathBuf> {
     root().map(|r| r.join(RECORDS))
 }
 
+/// `~/.fleet/incognito/sessions` — the marker dir, for the desktop's change
+/// gate (`json_dir_cache::gateable_dirs`).
+pub fn records_dir() -> Option<PathBuf> {
+    records_root()
+}
+
 /// Session ids are uuids; anything that could escape a directory is refused.
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
@@ -98,8 +104,36 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Every marker by session id, while the marker dir is gated
+/// (`json_dir_cache::gate_dir`); `None` in a process that does not watch it.
+///
+/// Every claude scan asks once per launch note (~15k of them) whether that
+/// session is incognito, and almost none is: ungated, each answer is a failed
+/// `open` — ~8% of a quiet desktop's busy samples (sample, 2026-12-07). Gated,
+/// it is a map lookup rebuilt only when the dir changes. A marker written by
+/// another process is seen once the watcher reports it (or the gate's own
+/// re-validation, [`crate::json_dir_cache::GATE_CHECK_EVERY`], when an event is
+/// lost) — the same contract as every other gated dir. An ungated process
+/// keeps reading the one file, which is cheaper than listing the dir.
+fn gated_records() -> Option<std::sync::Arc<std::collections::HashMap<String, Record>>> {
+    use crate::json_dir_cache::{DerivedIndex, JsonDirCache};
+    static CACHE: JsonDirCache<Record> = JsonDirCache::new();
+    static INDEX: DerivedIndex<std::collections::HashMap<String, Record>> = DerivedIndex::new();
+    let dir = records_root()?;
+    if !crate::json_dir_cache::is_gated(&dir) {
+        return None;
+    }
+    Some(INDEX.get(&CACHE, &dir, |listing| listing.iter().cloned().collect()))
+}
+
 /// The marker of `session_id`, when it is an incognito session.
 pub fn record(session_id: &str) -> Option<Record> {
+    if !valid_id(session_id) {
+        return None;
+    }
+    if let Some(records) = gated_records() {
+        return records.get(session_id).cloned();
+    }
     let raw = fs::read_to_string(record_path(session_id)?).ok()?;
     serde_json::from_str(&raw).ok()
 }
@@ -216,8 +250,11 @@ fn write_record(rec: &Record) -> Result<(), String> {
         fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     }
     let body = serde_json::to_string_pretty(rec).map_err(|e| e.to_string())?;
-    crate::atomic_json::write_atomic(&path, body.as_bytes())
-        .map_err(|e| format!("write {}: {e}", path.display()))
+    let written = crate::atomic_json::write_atomic(&path, body.as_bytes())
+        .map_err(|e| format!("write {}: {e}", path.display()));
+    // A read right after our own write must not wait on the watcher.
+    crate::json_dir_cache::note_changed(&path);
+    written
 }
 
 /// Make `session_id` an incognito session with a config dir of its own.
@@ -421,7 +458,8 @@ fn purge_idle_older_than(age: Duration) {
             for r in owners {
                 remove_traces(&r.session_id);
                 if let Some(p) = record_path(&r.session_id) {
-                    let _ = fs::remove_file(p);
+                    let _ = fs::remove_file(&p);
+                    crate::json_dir_cache::note_changed(&p);
                 }
             }
         }
@@ -1004,6 +1042,42 @@ mod tests {
         assert_eq!(register_new("s1").unwrap(), dir);
         assert!(register_new("../escape").is_err());
         assert!(!is_incognito("../escape"));
+        let _ = fs::remove_dir_all(h.home());
+    }
+
+    #[test]
+    fn a_gated_marker_dir_answers_from_memory_and_follows_reported_changes() {
+        let h = home("gated");
+        let dir = records_dir().unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        crate::json_dir_cache::gate_dir(&dir);
+        assert!(crate::json_dir_cache::is_gated(&dir));
+        assert_eq!(record("a"), None);
+
+        // Our own write is visible at once: the writer reports it.
+        let cfg = register_new("a").unwrap();
+        assert_eq!(config_dir("a"), Some(cfg.clone()));
+
+        // A marker another process wrote stays unseen until the watcher
+        // reports it — the proof that lookups no longer touch the disk.
+        let other = Record {
+            session_id: "b".into(),
+            config_dir: "/tmp/b-cfg".into(),
+            created_at_ms: 1,
+            origin: None,
+        };
+        let path = dir.join("b.json");
+        fs::write(&path, serde_json::to_string(&other).unwrap()).unwrap();
+        assert_eq!(record("b"), None);
+        crate::json_dir_cache::note_changed(&path);
+        assert_eq!(record("b"), Some(other));
+
+        // Removal, likewise, once reported.
+        fs::remove_file(&path).unwrap();
+        crate::json_dir_cache::note_changed(&path);
+        assert_eq!(record("b"), None);
+        assert_eq!(config_dir("a"), Some(cfg));
+        assert_eq!(record("../escape"), None);
         let _ = fs::remove_dir_all(h.home());
     }
 
