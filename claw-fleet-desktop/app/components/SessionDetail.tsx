@@ -2059,6 +2059,7 @@ export function SessionDetail({
                       sessionId={task.tip.id}
                       profile={taskSum?.profile}
                       splitFrom={taskSum?.splitFrom}
+                      stageGoal={taskSum?.stageGoal}
                     />
                   )}
                   </div>

@@ -892,7 +892,7 @@ function ChainGoal({ chain }: { chain: HandoffChain }) {
   const revisions = (chain.goalHistory ?? []).filter((r) => r.from != null);
   return (
     <div className={styles.goalCard}>
-      <div className={styles.goalLabel}>{t("本链目标")}</div>
+      <div className={styles.goalLabel}>{t("阶段目标")}</div>
       <div className={styles.goalText}>{goal}</div>
       {revisions.map((r, i) => (
         <div className={styles.goalRevision} key={`${r.hop}-${i}`}>

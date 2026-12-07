@@ -201,6 +201,21 @@ export const MOCK_SESSIONS: SessionInfo[] = [
     contextPercent: 0.22,
     totalCostUsd: 1.45,
     handoff: { chainId: "chain-billing", hop: 3, chainLen: 3 },
+    // Task goal and the chain's stage goal: two lines in the detail sheet.
+    taskSummary: {
+      hopCount: 3,
+      subtaskCount: 0,
+      subtasksActive: 0,
+      startedAtMs: NOW - 6 * 60 * MIN,
+      lastActivityMs: NOW - 1 * MIN,
+      costUsd: 4.2,
+      profile: {
+        type: "dev",
+        goal: "按量计费在 usage_billing_v2 开关后上线，账单零漂移",
+        setBy: "agent",
+      },
+      stageGoal: "把计费读路径切到 usage_billing_v2 并稳定运行 24 小时",
+    },
     taskPlan: {
       done: 3,
       total: 6,
@@ -326,6 +341,16 @@ export const MOCK_SESSIONS: SessionInfo[] = [
     contextPercent: 0.41,
     totalCostUsd: 2.05,
     userMark: "done",
+    // A task with neither goal: the sheet shows the task-goal empty state and
+    // no stage line.
+    taskSummary: {
+      hopCount: 1,
+      subtaskCount: 0,
+      subtasksActive: 0,
+      startedAtMs: NOW - 5 * HOUR,
+      lastActivityMs: NOW - 4 * HOUR,
+      costUsd: 2.05,
+    },
   },
   // Quiet-alive: the process runs on while the transcript has gone silent.
   // `determine_status` ages a session down to `idle` 60s after its last

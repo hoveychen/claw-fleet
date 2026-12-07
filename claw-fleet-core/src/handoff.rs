@@ -676,6 +676,9 @@ fn list_chains_in(dir: &Path) -> Vec<HandoffChain> {
 #[serde(rename_all = "camelCase")]
 struct ChainMembers {
     chain_id: String,
+    /// The stage goal — a sentence, so it rides along without pulling in notes.
+    #[serde(default)]
+    goal: Option<String>,
     links: Vec<MemberLink>,
 }
 
@@ -716,6 +719,18 @@ pub fn chain_session_ids() -> Vec<Vec<String>> {
     list_members_in(&dir)
         .iter()
         .map(|(_, m)| m.session_ids())
+        .collect()
+}
+
+/// Chain id → stage goal, for every chain that has one. Read from the
+/// members-only cache, so no notes are loaded.
+pub fn chain_goal_index() -> std::collections::HashMap<String, String> {
+    let Some(dir) = chain_dir() else {
+        return Default::default();
+    };
+    list_members_in(&dir)
+        .into_iter()
+        .filter_map(|(_, m)| Some((m.chain_id, m.goal.filter(|g| !g.trim().is_empty())?)))
         .collect()
 }
 

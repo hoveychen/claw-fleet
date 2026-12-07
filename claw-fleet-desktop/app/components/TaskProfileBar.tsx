@@ -55,7 +55,9 @@ export function SplitFromLink({ splitFrom }: { splitFrom: SplitFromRef }) {
 }
 
 /**
- * The task page's type + goal line, with an inline editor for the boss.
+ * The task page's goal lines — the task goal (type chip, finish line, the
+ * boss's editor) and, below it, the relay chain's stage goal. The two are
+ * never merged: a task without a goal shows its empty state, not the stage.
  * Mirrors core `task_profile::set_by_boss`: replacing an existing goal needs a
  * reason, and the server refuses it without one — the form asks up front so
  * the refusal is rarely what the boss sees.
@@ -64,11 +66,14 @@ export function TaskProfileBar({
   sessionId,
   profile,
   splitFrom,
+  stageGoal,
 }: {
   sessionId: string;
   profile: TaskProfileBrief | null | undefined;
   /** The task this one was split off from (`fleet__task action=split`). */
   splitFrom?: SplitFromRef | null;
+  /** The relay chain's stage goal (`TaskSummary.stageGoal`). */
+  stageGoal?: string | null;
 }) {
   const { t } = useTranslation();
   // The last saved value shows at once; the next scan's summary catches up.
@@ -120,18 +125,33 @@ export function TaskProfileBar({
 
   if (!editing) {
     return (
-      <div className={styles.bar} data-testid="task-profile-bar">
-        <span className={styles.type_chip} data-type={saved?.type ?? "general"}>
-          {t(`task_profile.type.${saved?.type ?? "general"}`)}
-        </span>
-        <span className={saved?.goal ? styles.goal : styles.goal_empty} title={saved?.goal ?? undefined}>
-          {saved?.goal || t("task_profile.no_goal")}
-        </span>
-        {saved?.setBy === "boss" && <span className={styles.by_boss}>{t("task_profile.set_by_boss")}</span>}
-        <button type="button" className={styles.edit_btn} onClick={startEdit}>
-          {t("task_profile.edit")}
-        </button>
-        {splitFrom && <SplitFromLink splitFrom={splitFrom} />}
+      <div className={styles.lines} data-testid="task-profile-bar">
+        <div className={styles.bar}>
+          <span className={styles.type_chip} data-type={saved?.type ?? "general"}>
+            {t(`task_profile.type.${saved?.type ?? "general"}`)}
+          </span>
+          <span className={styles.line_label}>{t("task_profile.task_goal")}</span>
+          <span
+            className={saved?.goal ? styles.goal : styles.goal_empty}
+            title={saved?.goal ?? undefined}
+            data-testid="task-goal"
+          >
+            {saved?.goal || t("task_profile.no_goal")}
+          </span>
+          {saved?.setBy === "boss" && <span className={styles.by_boss}>{t("task_profile.set_by_boss")}</span>}
+          <button type="button" className={styles.edit_btn} onClick={startEdit}>
+            {t("task_profile.edit")}
+          </button>
+          {splitFrom && <SplitFromLink splitFrom={splitFrom} />}
+        </div>
+        {stageGoal && (
+          <div className={styles.stage_line} data-testid="stage-goal">
+            <span className={styles.line_label}>{t("task_profile.stage_goal")}</span>
+            <span className={styles.goal} title={stageGoal}>
+              {stageGoal}
+            </span>
+          </div>
+        )}
       </div>
     );
   }
@@ -156,7 +176,7 @@ export function TaskProfileBar({
         </div>
       </div>
       <label className={styles.field}>
-        <span className={styles.label}>{t("task_profile.goal_label")}</span>
+        <span className={styles.label}>{t("task_profile.task_goal")}</span>
         <textarea
           className={styles.input}
           rows={2}

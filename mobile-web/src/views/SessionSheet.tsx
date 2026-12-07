@@ -385,6 +385,7 @@ export function SessionSheet({
                 profile={session.taskSummary.profile}
                 client={client}
                 splitFrom={session.taskSummary.splitFrom}
+                stageGoal={session.taskSummary.stageGoal}
                 onOpenTask={
                   onOpenSessionId &&
                   ((taskId) => {

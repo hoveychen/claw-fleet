@@ -651,6 +651,17 @@ const BILLING_TASK_SUMMARY = {
   },
   // Split off the auth task when the boss's ask drifted to billing.
   splitFrom: { taskId: "sess-api-main", title: "Fix JWT token validation in auth middleware" },
+  // The chain's stage goal, shown under the task goal — never in its place.
+  stageGoal: "把计费读路径切到 usage_billing_v2 并稳定运行 24 小时",
+};
+
+// A relayed task that never wrote a task goal: the task page shows the empty
+// state on the task-goal line and the stage goal on its own line below.
+const PAYMENTS_TASK_SUMMARY = {
+  hopCount: 2, subtaskCount: 0, subtasksActive: 0,
+  startedAtMs: NOW - 4 * HOUR, lastActivityMs: NOW - 1 * MIN, costUsd: 2.1,
+  planId: "webhook-reconcile", currentStep: "**P2** — idempotency keys",
+  stageGoal: "Replayed Stripe events are idempotent: one ledger row per event id",
 };
 
 const RELEASE_TRAIN_SESSIONS: SessionInfo[] = [
@@ -772,7 +783,7 @@ const RELEASE_TRAIN_SESSIONS: SessionInfo[] = [
 
   // payments-gateway — 2-hop handoff chain
   mkSession({
-    id: "sess-pay-1", workspaceName: "payments-gateway", status: "idle",
+    id: "sess-pay-1", workspaceName: "payments-gateway", taskSummary: PAYMENTS_TASK_SUMMARY, status: "idle",
     aiTitle: "Reconcile Stripe webhooks with ledger — P1 dedupe",
     lastMessagePreview: "Dedupe index shipped. Relay note covers the retry storm gotcha.",
     handoff: { chainId: "chain-payments", hop: 1, chainLen: 2 },
@@ -780,7 +791,7 @@ const RELEASE_TRAIN_SESSIONS: SessionInfo[] = [
     lastActivityMs: NOW - 1.5 * HOUR, createdAtMs: NOW - 4 * HOUR,
   }),
   mkSession({
-    id: "sess-pay-2", workspaceName: "payments-gateway", status: "thinking", currentTool: "WebFetch",
+    id: "sess-pay-2", workspaceName: "payments-gateway", taskSummary: PAYMENTS_TASK_SUMMARY, status: "thinking", currentTool: "WebFetch",
     aiTitle: "Reconcile Stripe webhooks with ledger — P2 idempotency keys",
     lastMessagePreview: "Choosing idempotency key scheme for replayed events...",
     handoff: { chainId: "chain-payments", hop: 2, chainLen: 2 },

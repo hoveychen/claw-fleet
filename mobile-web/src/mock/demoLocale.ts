@@ -71,6 +71,8 @@ const EN: Record<string, string> = {
   "把计费读路径切到 usage_billing_v2 并稳定运行 24 小时":
     "Switch the billing read path to usage_billing_v2 and keep it stable for 24 hours",
   "把计费读路径切到 usage_billing_v2": "Switch the billing read path to usage_billing_v2",
+  "按量计费在 usage_billing_v2 开关后上线，账单零漂移":
+    "Usage-based billing live behind usage_billing_v2 with zero invoice drift",
   "老板追加了验收闸门：切换本身不算完成，要观察 24h 零 miss":
     "The owner added an acceptance gate: the switch alone isn't done; it needs 24h with zero misses",
   "接力:计量计费迁移 PRD(TASKS.md id=billing-migration)。P1 已把用量事件写入双写表并验通,你从 P2 起在 worktree 实现新读路径。\n## 背景\n旧读路径直接查 invoices 聚合,新路径改读 usage_events 物化视图,两者需在 usage_billing_v2 flag 后并存对账。\n## P2 要做\n- 新增 UsageReader 走物化视图\n- flag 关闭时仍回落旧聚合\n- 对账脚本比对两条路径日结差额,阈值 <0.01 元\n注意别动 invoices 写路径,那是 P5 的活。":
