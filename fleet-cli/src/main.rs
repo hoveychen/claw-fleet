@@ -1068,6 +1068,14 @@ pub(crate) enum JobCommands {
     Stop { id: String },
     /// Jobs started in this workspace (or below it).
     List,
+    /// Delete proc records that ended more than 7 days ago (running ones are
+    /// never touched). The desktop and `fleet serve` already do this in the
+    /// background; this runs one sweep now.
+    Prune {
+        /// Only report what would be deleted; delete nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// [internal] Exit 0 once the job has finished — the condition a `wake`
     /// watch polls.
     #[command(hide = true)]
