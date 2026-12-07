@@ -570,16 +570,17 @@ pub(crate) fn host_alive(pid: u32, start_time: Option<u64>) -> bool {
         && (start_time.is_none() || crate::session::process_start_time(pid) == start_time)
 }
 
-/// Returns true (and mutates `rec` to `exited`) when the record claims to be
-/// live but its host process is provably gone.
-fn heal_stale(dir: &Path, rec: &mut ProcRecord) -> bool {
+/// Whether `rec` claims to be live (not `exited`) but its host process is
+/// provably gone. Pure: [`heal_stale`] acts on it, the retention sweep only
+/// reads it.
+fn host_gone(rec: &ProcRecord) -> bool {
     // Lazy: almost every record on disk is long `Exited`, and probing a pid
     // for each of them on every list poll was measurable.
     let host_alive = || match (rec.host_pid, rec.host_start_time) {
         (Some(pid), start) => host_alive(pid, start),
         (None, _) => false,
     };
-    let stale = match rec.status {
+    match rec.status {
         ProcStatus::Exited => false,
         // A queued host reports its pid before it starts waiting, so a dead
         // one is as provable as a dead running one.
@@ -587,8 +588,13 @@ fn heal_stale(dir: &Path, rec: &mut ProcRecord) -> bool {
         ProcStatus::Starting => {
             !host_alive() && now_ms().saturating_sub(rec.started_ms) > STARTING_TIMEOUT_MS
         }
-    };
-    if !stale {
+    }
+}
+
+/// Returns true (and mutates `rec` to `exited`) when the record claims to be
+/// live but its host process is provably gone.
+fn heal_stale(dir: &Path, rec: &mut ProcRecord) -> bool {
+    if !host_gone(rec) {
         return false;
     }
     // Host died without recording the exit — the command group may still be
@@ -802,6 +808,193 @@ pub fn clear_finished_procs(workspace_path: Option<&str>) -> Result<u32, String>
         }
     }
     Ok(cleared)
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Retention — ended procs are deleted once they are older than RETENTION_MS
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// How long an ended proc's record and log outlive it (decided 2026-12-07).
+/// Without it the shared registry only grows — one `.json` + `.out` + `.err`
+/// per job ever run, 14.7k records / 421 MB on the machine that prompted
+/// this — and every proc-list reload pays for all of them.
+pub const RETENTION_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
+/// First sweep this long after startup, so it never competes with it.
+const PRUNE_FIRST_DELAY: std::time::Duration = std::time::Duration::from_secs(120);
+/// Then once per this interval for as long as the process lives.
+const PRUNE_EVERY: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
+
+/// The per-id files the sweep owns; anything else in the dir is left alone.
+const RECORD_EXTS: &[&str] = &["json", "json.tmp", "out", "err", "sock", "ctl"];
+
+/// What one retention sweep did — or, dry, would do.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct PruneReport {
+    /// Records kept: possibly live, ended within the window, or named by a
+    /// live watch.
+    pub kept: usize,
+    /// Records deleted because they ended before the window.
+    pub pruned: usize,
+    /// Ids with files but no readable record (a delete interrupted after the
+    /// `.json` went, a corrupt `.json`) whose newest file is past the window.
+    pub orphans_pruned: usize,
+    /// Size of the deleted files.
+    pub bytes: u64,
+}
+
+/// When `rec` ended, or `None` while it may still be live. "Ended" is the
+/// record's own state: `exited`, or claiming to be live while
+/// [`host_gone`] proves its host dead. The end time is the recorded
+/// `finished_ms`; a dead host recorded none, so the newest mtime of the
+/// proc's files stands in for it.
+fn ended_at_ms(rec: &ProcRecord, newest_file_ms: Option<u64>) -> Option<u64> {
+    if rec.status != ProcStatus::Exited && !host_gone(rec) {
+        return None;
+    }
+    rec.finished_ms.or(newest_file_ms)
+}
+
+/// Whether the sweep deletes `rec` at `now`.
+fn prune_due(rec: &ProcRecord, newest_file_ms: Option<u64>, now: u64, retention_ms: u64) -> bool {
+    ended_at_ms(rec, newest_file_ms).is_some_and(|end| now.saturating_sub(end) > retention_ms)
+}
+
+fn mtime_ms(meta: &fs::Metadata) -> Option<u64> {
+    let t = meta.modified().ok()?;
+    Some(t.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64)
+}
+
+/// Delete every proc in `dir` that ended more than `retention_ms` before
+/// `now`, all of its files together, skipping ids `protected` names. With
+/// `dry_run` nothing is deleted and the report says what would have been.
+///
+/// A record's `.json` goes first: the lister only sees `.json` files, so a
+/// sweep interrupted midway leaves at worst an orphan log — never a listed
+/// record whose log is gone — and the next sweep collects the orphan.
+pub fn prune_procs_in(
+    dir: &Path,
+    now: u64,
+    retention_ms: u64,
+    protected: &dyn Fn(&str) -> bool,
+    dry_run: bool,
+) -> PruneReport {
+    #[derive(Default)]
+    struct Files {
+        /// `(path, len, is the record's .json)`.
+        paths: Vec<(PathBuf, u64, bool)>,
+        newest_ms: Option<u64>,
+    }
+    let mut report = PruneReport::default();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return report;
+    };
+    let mut by_id: std::collections::BTreeMap<String, Files> = Default::default();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some((id, ext)) = name.to_str().and_then(|n| n.split_once('.')) else {
+            continue;
+        };
+        if id.is_empty() || !RECORD_EXTS.contains(&ext) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let files = by_id.entry(id.to_string()).or_default();
+        files.newest_ms = files.newest_ms.max(mtime_ms(&meta));
+        files.paths.push((entry.path(), meta.len(), ext == "json"));
+    }
+    for (id, mut files) in by_id {
+        let record = read_record(dir, &id).ok();
+        let due = !protected(&id)
+            && match &record {
+                Some(rec) => prune_due(rec, files.newest_ms, now, retention_ms),
+                None => files
+                    .newest_ms
+                    .is_some_and(|m| now.saturating_sub(m) > retention_ms),
+            };
+        if !due {
+            if record.is_some() {
+                report.kept += 1;
+            }
+            continue;
+        }
+        if record.is_some() {
+            report.pruned += 1;
+        } else {
+            report.orphans_pruned += 1;
+        }
+        // `.json` first; see the doc comment.
+        files.paths.sort_by_key(|(_, _, is_meta)| !is_meta);
+        for (path, len, _) in &files.paths {
+            if dry_run || fs::remove_file(path).is_ok() {
+                report.bytes += len;
+            }
+        }
+        if !dry_run {
+            // A store too deep for a socket beside it keeps it under /tmp.
+            let _ = fs::remove_file(sock_path(dir, &id));
+            crate::json_dir_cache::note_changed(&meta_path(dir, &id));
+        }
+    }
+    report
+}
+
+/// Ids a live watch still names — a `wake: true` job's watch polls
+/// `fleet job done <id>`, and deleting the record under it would turn that
+/// into "no such proc". Watches are short-lived, so this is nearly always
+/// empty; it is read once per sweep.
+fn watched_ids() -> impl Fn(&str) -> bool {
+    let cmds: Vec<String> = crate::watch::list()
+        .into_iter()
+        .flat_map(|w| [Some(w.until_cmd), w.capture_cmd, w.progress_cmd])
+        .flatten()
+        .collect();
+    move |id: &str| cmds.iter().any(|c| c.contains(id))
+}
+
+/// One sweep of the shared registry ([`procs_dir`]). Incognito sessions'
+/// private stores are not swept: they already go with their session.
+pub fn prune_procs(dry_run: bool) -> Option<PruneReport> {
+    let dir = procs_dir()?;
+    if !dir.is_dir() {
+        return None;
+    }
+    Some(prune_procs_in(&dir, now_ms(), RETENTION_MS, &watched_ids(), dry_run))
+}
+
+/// Start the retention sweep on its own thread: a first pass
+/// [`PRUNE_FIRST_DELAY`] after the call, then every [`PRUNE_EVERY`]. Never on
+/// a list/poll path. Once per process; the desktop and `fleet serve` call it
+/// at startup, and both running on one machine is harmless — a sweep only
+/// deletes what is already past the window, and a file another sweep beat it
+/// to is simply skipped.
+pub fn start_retention_sweeper() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("proc-retention".into())
+        .spawn(|| {
+            std::thread::sleep(PRUNE_FIRST_DELAY);
+            loop {
+                let started = std::time::Instant::now();
+                if let Some(r) = prune_procs(false) {
+                    crate::log_debug(&format!(
+                        "proc_runner: retention sweep kept {} pruned {} (+{} orphans, {} bytes) in {:?}",
+                        r.kept,
+                        r.pruned,
+                        r.orphans_pruned,
+                        r.bytes,
+                        started.elapsed()
+                    ));
+                }
+                std::thread::sleep(PRUNE_EVERY);
+            }
+        });
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1703,5 +1896,179 @@ mod tests {
         assert_ne!(next.version, 0);
         assert_eq!(next.procs.unwrap()[0].status, ProcStatus::Exited);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+
+    fn record(status: ProcStatus, started_ms: u64, finished_ms: Option<u64>) -> ProcRecord {
+        ProcRecord {
+            id: gen_id(),
+            workspace_path: "/tmp".into(),
+            command: "true".into(),
+            status,
+            child_pid: None,
+            host_pid: None,
+            host_start_time: None,
+            exit_code: None,
+            started_ms,
+            finished_ms,
+            cols: 80,
+            rows: 24,
+            queue: None,
+        }
+    }
+
+    /// A record whose host is this very test process: provably alive.
+    fn live(started_ms: u64) -> ProcRecord {
+        let pid = std::process::id();
+        ProcRecord {
+            host_pid: Some(pid),
+            host_start_time: crate::session::process_start_time(pid),
+            ..record(ProcStatus::Running, started_ms, None)
+        }
+    }
+
+    /// A record claiming to run under a host that does not exist.
+    fn dead_host(started_ms: u64) -> ProcRecord {
+        ProcRecord {
+            host_pid: Some(u32::MAX - 1),
+            ..record(ProcStatus::Running, started_ms, None)
+        }
+    }
+
+    #[test]
+    fn prune_predicate_keeps_live_and_recent_and_drops_old_ended() {
+        let now = now_ms();
+        let week = RETENTION_MS;
+        // Running for a month: never pruned, however old its files are.
+        let running = live(now - 30 * DAY_MS);
+        assert!(!prune_due(&running, Some(now - 30 * DAY_MS), now, week));
+        for status in [ProcStatus::Queued, ProcStatus::Starting] {
+            let r = ProcRecord { status, ..live(now - 30 * DAY_MS) };
+            assert!(!prune_due(&r, Some(now - 30 * DAY_MS), now, week), "{status:?}");
+        }
+        // A spawn whose host has not reported in yet is still inside its
+        // grace period: live.
+        let starting = record(ProcStatus::Starting, now, None);
+        assert!(!prune_due(&starting, Some(now - 30 * DAY_MS), now, week));
+
+        // Ended 6 days ago: kept. 8 days ago: pruned — by `finished_ms`, even
+        // though its files were touched just now.
+        let six = record(ProcStatus::Exited, now - 7 * DAY_MS, Some(now - 6 * DAY_MS));
+        assert!(!prune_due(&six, Some(now), now, week));
+        let eight = record(ProcStatus::Exited, now - 9 * DAY_MS, Some(now - 8 * DAY_MS));
+        assert!(prune_due(&eight, Some(now), now, week));
+
+        // Host died without writing an end: ended per the liveness check,
+        // aged by its newest file.
+        let dead = dead_host(now - 30 * DAY_MS);
+        assert!(prune_due(&dead, Some(now - 8 * DAY_MS), now, week));
+        assert!(!prune_due(&dead, Some(now - 6 * DAY_MS), now, week));
+        assert!(!prune_due(&dead, None, now, week), "no age known: keep");
+    }
+
+    fn put(dir: &Path, name: &str, bytes: &[u8], mtime_ms: u64) {
+        let path = dir.join(name);
+        fs::write(&path, bytes).unwrap();
+        let f = fs::File::options().write(true).open(&path).unwrap();
+        f.set_modified(UNIX_EPOCH + std::time::Duration::from_millis(mtime_ms))
+            .unwrap();
+    }
+
+    fn put_record(dir: &Path, rec: &ProcRecord, mtime_ms: u64) {
+        let json = serde_json::to_string(rec).unwrap();
+        put(dir, &format!("{}.json", rec.id), json.as_bytes(), mtime_ms);
+        put(dir, &format!("{}.out", rec.id), b"output", mtime_ms);
+        put(dir, &format!("{}.err", rec.id), b"", mtime_ms);
+    }
+
+    #[test]
+    fn prune_sweep_deletes_old_ended_records_whole_and_nothing_else() {
+        let dir = temp_dir("prune");
+        let now = now_ms();
+        let old = now - 8 * DAY_MS;
+
+        let running = live(now - 30 * DAY_MS);
+        put_record(&dir, &running, old);
+        let recent = record(ProcStatus::Exited, now - 7 * DAY_MS, Some(now - 6 * DAY_MS));
+        put_record(&dir, &recent, now - 6 * DAY_MS);
+        let ended = record(ProcStatus::Exited, now - 9 * DAY_MS, Some(old));
+        put_record(&dir, &ended, now); // fresh files: the recorded end decides
+        put(&dir, &format!("{}.ctl", ended.id), b"", now);
+        let dead = dead_host(now - 30 * DAY_MS);
+        put_record(&dir, &dead, old);
+        let dead_recent = dead_host(now - 30 * DAY_MS);
+        put_record(&dir, &dead_recent, now - DAY_MS);
+        let watched = record(ProcStatus::Exited, now - 9 * DAY_MS, Some(old));
+        put_record(&dir, &watched, old);
+        // A delete that died after its `.json`, and a write mid-rename.
+        put(&dir, "porphan.out", b"leftover", old);
+        put(&dir, "pfresh.json.tmp", b"{", now);
+        // Not ours: never touched, however old.
+        put(&dir, "README.md", b"keep me", old);
+        put(&dir, "notes", b"keep me", old);
+
+        let protected = |id: &str| id == watched.id;
+        let dry = prune_procs_in(&dir, now, RETENTION_MS, &protected, true);
+        assert_eq!((dry.kept, dry.pruned, dry.orphans_pruned), (4, 2, 1));
+        assert!(dry.bytes > 0);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 23, "a dry run deletes nothing");
+
+        let wet = prune_procs_in(&dir, now, RETENTION_MS, &protected, false);
+        assert_eq!(wet, dry, "the sweep does what its dry run reported");
+        for gone in [&ended, &dead] {
+            for ext in ["json", "out", "err", "ctl"] {
+                assert!(!dir.join(format!("{}.{ext}", gone.id)).exists(), "{}.{ext}", gone.id);
+            }
+        }
+        assert!(!dir.join("porphan.out").exists());
+        for kept in ["pfresh.json.tmp", "README.md", "notes"] {
+            assert!(dir.join(kept).exists(), "{kept}");
+        }
+        let mut listed: Vec<String> = list_procs_in(&dir).into_iter().map(|r| r.id).collect();
+        listed.sort();
+        let mut want = vec![running.id, recent.id, dead_recent.id, watched.id.clone()];
+        want.sort();
+        assert_eq!(listed, want);
+        for id in &want {
+            assert!(dir.join(format!("{id}.out")).exists(), "kept record lost its log");
+        }
+
+        // Nothing left to do on a second pass.
+        let again = prune_procs_in(&dir, now, RETENTION_MS, &protected, false);
+        assert_eq!((again.kept, again.pruned, again.orphans_pruned), (4, 0, 0));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Not a test: run the sweep against a COPY of a real registry.
+    ///
+    /// ```text
+    /// FLEET_PRUNE_DIR=/path/to/copy cargo test -p claw-fleet-core --lib \
+    ///   proc_runner::tests::prune_report_for_dir -- --ignored --nocapture
+    /// ```
+    ///
+    /// Dry unless `FLEET_PRUNE_APPLY=1`; refuses the live [`procs_dir`].
+    #[test]
+    #[ignore]
+    fn prune_report_for_dir() {
+        let Ok(dir) = std::env::var("FLEET_PRUNE_DIR") else {
+            return;
+        };
+        let dir = PathBuf::from(dir).canonicalize().unwrap();
+        let live = procs_dir().and_then(|d| d.canonicalize().ok());
+        assert_ne!(Some(&dir), live.as_ref(), "point this at a copy, not the live registry");
+        let apply = std::env::var("FLEET_PRUNE_APPLY").as_deref() == Ok("1");
+        let started = std::time::Instant::now();
+        let r = prune_procs_in(&dir, now_ms(), RETENTION_MS, &watched_ids(), !apply);
+        println!(
+            "{} {}: kept {} pruned {} orphans {} bytes {} in {:?}",
+            if apply { "APPLIED" } else { "DRY" },
+            dir.display(),
+            r.kept,
+            r.pruned,
+            r.orphans_pruned,
+            r.bytes,
+            started.elapsed()
+        );
     }
 }

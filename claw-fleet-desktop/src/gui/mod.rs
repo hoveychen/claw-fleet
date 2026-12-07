@@ -1514,6 +1514,10 @@ pub fn run() {
             claw_fleet_core::codex_source::start_codex_background_sampler(
                 std::time::Duration::from_secs(600),
             );
+            // Delete job/proc records that ended more than a week ago — the
+            // registry otherwise grows forever. Its own thread, first pass a
+            // couple of minutes in.
+            claw_fleet_core::proc_runner::start_retention_sweeper();
 
             // Truncate the hook events file if it has grown too large.
             crate::hooks::maybe_truncate_events_file();
