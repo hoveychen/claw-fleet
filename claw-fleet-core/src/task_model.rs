@@ -64,6 +64,41 @@ impl TaskGraph {
         Self::new(crate::handoff::chain_session_ids(), spawn_edges(crate::launch_spec::registry()))
     }
 
+    /// [`load`](Self::load), reused for as long as neither input dir has
+    /// changed. Cloning the launch-note registry and building the graph cost
+    /// ~10ms at 1,500 notes (`examples/session_round_bench.rs --probe-enrich`)
+    /// — and every incremental round paid it to stamp a single touched row.
+    /// Reuse needs both dirs gated (`json_dir_cache::gate_dir`), which only a
+    /// process watching `~/.fleet` does; any other process loads every time.
+    pub fn load_shared() -> std::sync::Arc<TaskGraph> {
+        use std::sync::{Arc, Mutex};
+        type Key = (std::path::PathBuf, u64, std::path::PathBuf, u64);
+        static CACHE: Mutex<Option<(Key, Arc<TaskGraph>)>> = Mutex::new(None);
+        let key = || -> Option<Key> {
+            let notes = crate::launch_spec::spec_dir()?;
+            let chains = crate::handoff::chain_dir()?;
+            let gn = crate::json_dir_cache::listing_generation(&notes)?;
+            let gc = crate::json_dir_cache::listing_generation(&chains)?;
+            Some((notes, gn, chains, gc))
+        };
+        if let Some(k) = key() {
+            let cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((ck, graph)) = cache.as_ref() {
+                if *ck == k {
+                    return graph.clone();
+                }
+            }
+        }
+        let graph = Arc::new(Self::load());
+        // Keyed by the generations seen *after* the load: a change that landed
+        // during it leaves a dir dirty, `key` answers `None`, and nothing is
+        // cached on a listing that may already be stale.
+        if let Some(k) = key() {
+            *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((k, graph.clone()));
+        }
+        graph
+    }
+
     /// Every spawn edge as `(child, spawner)`, so a caller that already loaded
     /// the graph does not read the launch-note registry a second time.
     pub fn spawn_edges(&self) -> impl Iterator<Item = (String, String)> + '_ {
@@ -613,7 +648,7 @@ pub fn reopen_tasks(session_ids: &[String]) -> usize {
 /// (Claude Code's in-process `Task` agents) are not part of the model and are
 /// left unset.
 pub fn enrich_sessions(sessions: &mut [SessionInfo]) {
-    let graph = TaskGraph::load();
+    let graph = TaskGraph::load_shared();
     stamp(&graph, sessions);
 }
 

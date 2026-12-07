@@ -160,21 +160,32 @@ pub fn commit_round(
 
     // ── Upserts, keyed on the transcript path ───────────────────────────────
     if !upserts.is_empty() {
-        let mut pos: HashMap<String, usize> = list
-            .iter()
-            .enumerate()
-            .map(|(i, s)| (s.jsonl_path.clone(), i))
-            .collect();
-        for info in upserts {
+        // Where each upsert lands, looked up through a map that borrows the
+        // paths: cloning every row's path for the map was most of what this
+        // step cost on a 1,500-row list.
+        let slots: Vec<Option<usize>> = {
+            let pos: HashMap<&str, usize> = list
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (s.jsonl_path.as_str(), i))
+                .collect();
+            upserts
+                .iter()
+                .map(|u| pos.get(u.jsonl_path.as_str()).copied())
+                .collect()
+        };
+        // A path seen twice in one input (two sources reporting it) lands once.
+        let mut appended: HashMap<String, usize> = HashMap::new();
+        for (info, slot) in upserts.into_iter().zip(slots) {
             families.insert(info.parent_session_id.clone().unwrap_or_else(|| info.id.clone()));
             change.touched.insert(info.id.clone());
-            match pos.get(&info.jsonl_path) {
-                Some(&i) => {
+            match slot.or_else(|| appended.get(&info.jsonl_path).copied()) {
+                Some(i) => {
                     note_old(&list[i], &mut families, &mut tops);
                     list[i] = info;
                 }
                 None => {
-                    pos.insert(info.jsonl_path.clone(), list.len());
+                    appended.insert(info.jsonl_path.clone(), list.len());
                     list.push(info);
                 }
             }

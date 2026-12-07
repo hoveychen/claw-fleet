@@ -18,7 +18,9 @@
 //! Run (release, one size per process — the caches are process-global):
 //!   cargo run --release -p claw-fleet-core --example session_round_bench -- --sessions 1500
 //! Options: `--rounds N` (default 15), `--hot-mb M` size of the changed
-//! transcript (default 3), `--mobile` also time the phone snapshot slimming.
+//! transcript (default 3), `--mobile` also time the phone snapshot slimming,
+//! `--skip-legacy` run only the incremental rounds, `--probe-enrich` time each
+//! sub-step of an incremental commit on its own (one touched row).
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
@@ -63,6 +65,8 @@ struct Args {
     rounds: usize,
     hot_mb: usize,
     mobile: bool,
+    skip_legacy: bool,
+    probe_enrich: bool,
 }
 
 fn parse_args() -> Args {
@@ -71,6 +75,8 @@ fn parse_args() -> Args {
         rounds: 15,
         hot_mb: 3,
         mobile: false,
+        skip_legacy: false,
+        probe_enrich: false,
     };
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -90,6 +96,8 @@ fn parse_args() -> Args {
                 i += 1;
             }
             "--mobile" => a.mobile = true,
+            "--skip-legacy" => a.skip_legacy = true,
+            "--probe-enrich" => a.probe_enrich = true,
             other => panic!("unknown argument {other}"),
         }
         i += 1;
@@ -494,6 +502,77 @@ impl Incremental {
     }
 }
 
+/// Median CPU of `f` over `n` calls, in ms.
+fn probe(n: usize, mut f: impl FnMut()) -> f64 {
+    let mut v: Vec<Duration> = (0..n)
+        .map(|_| {
+            let t = cpu_now();
+            f();
+            cpu_now() - t
+        })
+        .collect();
+    v.sort();
+    v[v.len() / 2].as_secs_f64() * 1000.0
+}
+
+/// Each sub-step of `session_pipeline::commit_round`, timed alone against the
+/// full list with one touched row: which of them still scale with the list.
+fn probe_enrich(list: &[SessionInfo], hot_id: &str) {
+    let n = 40;
+    let one = || -> Vec<SessionInfo> { list.iter().filter(|s| s.id == hot_id).cloned().collect() };
+    type Enr = fn(&mut [SessionInfo]);
+    let enrichers: [(&str, Enr); 10] = [
+        ("incognito", claw_fleet_core::incognito::enrich_sessions),
+        ("handoff", claw_fleet_core::handoff::enrich_sessions),
+        ("task_model", claw_fleet_core::task_model::enrich_sessions),
+        ("watch", claw_fleet_core::watch::enrich_sessions),
+        ("session_mark", claw_fleet_core::session_mark::enrich_sessions),
+        ("task_outcome", claw_fleet_core::task_outcome::enrich_sessions),
+        ("session_title", claw_fleet_core::session_title::enrich_sessions),
+        ("pending_message", claw_fleet_core::pending_message::enrich_sessions),
+        ("remote_disconnect", claw_fleet_core::remote_disconnect::enrich_sessions),
+        ("mirror_guard", claw_fleet_core::mirror_guard::enrich_sessions),
+    ];
+    println!("\nPROBE: commit_round sub-steps, {} rows, 1 touched (median CPU ms)", list.len());
+    for (name, f) in enrichers {
+        let ms = probe(n, || {
+            let mut rows = one();
+            f(&mut rows);
+        });
+        println!("  enrich {name:<20} {ms:>8.3}");
+    }
+    let hot = list.iter().find(|s| s.id == hot_id).unwrap();
+    let tops: HashSet<String> = hot
+        .task_id
+        .iter()
+        .map(|t| hot.parent_task_id.clone().unwrap_or_else(|| t.clone()))
+        .collect();
+    let mut copy = list.to_vec();
+    let ms = probe(n, || {
+        claw_fleet_core::task_model::enrich_summaries_for(&mut copy, &tops);
+    });
+    println!("  enrich_summaries_for ({} tops) {ms:>8.3}", tops.len());
+    let ms = probe(n, || session::sort_sessions(&mut copy));
+    println!("  sort_sessions                {ms:>8.3}");
+    let ms = probe(n, || {
+        let pos: HashMap<String, usize> =
+            copy.iter().enumerate().map(|(i, s)| (s.jsonl_path.clone(), i)).collect();
+        std::hint::black_box(pos);
+    });
+    println!("  path->index map              {ms:>8.3}");
+    let ms = probe(n, || {
+        let fam: Vec<SessionInfo> = copy.iter().filter(|s| s.id == hot_id).cloned().collect();
+        let mut fam = fam;
+        session::promote_delegating_parents(&mut fam);
+        session::aggregate_subagent_rollup(&mut fam);
+    });
+    println!("  family rollup                {ms:>8.3}");
+    let ms = probe(n, || {
+        let _ = session_pipeline::commit_round(&mut copy, Default::default(), &HashMap::new(), now_ms());
+    });
+    println!("  commit_round (empty input)   {ms:>8.3}");
+}
+
 fn main() {
     let args = parse_args();
     let root = tempfile::tempdir().unwrap();
@@ -531,13 +610,16 @@ fn main() {
         ar_se: Default::default(),
     };
     let mut steps = Steps::default();
-    for _ in 0..(warmup + args.rounds) {
+    let legacy_rounds = if args.skip_legacy { 0 } else { warmup + args.rounds };
+    for _ in 0..legacy_rounds {
         synth.touch();
         std::thread::sleep(Duration::from_millis(5));
         legacy.round(&synth.claude_dir, &mut steps, args.mobile);
     }
-    let rows = legacy.store.lock().unwrap().len();
-    steps.report(&format!("LEGACY round, {rows} rows"), warmup);
+    if !args.skip_legacy {
+        let rows = legacy.store.lock().unwrap().len();
+        steps.report(&format!("LEGACY round, {rows} rows"), warmup);
+    }
     let legacy_snapshot = legacy.store.lock().unwrap().clone();
     drop(legacy);
 
@@ -563,6 +645,10 @@ fn main() {
     }
     let rows = inc.store.lock().unwrap().len();
     steps.report(&format!("INCREMENTAL round, {rows} rows"), warmup);
+    if args.probe_enrich {
+        let list = inc.store.lock().unwrap().clone();
+        probe_enrich(&list, &synth.hot_id);
+    }
 
     // The incremental list must be the list a full round would build now.
     let mut full = session::scan_claude_sessions(&synth.claude_dir, &inc.cache);
