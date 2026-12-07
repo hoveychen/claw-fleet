@@ -1256,7 +1256,15 @@ struct UsageBreakdownCache {
     /// Set whenever a fold or eviction changed `entries`, so the public entry
     /// points persist to disk only when there is something new to write.
     dirty: bool,
+    /// When each cached session was first seen missing from the live list.
+    /// In memory only: a restart starts every grace period over, which only
+    /// delays an eviction.
+    missing_since: std::collections::HashMap<String, std::time::Instant>,
 }
+
+/// How long a session must stay out of the live list before its projection
+/// is evicted — see [`UsageBreakdownCache::retain_sessions_at`].
+const EVICT_GRACE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 impl UsageBreakdownCache {
     fn fingerprint(s: &SessionInfo) -> Fingerprint {
@@ -1320,12 +1328,43 @@ impl UsageBreakdownCache {
         );
     }
 
-    /// Drop cached entries for sessions no longer live, bounding the map to the
-    /// current session set (sessions get pruned off disk over time).
+    /// Drop cached entries for sessions that have stayed out of the live list
+    /// for [`EVICT_GRACE`], bounding the map to the current session set
+    /// (sessions get pruned off disk over time).
     fn retain_sessions(&mut self, live_ids: &std::collections::HashSet<&str>) {
+        self.retain_sessions_at(live_ids, std::time::Instant::now());
+    }
+
+    /// [`Self::retain_sessions`] with the clock injected, for tests.
+    ///
+    /// **Not** "drop whatever this list lacks". A list can lack a session only
+    /// because its source failed this round: a dsh `session/list` that errors
+    /// makes the dsh source report zero rows, and the desktop commits that
+    /// round as-is until the next poll. Measured 2026-12-07: a roster error at
+    /// 19:04:46 left the list at 1358 rows instead of 1463 for 18s, a
+    /// `today_usage` call in that window evicted all 105 dsh entries, and the
+    /// round that brought them back re-folded every one of them — a full
+    /// history walk plus a cost-cache parse each, ~19% of the desktop's busy
+    /// samples on the profile taken at 19:06. A session that is really gone
+    /// stays gone, so waiting a few minutes before forgetting it costs nothing.
+    fn retain_sessions_at(
+        &mut self,
+        live_ids: &std::collections::HashSet<&str>,
+        now: std::time::Instant,
+    ) {
+        self.missing_since.retain(|id, _| !live_ids.contains(id.as_str()));
         let before = self.entries.len();
-        self.entries.retain(|id, _| live_ids.contains(id.as_str()));
+        let missing_since = &mut self.missing_since;
+        self.entries.retain(|id, _| {
+            if live_ids.contains(id.as_str()) {
+                return true;
+            }
+            let since = *missing_since.entry(id.clone()).or_insert(now);
+            now.saturating_duration_since(since) < EVICT_GRACE
+        });
         if self.entries.len() != before {
+            let entries = &self.entries;
+            self.missing_since.retain(|id, _| entries.contains_key(id));
             self.dirty = true;
         }
     }
@@ -1487,6 +1526,7 @@ impl UsageBreakdownCache {
         Self {
             entries,
             dirty: false,
+            missing_since: Default::default(),
         }
     }
 
@@ -2708,6 +2748,46 @@ mod breakdown_tests {
         );
         assert_eq!(lines[0].source, "dsh");
         assert!((lines[0].cost_usd - 0.42).abs() < 1e-9);
+    }
+
+    /// A source that reports zero rows for one round (a dsh `session/list`
+    /// error) must not cost a re-fold of every one of its sessions when the
+    /// rows come back: the projections survive a short absence.
+    #[test]
+    fn a_brief_absence_from_the_list_keeps_the_projection() {
+        let session = today_session_with_jsonl("dsh-blip", "dsh", "{}", false);
+        let mut cache = UsageBreakdownCache::default();
+        cache.seed(&session, SessionCells::new());
+        let t0 = std::time::Instant::now();
+
+        // The round with the source missing.
+        cache.retain_sessions_at(&std::collections::HashSet::new(), t0);
+        assert!(cache.entries.contains_key(&session.id), "kept through the blip");
+
+        // It comes back; a later absence starts a fresh grace period.
+        let live: std::collections::HashSet<&str> = [session.id.as_str()].into();
+        cache.retain_sessions_at(&live, t0 + EVICT_GRACE);
+        cache.retain_sessions_at(&std::collections::HashSet::new(), t0 + EVICT_GRACE * 2);
+        assert!(
+            cache.entries.contains_key(&session.id),
+            "a reappearance resets the clock"
+        );
+    }
+
+    #[test]
+    fn a_session_gone_past_the_grace_period_is_evicted() {
+        let session = today_session_with_jsonl("dsh-gone", "dsh", "{}", false);
+        let mut cache = UsageBreakdownCache::default();
+        cache.seed(&session, SessionCells::new());
+        cache.dirty = false;
+        let t0 = std::time::Instant::now();
+        let none = std::collections::HashSet::new();
+
+        cache.retain_sessions_at(&none, t0);
+        cache.retain_sessions_at(&none, t0 + EVICT_GRACE);
+        assert!(!cache.entries.contains_key(&session.id));
+        assert!(cache.missing_since.is_empty(), "no bookkeeping left behind");
+        assert!(cache.dirty, "an eviction must reach the persisted file");
     }
 }
 

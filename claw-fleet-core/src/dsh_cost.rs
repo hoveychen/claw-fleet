@@ -923,14 +923,56 @@ pub struct SessionSpend {
     pub priced_at_output_tokens: u64,
 }
 
-fn load_cache() -> CostCache {
+/// What identifies one on-disk version of the cost cache: its path (tests point
+/// `FLEET_HOME` at scratch dirs), modification time and length.
+type CacheStamp = (PathBuf, std::time::SystemTime, u64);
+
+/// Process-local memo of the parsed cost cache, keyed on [`CacheStamp`].
+///
+/// The usage warmer re-prices a dsh session every time its token counters move,
+/// and each pricing used to deserialize the whole file — 1.2 MB of receipts and
+/// frozen prices on a busy box, ~9% of the desktop's busy samples on 2026-12-07
+/// while the file itself had not been written for ten days. A pricing that finds
+/// every call already frozen writes nothing, so the file is almost always the
+/// same version the previous pricing read.
+///
+/// [`store_cache`] clears the memo after its own write; a write by another Fleet
+/// process is caught by the stamp (an atomic rename gives a new mtime).
+static CACHE_MEMO: std::sync::Mutex<Option<(CacheStamp, std::sync::Arc<CostCache>)>> =
+    std::sync::Mutex::new(None);
+
+fn cache_stamp(path: &std::path::Path) -> Option<CacheStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((path.to_path_buf(), meta.modified().ok()?, meta.len()))
+}
+
+fn load_cache() -> std::sync::Arc<CostCache> {
     let Some(path) = cache_path() else {
-        return CostCache::default();
+        return Default::default();
     };
-    match crate::atomic_json::load_preserving(&path) {
+    let stamp = cache_stamp(&path);
+    let mut memo = CACHE_MEMO
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let (Some(stamp), Some((seen, cache))) = (&stamp, memo.as_ref()) {
+        if seen == stamp {
+            return cache.clone();
+        }
+    }
+    let cache = std::sync::Arc::new(match crate::atomic_json::load_preserving(&path) {
         crate::atomic_json::JsonLoad::Loaded(c) => c,
         _ => CostCache::default(),
-    }
+    });
+    // Only a version we could stamp is memoised: an absent file has nothing to
+    // compare against next time, and re-checking it costs one failed stat.
+    *memo = stamp.map(|s| (s, cache.clone()));
+    cache
+}
+
+fn forget_cache_memo() {
+    *CACHE_MEMO
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 }
 
 /// Merge both kinds of fresh entry into the on-disk cache under the
@@ -972,6 +1014,10 @@ fn store_cache(
                 crate::log_debug(&format!("dsh cost cache: write: {e}"));
             }
         }
+        // Belt and braces next to the stamp: a rewrite inside the mtime
+        // granularity that happens to keep the length would otherwise be
+        // invisible to this process.
+        forget_cache_memo();
     });
 }
 
@@ -1216,7 +1262,7 @@ pub fn all_session_spend() -> BTreeMap<String, SessionSpend> {
             return map.clone();
         }
     }
-    let map = load_cache().sessions;
+    let map = load_cache().sessions.clone();
     if let Some(mtime) = mtime {
         *memo = Some((mtime, map.clone()));
     }
@@ -2113,6 +2159,68 @@ mod tests {
         assert_eq!(cost.total_usd, None);
         assert_eq!(cost.unpriced_calls, 1);
         assert!(fresh.is_empty(), "only successful lookups are cached");
+    }
+
+    // --- cost cache memo, against a temp FLEET_HOME ---
+
+    fn with_temp_fleet_home<T>(f: impl FnOnce(&PathBuf) -> T) -> T {
+        let _guard = crate::session::fleet_home_lock();
+        let base =
+            std::env::temp_dir().join(format!("fleet-dsh-cost-memo-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join(".fleet")).unwrap();
+        let prev = std::env::var_os("FLEET_HOME");
+        std::env::set_var("FLEET_HOME", &base);
+        forget_cache_memo();
+        let out = f(&base.join(".fleet").join(CACHE_FILE));
+        match prev {
+            Some(v) => std::env::set_var("FLEET_HOME", v),
+            None => std::env::remove_var("FLEET_HOME"),
+        }
+        forget_cache_memo();
+        let _ = std::fs::remove_dir_all(&base);
+        out
+    }
+
+    #[test]
+    fn unchanged_cost_cache_is_parsed_once() {
+        with_temp_fleet_home(|path| {
+            std::fs::write(path, r#"{"costs":{"gen-1":0.5}}"#).unwrap();
+            let a = load_cache();
+            let b = load_cache();
+            assert_eq!(a.costs.get("gen-1"), Some(&0.5));
+            assert!(
+                std::sync::Arc::ptr_eq(&a, &b),
+                "a second load of an unchanged file must reuse the first parse"
+            );
+        });
+    }
+
+    #[test]
+    fn own_write_is_seen_by_the_next_load() {
+        with_temp_fleet_home(|path| {
+            std::fs::write(path, r#"{"costs":{"gen-1":0.5}}"#).unwrap();
+            let _ = load_cache();
+            let fresh = BTreeMap::from([("gen-2".to_string(), 0.25)]);
+            store_cache(&fresh, &BTreeMap::new(), None);
+            let after = load_cache();
+            assert_eq!(after.costs.get("gen-1"), Some(&0.5));
+            assert_eq!(after.costs.get("gen-2"), Some(&0.25));
+        });
+    }
+
+    #[test]
+    fn another_process_rewrite_is_seen_by_the_next_load() {
+        with_temp_fleet_home(|path| {
+            std::fs::write(path, r#"{"costs":{"gen-1":0.5}}"#).unwrap();
+            let _ = load_cache();
+            // A different length, so the stamp moves even if the mtime lands
+            // in the same tick as the first write.
+            std::fs::write(path, r#"{"costs":{"gen-1":0.5,"gen-3":1.0}}"#).unwrap();
+            assert_eq!(load_cache().costs.get("gen-3"), Some(&1.0));
+            std::fs::remove_file(path).unwrap();
+            assert!(load_cache().costs.is_empty(), "a deleted file reads as empty");
+        });
     }
 
     // --- key resolution, against a temp DSH_HOME ---
