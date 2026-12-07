@@ -1089,6 +1089,15 @@ fn read_appended_lines(path: &Path, offset: u64) -> std::io::Result<(String, u64
     Ok((text, resume))
 }
 
+/// The typed text of one transcript line, when it is a real user prompt with
+/// text (the same filter [`sync_user_prompts_from_jsonl`] applies). Used by
+/// [`crate::task_origin`] to quote the message that opened a task.
+pub(crate) fn user_prompt_text(line: &str) -> Option<String> {
+    parse_user_prompt_line(line, "")
+        .map(|r| r.text)
+        .filter(|t| !t.trim().is_empty())
+}
+
 /// Parse a single jsonl line into a `UserPromptRecord`, applying the filter
 /// rules. Returns `None` for lines that do not represent user-typed input.
 fn parse_user_prompt_line(line: &str, session_id: &str) -> Option<UserPromptRecord> {

@@ -13,10 +13,12 @@
 //!   most of those labels were guesses) reads as `general` — see
 //!   [`TaskProfile::type_set_by`]. A missing profile, or an unknown type string
 //!   written by a newer build, also reads as `general`.
-//! - `goal` — one sentence of "the work is done when …". Changing a goal that
-//!   is already set requires a reason, the same rule
-//!   [`crate::handoff`] applies to a relay chain's goal; every change is kept in
-//!   `goal_history`.
+//! - `goal` — one sentence of "the work is done when …", written when the boss
+//!   presses 开工 on a kickoff card (the card carries it) or by the main
+//!   conversation with `fleet__task set`. Changing a goal that is already set
+//!   requires a reason; every change is kept in `goal_history`. A relay's
+//!   `--goal` never writes it: that is the goal of one stage, kept on the
+//!   relay chain (see [`FinishLine`]).
 //!
 //! Only the task's main conversation defines the task. A sub-task session
 //! resolves to the profile of the task it belongs to (read-only for it).
@@ -258,7 +260,7 @@ fn set_in(
             ..Default::default()
         });
         if let Some(g) = goal {
-            crate::handoff::check_goal_change(p.goal.as_deref(), g, reason)?;
+            check_goal_change(p.goal.as_deref(), g, reason)?;
             if p.goal.as_deref() != Some(g) {
                 p.goal_history.push(GoalChange {
                     from: p.goal.clone(),
@@ -326,54 +328,87 @@ pub fn set_for_session(
     set(&task_id, task_type, goal, goal_reason, by)
 }
 
-/// The profile goal that governs `session_id`'s own conversation line, when
-/// it is a main-line hop. A sub-task line is judged by its own relay chain's
-/// goal, never by the parent task's profile — that goal is the boss's finish
-/// line for the whole task, not the sub-task's.
-pub fn main_line_goal(session_id: &str) -> Option<String> {
-    let place = place_of(session_id);
-    if place.parent_task_id.is_some() {
-        return None;
+/// What a conversation line is judged against when it claims to be done, and
+/// what the drift check holds its recent work up to.
+///
+/// A relay hop's `--goal` is deliberately **not** one of these: it is the goal
+/// of the stage that hop is handing on (stored on the chain only), and a stage
+/// is a step toward the task, never the task itself. On 2026-12-06 a first
+/// hop's stage goal was mirrored into a goal-less task's profile and became
+/// the finish line for three more hops; this type is what replaced that path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FinishLine {
+    /// The task's written goal (`fleet__task set`, or the kickoff card).
+    Goal(String),
+    /// No goal written yet: the message that opened the line — the boss's
+    /// first words for a task, the parent's brief for a sub-task — clipped
+    /// (see [`crate::task_origin`]).
+    OpeningWords(String),
+}
+
+impl FinishLine {
+    pub fn text(&self) -> &str {
+        match self {
+            Self::Goal(t) | Self::OpeningWords(t) => t,
+        }
     }
-    read(&place.task_id)?.goal
 }
 
-/// The goal a relay chain is judged against: the task profile's goal when the
-/// chain is a task's main line and has one, else the chain's own recorded goal
-/// (chains from before task profiles existed, and sub-task chains).
-pub fn effective_chain_goal(session_id: &str, chain_goal: Option<&str>) -> Option<String> {
-    pick_goal(main_line_goal(session_id), chain_goal)
+/// [`FinishLine`] from its two sources: a main line's written task goal wins;
+/// failing that (and always for a sub-task line, which has no profile of its
+/// own) the opening words, read only when needed.
+pub fn pick_finish_line(
+    task_goal: Option<String>,
+    opening_words: impl FnOnce() -> Option<String>,
+) -> Option<FinishLine> {
+    match task_goal.filter(|g| !g.trim().is_empty()) {
+        Some(g) => Some(FinishLine::Goal(g)),
+        None => opening_words()
+            .filter(|w| !w.trim().is_empty())
+            .map(FinishLine::OpeningWords),
+    }
 }
 
-fn pick_goal(profile_goal: Option<String>, chain_goal: Option<&str>) -> Option<String> {
-    profile_goal
-        .filter(|g| !g.trim().is_empty())
-        .or_else(|| chain_goal.map(str::to_string))
+/// The finish line of `session_id`'s own conversation line. A main-line hop
+/// is judged by its task's goal; a sub-task line by the brief that opened it,
+/// never by the parent task's goal (that is the boss's finish line for the
+/// whole task, not the sub-task's).
+pub fn finish_line_for_session(session_id: &str) -> Option<FinishLine> {
+    let place = place_of(session_id);
+    let task_goal = place
+        .parent_task_id
+        .is_none()
+        .then(|| read(&place.task_id).and_then(|p| p.goal))
+        .flatten();
+    pick_finish_line(task_goal, || crate::task_origin::first_user_words(&place.task_id))
 }
 
-/// Mirror a relay's `--goal` into the task profile. Only main-line hops write
-/// it; a sub-task's chain goal stays on its chain. `check_only` validates the
-/// change against the profile's current goal without writing — the handoff
-/// path checks before it registers and writes only once registration succeeded.
-pub fn sync_handoff_goal(
-    session_id: &str,
+/// Refuse a task-goal change that arrives without a reason.
+///
+/// `current` is the goal the task profile already carries. Setting one for the
+/// first time needs no reason (nothing is being revised) and neither does
+/// restating the same one; replacing a different, non-empty goal does.
+pub(crate) fn check_goal_change(
+    current: Option<&str>,
     goal: &str,
-    goal_reason: Option<&str>,
-    check_only: bool,
+    reason: Option<&str>,
 ) -> Result<(), String> {
-    let goal = goal.trim();
-    if goal.is_empty() {
+    let current = current.map(str::trim).filter(|c| !c.is_empty());
+    let Some(current) = current else {
+        return Ok(());
+    };
+    if current == goal {
         return Ok(());
     }
-    let place = place_of(session_id);
-    if place.parent_task_id.is_some() {
+    if reason.map(str::trim).is_some_and(|r| !r.is_empty()) {
         return Ok(());
     }
-    if check_only {
-        let current = read(&place.task_id).and_then(|p| p.goal);
-        return crate::handoff::check_goal_change(current.as_deref(), goal, goal_reason);
-    }
-    set(&place.task_id, None, Some(goal), goal_reason, ProfileSetter::Agent).map(|_| ())
+    Err(format!(
+        "the goal is already \"{current}\" and you are changing it to \"{goal}\" \
+         without saying why. Changing course is allowed — silently narrowing the task's \
+         objective down to the plan in front of you is what this refuses. Pass a reason \
+         alongside the new goal, and tell the boss you changed it."
+    ))
 }
 
 /// What the clients show for a session's task: the stored profile of the task
@@ -507,24 +542,28 @@ mod tests {
     }
 
     #[test]
-    fn profile_goal_wins_over_the_chain_goal_and_old_chains_still_resolve() {
-        assert_eq!(pick_goal(Some("profile".into()), Some("chain")).as_deref(), Some("profile"));
-        assert_eq!(pick_goal(None, Some("chain")).as_deref(), Some("chain"));
-        assert_eq!(pick_goal(Some(" ".into()), Some("chain")).as_deref(), Some("chain"));
-        assert_eq!(pick_goal(None, None), None);
+    fn the_task_goal_wins_and_opening_words_stand_in_without_one() {
+        let never = || -> Option<String> { panic!("opening words read although a goal exists") };
+        assert_eq!(
+            pick_finish_line(Some("整个架构统一".into()), never),
+            Some(FinishLine::Goal("整个架构统一".into()))
+        );
+        assert_eq!(
+            pick_finish_line(Some("  ".into()), || Some("老板原话".into())),
+            Some(FinishLine::OpeningWords("老板原话".into()))
+        );
+        assert_eq!(pick_finish_line(None, || None), None);
+        assert_eq!(pick_finish_line(None, || Some(" ".into())), None);
     }
 
+    /// A main line with a written goal is judged by it; the relay chain's
+    /// stage goal plays no part in the finish line at all.
     #[test]
-    fn a_relay_goal_is_checked_against_and_mirrored_into_the_profile() {
+    fn finish_line_for_a_main_line_reads_the_profile_goal() {
         let dir = tempfile::tempdir().unwrap();
         let _home = crate::paths::fleet_home_guard(dir.path());
-        sync_handoff_goal("h1", "目标 A", None, true).unwrap();
-        assert_eq!(read("h1"), None, "check_only writes nothing");
-        sync_handoff_goal("h1", "目标 A", None, false).unwrap();
-        assert_eq!(read("h1").unwrap().goal.as_deref(), Some("目标 A"));
-        assert!(sync_handoff_goal("h1", "目标 B", None, true).is_err());
-        sync_handoff_goal("h1", "目标 B", Some("老板改了"), false).unwrap();
-        assert_eq!(main_line_goal("h1").as_deref(), Some("目标 B"));
+        set("h1", None, Some("目标 A"), None, ProfileSetter::Agent).unwrap();
+        assert_eq!(finish_line_for_session("h1"), Some(FinishLine::Goal("目标 A".into())));
     }
 
     /// v1 let agents label their own task on the first turn, mostly by guessing.
