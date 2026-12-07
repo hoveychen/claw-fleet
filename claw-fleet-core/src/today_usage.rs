@@ -958,7 +958,16 @@ fn fold_claude_file(path: &str) -> SessionCells {
         return SessionCells::new();
     }
     // Complete lines only; a line still being written is folded next time.
-    let complete = buf.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    // A last line with no newline after it counts as complete when it parses
+    // on its own — a half-written JSON line cannot — so a transcript that
+    // simply ends without a trailing newline still has its last turn counted,
+    // as the whole-file fold always did.
+    let mut complete = buf.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    if complete < buf.len()
+        && serde_json::from_slice::<serde::de::IgnoredAny>(&buf[complete..]).is_ok()
+    {
+        complete = buf.len();
+    }
     fold.feed(&String::from_utf8_lossy(&buf[..complete]));
     offset += complete as u64;
     let cells = fold.cells.clone();

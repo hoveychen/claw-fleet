@@ -582,6 +582,22 @@ fn probe_enrich(list: &[SessionInfo], hot_id: &str) {
         let _ = session_pipeline::commit_round(&mut copy, Default::default(), &HashMap::new(), now_ms());
     });
     println!("  commit_round (empty input)   {ms:>8.3}");
+    let hot_paths = session_pipeline::claude_round_paths(list, &HashSet::new());
+    println!("  hot-set paths (no event)     {:>8}", hot_paths.len());
+    let mut touched = 0;
+    let ms = probe(n, || {
+        let input = session_pipeline::RoundInput {
+            paths: Some(session::PathScan {
+                upserts: vec![hot.clone()],
+                removed_paths: Vec::new(),
+            }),
+            ..Default::default()
+        };
+        touched = session_pipeline::commit_round(&mut copy, input, &HashMap::new(), now_ms())
+            .touched
+            .len();
+    });
+    println!("  commit_round (1 upsert)      {ms:>8.3}  ({touched} touched)");
 }
 
 fn main() {

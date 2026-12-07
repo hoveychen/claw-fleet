@@ -76,9 +76,18 @@ impl<T: DeserializeOwned + Clone> JsonDirCache<T> {
         }
         begin_full_listing(dir);
         let Ok(entries) = fs::read_dir(dir) else {
-            if let Some(dirs) = self.dirs.lock().unwrap().as_mut() {
-                dirs.remove(dir);
-            }
+            // Remember "no such dir" as an empty listing rather than no state:
+            // otherwise every load of a missing gated dir lists it again and
+            // bumps its generation, so nothing keyed on that generation
+            // (`task_model::TaskGraph::load_shared`) is ever reused. Creating
+            // the dir is a change the gate's watcher reports, which ends it.
+            self.dirs.lock().unwrap().get_or_insert_with(HashMap::new).insert(
+                dir.to_path_buf(),
+                DirState {
+                    entries: HashMap::new(),
+                    out: Vec::new(),
+                },
+            );
             return Vec::new();
         };
         let mut lock = self.dirs.lock().unwrap();
