@@ -1150,7 +1150,7 @@ fn build_sessions_at(
             overlay_conversation(&mut s, &conversation(db, &row.conversation_id), now_secs);
         }
         if let Some(rs) = by_key.remove(&row.conversation_id) {
-            overlay_runs(&mut s, &rs, &is_alive);
+            overlay_runs(&mut s, &rs, &is_alive, (now_secs * 1000.0) as u64);
         }
         sessions.push(s);
     }
@@ -1166,7 +1166,7 @@ fn build_sessions_at(
             last_activity_ms: first.meta.started_ms,
             ..Default::default()
         };
-        overlay_runs(&mut s, &rs, &is_alive);
+        overlay_runs(&mut s, &rs, &is_alive, (now_secs * 1000.0) as u64);
         sessions.push(s);
     }
 
@@ -1274,7 +1274,18 @@ pub fn generation_cost_usd(g: &crate::agy_conv::Generation) -> Option<f64> {
 
 /// Apply what Fleet's own runs know to a session row: liveness, model, and the
 /// latest turn's outcome — its raw error verbatim on failure.
-fn overlay_runs(s: &mut SessionInfo, runs: &[&RunRecord], is_alive: &impl Fn(u32) -> bool) {
+/// How long after a failed turn ends a retryable agy failure still marks the
+/// session `ServerErrored` (and so eligible for auto-retry). Older failures stay
+/// plain `Idle`: a conversation that broke days ago should not suddenly resume
+/// itself the first time a build with this rule scans it.
+const SERVER_ERROR_RETRY_WINDOW_MS: u64 = 6 * 3600 * 1000;
+
+fn overlay_runs(
+    s: &mut SessionInfo,
+    runs: &[&RunRecord],
+    is_alive: &impl Fn(u32) -> bool,
+    now_ms: u64,
+) {
     let Some(last) = runs.iter().max_by_key(|r| r.meta.started_ms) else {
         return;
     };
@@ -1319,7 +1330,16 @@ fn overlay_runs(s: &mut SessionInfo, runs: &[&RunRecord], is_alive: &impl Fn(u32
         return;
     }
     if let Some(err) = last.error_text() {
-        s.status = SessionStatus::Idle;
+        // A transient failure (stream cut, network drop, 5xx) hands the session
+        // to the shared server-error retry scheduler; everything else stays Idle.
+        let ended_ms = last.meta.ended_ms.unwrap_or(last.meta.started_ms);
+        let retryable = agy_error_verdict(last, &err)
+            == crate::session_probe::TailVerdict::ServerError;
+        s.status = if retryable && now_ms.saturating_sub(ended_ms) < SERVER_ERROR_RETRY_WINDOW_MS {
+            SessionStatus::ServerErrored
+        } else {
+            SessionStatus::Idle
+        };
         s.last_turn_end = Some(TurnEnd::Failed);
         s.last_message_preview = Some(format_agy_error_preview(last, &err));
     } else if last.ended() {
@@ -1434,6 +1454,20 @@ fn agy_failure_kind(r: &RunRecord, err: &str) -> AgyFailure {
         || lower.contains("tls handshake")
     {
         return AgyFailure::Network;
+    }
+    // Go net/http errors for a connection that dropped after it was
+    // established (sleep/wake, Wi-Fi switch, proxy restart): the request died
+    // mid-flight, so the turn is retryable just like a broken stream.
+    if lower.contains("use of closed network connection")
+        || lower.contains("write tcp")
+        || lower.contains("read tcp")
+        || lower.contains("broken pipe")
+        || lower.contains("network is down")
+        || lower.contains("client connection lost")
+        || lower.contains("goaway")
+        || lower.ends_with(": eof")
+    {
+        return AgyFailure::StreamBroken;
     }
     if has_status_code(&lower, &[500, 502, 503, 504])
         || lower.contains("overloaded")
@@ -3434,6 +3468,46 @@ mod tests {
     const QUOTA: &str = "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h27m51s.";
     const QUOTA_STDERR: &str = r#"error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h27m51s.
 AGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429): Individual quota reached.","status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http","retryable":true,"error_id":"869760b2-b0d8-475d-8681-636c60839753-504"}"#;
+
+    // Verbatim from run 8f209645 (2026-12-07): the connection dropped mid-request.
+    const CLOSED_CONN: &str = r#"API error (attempt 2): request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": write tcp 192.168.3.199:56797->172.217.118.4:443: use of closed network connection"#;
+
+    #[test]
+    fn dropped_connection_mid_request_is_retryable() {
+        use crate::session_probe::TailVerdict;
+        let r = failed_run(Some(1), Some("error"), "");
+        assert_eq!(agy_error_verdict(&r, CLOSED_CONN), TailVerdict::ServerError);
+        assert!(format_agy_error_preview(&r, CLOSED_CONN).contains("可重试"));
+        for err in [
+            "request failed: Post \"https://x\": read tcp 1.2.3.4:5->6.7.8.9:443: read: connection timed out",
+            "request failed: Post \"https://x\": write: broken pipe",
+            "request failed: Post \"https://x\": http2: client connection lost",
+            "request failed: Post \"https://x\": EOF",
+        ] {
+            assert_eq!(agy_error_verdict(&r, err), TailVerdict::ServerError, "{err}");
+        }
+    }
+
+    #[test]
+    fn recent_retryable_failure_marks_session_server_errored_old_one_stays_idle() {
+        let mut run = failed_run(Some(1), Some("error"), "");
+        run.outcome.error = Some(CLOSED_CONN.into());
+        run.meta.pid = Some(1);
+        let ended_secs = run.meta.ended_ms.unwrap() as f64 / 1000.0;
+        let status_at = |now_secs: f64| {
+            build_sessions_at(&[], None, std::slice::from_ref(&run), |_| false, now_secs)[0]
+                .status
+                .clone()
+        };
+        assert_eq!(status_at(ended_secs + 60.0), SessionStatus::ServerErrored);
+        assert_eq!(status_at(ended_secs + 7.0 * 3600.0), SessionStatus::Idle);
+
+        // A fatal failure never becomes eligible for auto-retry.
+        let mut fatal = run.clone();
+        fatal.outcome.error = Some("Account ineligible".into());
+        let s = build_sessions_at(&[], None, &[fatal], |_| false, ended_secs + 60.0);
+        assert_eq!(s[0].status, SessionStatus::Idle);
+    }
 
     #[test]
     fn stream_break_is_split_by_finished_reason() {
