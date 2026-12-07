@@ -672,7 +672,71 @@ pub fn fleet_launch_args_local(existing: &[String], workspace_path: &str) -> Vec
         },
     };
     let fleet_bin = crate::hooks::resolve_fleet_binary();
-    launch_args_shaped(existing, fleet_bin.as_deref(), &shape)
+    let mut out = launch_args_shaped(existing, fleet_bin.as_deref(), &shape);
+    if let Some(name) = stable_agent_name(existing, workspace_path, crate::handoff::chain_root_of)
+    {
+        out.push("--name".to_string());
+        out.push(name);
+    }
+    out
+}
+
+/// The `--name` a launch passes so the session keeps one peer-messaging
+/// address (`ListAgents` / `SendMessage`) for its whole life.
+///
+/// Without it Claude Code derives a fresh `<cwd>-<xx>` name per *process*, so
+/// every resume, auto-resume or revive renamed the session and messages
+/// addressed to the old name went nowhere. The name comes from the relay
+/// chain's first session, so a successor inherits its predecessor's name;
+/// Claude Code tolerates two live holders of one name during the brief
+/// handoff overlap.
+///
+/// `None` for a fork (`--fork-session`: it carries its parent's `--resume`
+/// and would take the parent's name while the parent is still live), for an
+/// argv that names itself, and for a launch with no session id.
+fn stable_agent_name(
+    existing: &[String],
+    workspace_path: &str,
+    chain_root: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let has = |flag: &str| {
+        existing
+            .iter()
+            .any(|a| a == flag || a.starts_with(&format!("{flag}=")))
+    };
+    if has("--fork-session") || has("--name") || has("-n") {
+        return None;
+    }
+    let sid = launch_session_id(existing)?;
+    let root = chain_root(sid).unwrap_or_else(|| sid.to_string());
+    let suffix: String = root
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(4)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if suffix.is_empty() {
+        return None;
+    }
+    let base = Path::new(workspace_path.trim_end_matches(['/', '\\']))
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut slug = String::new();
+    for c in base.chars().flat_map(char::to_lowercase) {
+        if c.is_ascii_alphanumeric() {
+            slug.push(c);
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    let slug: String = slug.chars().take(32).collect();
+    let slug = slug.trim_end_matches('-');
+    Some(if slug.is_empty() {
+        format!("fleet-{suffix}")
+    } else {
+        format!("{slug}-{suffix}")
+    })
 }
 
 /// One launch-file prefix per distinct file content, so two launches starting
@@ -1174,6 +1238,58 @@ mod tests {
             assert_eq!(subtask_layer_for(&task), want);
         }
         assert_eq!(subtask_layer_for("no-profile"), None);
+    }
+
+    #[test]
+    fn the_agent_name_is_stable_across_launches_and_relays() {
+        let argv = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let no_chain = |_: &str| None;
+        let sid = "54E48744-b6d7-48ab-951b-13b94cec5621";
+        let first = stable_agent_name(
+            &argv(&["-p", "x", "--session-id", sid]),
+            "/w/claude-fleet",
+            no_chain,
+        );
+        let resumed = stable_agent_name(
+            &argv(&["-p", "y", "--resume", sid]),
+            "/w/claude-fleet/",
+            no_chain,
+        );
+        assert_eq!(first.as_deref(), Some("claude-fleet-54e4"));
+        assert_eq!(resumed, first, "a resume keeps the first launch's name");
+
+        // A relay successor takes its chain root's name.
+        let successor = stable_agent_name(
+            &argv(&["--session-id", "ffff0000"]),
+            "/w/claude-fleet",
+            |s: &str| (s == "ffff0000").then(|| sid.to_string()),
+        );
+        assert_eq!(successor, first);
+
+        // Odd workspace names still give a valid slug.
+        assert_eq!(
+            stable_agent_name(&argv(&["--resume", "abcd"]), "/w/My Proj_中文", no_chain)
+                .as_deref(),
+            Some("my-proj-abcd")
+        );
+        assert_eq!(
+            stable_agent_name(&argv(&["--resume", "abcd"]), "/w/中文", no_chain).as_deref(),
+            Some("fleet-abcd")
+        );
+
+        // A fork, a caller-chosen name, and a launch without an id get none.
+        for skip in [
+            argv(&["--resume", sid, "--fork-session", "--session-id", "f"]),
+            argv(&["--resume", sid, "-n", "mine"]),
+            argv(&["--resume", sid, "--name=mine"]),
+            argv(&["-p", "x"]),
+        ] {
+            assert_eq!(
+                stable_agent_name(&skip, "/w/claude-fleet", no_chain),
+                None,
+                "{skip:?}"
+            );
+        }
     }
 
     #[test]

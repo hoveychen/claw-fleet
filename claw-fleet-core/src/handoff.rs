@@ -840,6 +840,22 @@ pub fn successor_index() -> std::collections::HashMap<String, String> {
     map
 }
 
+/// The first session of the relay chain `session_id` sits on, or `None` when
+/// it sits on no chain. Reads chain membership only — never the notes — so it
+/// is cheap enough to run on every `claude` launch.
+pub fn chain_root_of(session_id: &str) -> Option<String> {
+    let dir = chain_dir()?;
+    chain_root_of_in(&dir, session_id)
+}
+
+fn chain_root_of_in(dir: &Path, session_id: &str) -> Option<String> {
+    list_members_in(dir)
+        .into_iter()
+        .map(|(_, m)| m.session_ids())
+        .find(|ids| ids.iter().any(|s| s == session_id))
+        .and_then(|ids| ids.into_iter().next())
+}
+
 fn chain_containing_in(dir: &Path, session_id: &str) -> Option<HandoffChain> {
     let (stem, _) = list_members_in(dir).into_iter().find(|(_, m)| {
         m.links
@@ -1582,6 +1598,38 @@ mod tests {
         let chain = chain_containing_in(&cdir, "s2").unwrap();
         assert_eq!(chain.goal, None);
         assert!(chain.goal_history.is_empty());
+    }
+
+    /// Every hop resolves to the chain's first session, so a task keeps one
+    /// agent name across relays.
+    #[test]
+    fn chain_root_is_the_first_session_for_every_hop() {
+        let (_root, pdir, cdir) = fresh_dirs("chain-root");
+        for (from, to, t) in [("r1", "r2", 1000u64), ("r2", "r3", 2000)] {
+            register_in(
+                &pdir,
+                &cdir,
+                from,
+                "/ws",
+                None,
+                "note",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                "claude-code",
+                t,
+            )
+            .unwrap();
+            let taken = take_pending_in(&pdir, from, t + 1).unwrap();
+            record_link_in(&cdir, &taken, to, t + 2).unwrap();
+        }
+        for sid in ["r1", "r2", "r3"] {
+            assert_eq!(chain_root_of_in(&cdir, sid).as_deref(), Some("r1"), "hop {sid}");
+        }
+        assert_eq!(chain_root_of_in(&cdir, "elsewhere"), None);
     }
 
     #[test]
