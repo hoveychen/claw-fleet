@@ -35,15 +35,33 @@ export function useSubtaskRecovery(coordinatorId: string | null) {
     setList(null);
     if (!coordinatorId) return;
     let alive = true;
+    // An unchanged answer keeps the previous array, so the rail does not
+    // re-render every 30 s for nothing.
+    let lastJson = "";
+    const apply = (l: SubtaskStatus[]) => {
+      const json = JSON.stringify(l);
+      if (!alive || json === lastJson) return;
+      lastJson = json;
+      setList(l);
+    };
     const load = () =>
       invoke<SubtaskStatus[]>("list_subtask_recovery", { sessionId: coordinatorId })
-        .then((l) => alive && setList(l ?? []))
-        .catch(() => alive && setList([]));
+        .then((l) => apply(l ?? []))
+        .catch(() => apply([]));
     void load();
-    const timer = window.setInterval(load, REFRESH_MS);
+    // A hidden window polls nothing: each call probes every sub-task. Coming
+    // back reads at once, so nothing on screen is older than before.
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void load();
+    }, REFRESH_MS);
+    const onVisible = () => {
+      if (!document.hidden) void load();
+    };
+    document.addEventListener("visibilitychange", onVisible);
     return () => {
       alive = false;
       window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
     };
   }, [coordinatorId, nonce]);
   const refresh = useCallback(() => setNonce((n) => n + 1), []);
