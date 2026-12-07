@@ -10,6 +10,21 @@ use serde_json::json;
 
 pub(crate) fn cmd_job(action: JobCommands) {
     let args = match action {
+        JobCommands::Prune { dry_run } => {
+            let Some(r) = claw_fleet_core::proc_runner::prune_procs(dry_run) else {
+                println!("No proc registry on this machine; nothing to prune.");
+                return;
+            };
+            let verb = if dry_run { "Would delete" } else { "Deleted" };
+            println!(
+                "{verb} {} records ended more than 7 days ago and {} orphaned file sets ({:.1} MB); keeping {}.",
+                r.pruned,
+                r.orphans_pruned,
+                r.bytes as f64 / 1_048_576.0,
+                r.kept
+            );
+            return;
+        }
         JobCommands::Done { id } => {
             // The wake watch's condition: exit 0 once the job has exited — or
             // once its record is gone (cleared from a client, or an incognito
