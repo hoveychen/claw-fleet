@@ -2784,8 +2784,9 @@ impl LocalBackend {
         rq::read_history(&query)
     }
 
-    pub fn list_procs(&self) -> Vec<claw_fleet_core::proc_runner::ProcRecord> {
-        claw_fleet_core::proc_runner::list_procs()
+    /// The proc list, or no procs when nothing changed since `since`.
+    pub fn list_procs_since(&self, since: Option<u64>) -> claw_fleet_core::proc_runner::ProcListing {
+        claw_fleet_core::proc_runner::list_procs_since(since)
     }
 
     pub fn spawn_proc(

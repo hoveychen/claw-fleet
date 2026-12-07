@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::de::DeserializeOwned;
@@ -46,7 +46,26 @@ struct DirState<T> {
     entries: HashMap<OsString, Entry<T>>,
     /// What the last full listing returned, served as-is while the dir's
     /// [gate](gate_dir) reports no change.
-    out: Vec<(String, T)>,
+    out: Arc<Vec<(String, T)>>,
+    /// Changes whenever a full listing finds the dir's content changed.
+    version: u64,
+}
+
+/// A fresh listing version, unique within this process. Seeded from the wall
+/// clock so a version handed out by an earlier process (and still held by a
+/// client that outlived it) is not reissued; kept below 2^53 so it survives a
+/// round trip through a JavaScript number.
+fn next_version() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let seed = *SEED.get_or_init(|| {
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(1)
+    });
+    seed + NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 pub struct JsonDirCache<T> {
@@ -66,11 +85,18 @@ impl<T: DeserializeOwned + Clone> JsonDirCache<T> {
     /// in directory order. Unchanged files come from memory; changed and new
     /// ones are read; files gone from disk are dropped from the cache.
     pub fn load(&self, dir: &Path) -> Vec<(String, T)> {
+        self.load_versioned(dir).1.as_ref().clone()
+    }
+
+    /// [`Self::load`] without the copy, plus a version that changes whenever
+    /// the listing does — equal versions from two calls mean equal listings,
+    /// so a poller can skip work (or an answer) when nothing changed.
+    pub fn load_versioned(&self, dir: &Path) -> (u64, Arc<Vec<(String, T)>>) {
         {
             let lock = self.dirs.lock().unwrap();
             if let Some(state) = lock.as_ref().and_then(|d| d.get(dir)) {
                 if listing_fresh(dir) {
-                    return state.out.clone();
+                    return (state.version, state.out.clone());
                 }
             }
         }
@@ -79,13 +105,19 @@ impl<T: DeserializeOwned + Clone> JsonDirCache<T> {
             if let Some(dirs) = self.dirs.lock().unwrap().as_mut() {
                 dirs.remove(dir);
             }
-            return Vec::new();
+            return (0, Arc::new(Vec::new()));
         };
         let mut lock = self.dirs.lock().unwrap();
         let guard = lock.get_or_insert_with(HashMap::new);
-        let mut old = guard.remove(dir).map(|s| s.entries).unwrap_or_default();
+        let prev = guard.remove(dir);
+        let had_prev = prev.is_some();
+        let (mut old, prev_out, prev_version) = match prev {
+            Some(s) => (s.entries, Some(s.out), s.version),
+            None => (HashMap::new(), None, 0),
+        };
         let mut fresh: HashMap<OsString, Entry<T>> = HashMap::with_capacity(old.len());
-        let mut out = Vec::new();
+        let mut order: Vec<(OsString, String)> = Vec::new();
+        let mut changed = !had_prev;
         for entry in entries.flatten() {
             let name = entry.file_name();
             let path = Path::new(&name);
@@ -105,23 +137,41 @@ impl<T: DeserializeOwned + Clone> JsonDirCache<T> {
             let cached = old.remove(&name).filter(|e| e.stamp == stamp);
             let value = match cached {
                 Some(e) => e.value,
-                None => fs::read_to_string(entry.path())
-                    .ok()
-                    .and_then(|s| serde_json::from_str::<T>(&s).ok()),
+                None => {
+                    changed = true;
+                    fs::read_to_string(entry.path())
+                        .ok()
+                        .and_then(|s| serde_json::from_str::<T>(&s).ok())
+                }
             };
-            if let Some(v) = &value {
-                out.push((stem, v.clone()));
+            if value.is_some() {
+                order.push((name.clone(), stem));
             }
             fresh.insert(name, Entry { stamp, value });
         }
+        // Whatever is left in `old` is gone from disk.
+        changed |= !old.is_empty();
+        let (out, version) = match prev_out {
+            Some(out) if !changed => (out, prev_version),
+            _ => {
+                let out: Vec<(String, T)> = order
+                    .into_iter()
+                    .filter_map(|(name, stem)| {
+                        fresh.get(&name)?.value.clone().map(|v| (stem, v))
+                    })
+                    .collect();
+                (Arc::new(out), next_version())
+            }
+        };
         guard.insert(
             dir.to_path_buf(),
             DirState {
                 entries: fresh,
                 out: out.clone(),
+                version,
             },
         );
-        out
+        (version, out)
     }
 }
 
@@ -148,9 +198,16 @@ struct Gate {
 
 impl Gate {
     fn covers(&self, path: &Path) -> bool {
-        std::iter::once(&self.dir)
-            .chain(&self.aliases)
-            .any(|d| path.starts_with(d) || d.starts_with(path))
+        std::iter::once(&self.dir).chain(&self.aliases).any(|d| {
+            if path.parent() == Some(d.as_path()) {
+                // Gated readers list only the `*.json` children. A sibling
+                // log or socket (`procs/` streams job output into `<id>.out`),
+                // or a `.tmp` before its rename, cannot change what they see —
+                // the rename itself reports the `.json` path.
+                return path.extension().is_some_and(|x| x == "json");
+            }
+            path.starts_with(d) || d.starts_with(path)
+        })
     }
 }
 
@@ -169,6 +226,7 @@ pub fn gateable_dirs() -> Vec<PathBuf> {
         crate::session_title::title_dir(),
         crate::task_outcome::outcome_dir(),
         crate::handoff::chain_dir(),
+        crate::proc_runner::procs_dir(),
     ]
     .into_iter()
     .flatten()
@@ -332,6 +390,45 @@ mod tests {
             .set_modified(stamp_before)
             .unwrap();
         assert_eq!(sorted(cache.load(dir.path())), vec![("a".into(), 1)]);
+    }
+
+    #[test]
+    fn version_changes_only_when_the_listing_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = JsonDirCache::<Rec>::new();
+        fs::write(dir.path().join("a.json"), r#"{"v":1}"#).unwrap();
+        let (v1, l1) = cache.load_versioned(dir.path());
+        let (v2, l2) = cache.load_versioned(dir.path());
+        assert_eq!(v1, v2, "nothing changed");
+        assert!(Arc::ptr_eq(&l1, &l2), "unchanged listing is shared, not rebuilt");
+
+        // Non-json siblings (a job's output log) do not change the listing.
+        fs::write(dir.path().join("a.out"), "output").unwrap();
+        assert_eq!(cache.load_versioned(dir.path()).0, v1);
+
+        fs::write(dir.path().join("b.json"), r#"{"v":2}"#).unwrap();
+        let (v3, _) = cache.load_versioned(dir.path());
+        assert_ne!(v3, v1, "addition");
+        fs::remove_file(dir.path().join("b.json")).unwrap();
+        let (v4, l4) = cache.load_versioned(dir.path());
+        assert_ne!(v4, v3, "removal");
+        assert_eq!(sorted(l4.as_ref().clone()), vec![("a".into(), 1)]);
+    }
+
+    #[test]
+    fn gate_ignores_non_json_children_but_not_json_or_deeper_paths() {
+        let gated = tempfile::tempdir().unwrap();
+        gate_dir(gated.path());
+        begin_full_listing(gated.path());
+        note_changed(&gated.path().join("p1.out"));
+        note_changed(&gated.path().join("p1.sock"));
+        note_changed(&gated.path().join("p1.json.tmp"));
+        assert!(listing_fresh(gated.path()), "logs, sockets and temp files");
+        note_changed(&gated.path().join("p1.json"));
+        assert!(!listing_fresh(gated.path()));
+        begin_full_listing(gated.path());
+        note_changed(&gated.path().join("sub").join("x.out"));
+        assert!(!listing_fresh(gated.path()), "deeper paths stay conservative");
     }
 
     #[test]

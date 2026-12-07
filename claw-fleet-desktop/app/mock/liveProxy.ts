@@ -1157,9 +1157,11 @@ export const LIVE_ROUTES: Record<string, (a: Record<string, unknown>) => LiveReq
     path: "/wiki_docs",
   }),
 
-  list_workspace_procs: () => ({
+  list_workspace_procs: (a) => ({
     method: "GET",
     path: "/procs",
+    // With `since` the route answers a ProcListing (null procs = unchanged).
+    query: { since: q(a.since ?? 0) },
   }),
 
   // Browser build asks: "which features did the fleet serve that's serving this page enable?" —— terminal page

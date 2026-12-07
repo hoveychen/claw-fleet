@@ -2306,19 +2306,44 @@ interface ProcState {
   forgetProc: (id: string) => void;
 }
 
+/** `list_workspace_procs` answer: `procs` is null when nothing changed since
+ * the `since` version we sent. A plain array is an older backend's answer. */
+interface ProcListing {
+  version: number;
+  procs: ProcRecord[] | null;
+}
+
+/** Version of the list in the store, sent back as `since` so an unchanged
+ * registry (thousands of records, polled every 2s) costs no transfer, no parse
+ * and no re-render. 0 never matches: the first poll gets the full list. */
+let procListVersion = 0;
+
 export const useProcStore = create<ProcState>((set) => ({
   procs: [],
   fetchProcs: async () => {
     try {
-      const procs = await singleFlight("list_workspace_procs", () =>
-        invoke<ProcRecord[] | null>("list_workspace_procs"),
+      const res = await singleFlight("list_workspace_procs", () =>
+        invoke<ProcListing | ProcRecord[] | null>("list_workspace_procs", {
+          since: procListVersion,
+        }),
       );
-      set({ procs: procs ?? [] });
+      if (res == null || Array.isArray(res)) {
+        procListVersion = 0;
+        set({ procs: res ?? [] });
+        return;
+      }
+      procListVersion = res.version;
+      if (res.procs) set({ procs: res.procs });
     } catch {
       // Backend not ready (startup) — keep the previous list.
     }
   },
-  forgetProc: (id) => set((state) => ({ procs: state.procs.filter((proc) => proc.id !== id) })),
+  forgetProc: (id) => {
+    // The local list now differs from the backend's version: next poll must
+    // fetch in full, or a re-run under the same view would go unnoticed.
+    procListVersion = 0;
+    set((state) => ({ procs: state.procs.filter((proc) => proc.id !== id) }));
+  },
 }));
 
 /** Running proc count per workspace path — drives the sidebar badges. */

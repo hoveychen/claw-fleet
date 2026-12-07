@@ -872,7 +872,8 @@ async function handleIPC(
     case "host_features":
       return { terminal: true };
     case "list_workspace_procs":
-      return listMockProcs();
+      // Version 0 never matches a `since`, so every poll gets the full list.
+      return { version: 0, procs: listMockProcs() };
     case "clear_workspace_procs":
       return clearMockProcs(args.id as string | null, args.workspacePath as string | null);
     case "run_workspace_proc":
