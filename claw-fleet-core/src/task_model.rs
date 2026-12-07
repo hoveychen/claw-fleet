@@ -64,6 +64,41 @@ impl TaskGraph {
         Self::new(crate::handoff::chain_session_ids(), spawn_edges(crate::launch_spec::registry()))
     }
 
+    /// [`load`](Self::load), reused for as long as neither input dir has
+    /// changed. Cloning the launch-note registry and building the graph cost
+    /// ~10ms at 1,500 notes (`examples/session_round_bench.rs --probe-enrich`)
+    /// — and every incremental round paid it to stamp a single touched row.
+    /// Reuse needs both dirs gated (`json_dir_cache::gate_dir`), which only a
+    /// process watching `~/.fleet` does; any other process loads every time.
+    pub fn load_shared() -> std::sync::Arc<TaskGraph> {
+        use std::sync::{Arc, Mutex};
+        type Key = (std::path::PathBuf, u64, std::path::PathBuf, u64);
+        static CACHE: Mutex<Option<(Key, Arc<TaskGraph>)>> = Mutex::new(None);
+        let key = || -> Option<Key> {
+            let notes = crate::launch_spec::spec_dir()?;
+            let chains = crate::handoff::chain_dir()?;
+            let gn = crate::json_dir_cache::listing_generation(&notes)?;
+            let gc = crate::json_dir_cache::listing_generation(&chains)?;
+            Some((notes, gn, chains, gc))
+        };
+        if let Some(k) = key() {
+            let cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((ck, graph)) = cache.as_ref() {
+                if *ck == k {
+                    return graph.clone();
+                }
+            }
+        }
+        let graph = Arc::new(Self::load());
+        // Keyed by the generations seen *after* the load: a change that landed
+        // during it leaves a dir dirty, `key` answers `None`, and nothing is
+        // cached on a listing that may already be stale.
+        if let Some(k) = key() {
+            *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((k, graph.clone()));
+        }
+        graph
+    }
+
     /// Every spawn edge as `(child, spawner)`, so a caller that already loaded
     /// the graph does not read the launch-note registry a second time.
     pub fn spawn_edges(&self) -> impl Iterator<Item = (String, String)> + '_ {
@@ -447,6 +482,60 @@ fn stamp_stage_goals(sessions: &mut [SessionInfo], goal_of: impl Fn(&str) -> Opt
     }
 }
 
+/// [`enrich_summaries`] for the top-level tasks in `tops` only, for a rescan
+/// round that touched a few rows: a task's summary rolls up every session of
+/// that task, so it is recomputed over exactly those sessions instead of the
+/// whole list. Launch notes are read one by one (`launch_spec::get`) rather
+/// than through the registry, which clones every note there is.
+///
+/// Returns the indices of the rows whose summary changed.
+pub fn enrich_summaries_for(
+    sessions: &mut [SessionInfo],
+    tops: &HashSet<String>,
+) -> Vec<usize> {
+    if tops.is_empty() {
+        return Vec::new();
+    }
+    let idx: Vec<usize> = sessions
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            s.task_id
+                .as_deref()
+                .is_some_and(|line| tops.contains(s.parent_task_id.as_deref().unwrap_or(line)))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let mut subset: Vec<SessionInfo> = idx.iter().map(|&i| sessions[i].clone()).collect();
+    let profiles = crate::task_profile::load_all();
+    stamp_summaries(
+        &mut subset,
+        crate::task_progress::read,
+        |id| {
+            let spec = crate::launch_spec::get(id)?;
+            Some((spec.spawned_for_plan?, spec.spawned_for_step?))
+        },
+        |task| profiles.get(task).map(Into::into),
+        |task| crate::launch_spec::get(task)?.split_from_task,
+    );
+    // The split-from title names a task outside this subset; look it up in
+    // the whole list, as the full pass does.
+    for s in subset.iter_mut() {
+        if let Some(from) = s.task_summary.as_mut().and_then(|t| t.split_from.as_mut()) {
+            from.title = line_title(sessions, &from.task_id, true);
+        }
+    }
+    let mut changed = Vec::new();
+    for (k, &i) in idx.iter().enumerate() {
+        let new = subset[k].task_summary.take();
+        if sessions[i].task_summary != new {
+            sessions[i].task_summary = new;
+            changed.push(i);
+        }
+    }
+    changed
+}
+
 /// Refresh just the profile slice of already-stamped summaries, after a
 /// profile write, without re-running the whole summary pass.
 pub fn restamp_profiles(sessions: &mut [SessionInfo]) {
@@ -596,7 +685,7 @@ pub fn reopen_tasks(session_ids: &[String]) -> usize {
 /// (Claude Code's in-process `Task` agents) are not part of the model and are
 /// left unset.
 pub fn enrich_sessions(sessions: &mut [SessionInfo]) {
-    let graph = TaskGraph::load();
+    let graph = TaskGraph::load_shared();
     stamp(&graph, sessions);
 }
 

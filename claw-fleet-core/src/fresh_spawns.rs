@@ -144,18 +144,27 @@ pub fn is_pending_transcript(path: &str) -> bool {
         .is_some_and(|p| p.values().any(|s| s.row.jsonl_path == path))
 }
 
-/// `sessions` plus a provisional row for every recent spawn it lacks, or
-/// `None` when there is nothing to add. Call [`observe`] on the scanned list
-/// first so a spawn that just became visible is not doubled.
-pub fn overlay(sessions: &[SessionInfo]) -> Option<Vec<SessionInfo>> {
+/// The provisional row of every recent spawn `sessions` lacks — what
+/// [`overlay`] puts in front of the list. Empty, without touching `sessions`,
+/// while nothing is pending.
+pub fn provisional_rows(sessions: &[SessionInfo]) -> Vec<SessionInfo> {
     let guard = PENDING.lock().unwrap();
-    let pending = guard.as_ref()?;
-    let extra: Vec<SessionInfo> = pending
+    let Some(pending) = guard.as_ref() else {
+        return Vec::new();
+    };
+    pending
         .values()
         .filter(|s| s.at.elapsed() < PROVISIONAL_TTL)
         .filter(|s| !sessions.iter().any(|x| x.id == s.row.id))
         .map(|s| s.row.clone())
-        .collect();
+        .collect()
+}
+
+/// `sessions` plus a provisional row for every recent spawn it lacks, or
+/// `None` when there is nothing to add. Call [`observe`] on the scanned list
+/// first so a spawn that just became visible is not doubled.
+pub fn overlay(sessions: &[SessionInfo]) -> Option<Vec<SessionInfo>> {
+    let extra = provisional_rows(sessions);
     if extra.is_empty() {
         return None;
     }

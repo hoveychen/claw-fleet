@@ -76,9 +76,18 @@ impl<T: DeserializeOwned + Clone> JsonDirCache<T> {
         }
         begin_full_listing(dir);
         let Ok(entries) = fs::read_dir(dir) else {
-            if let Some(dirs) = self.dirs.lock().unwrap().as_mut() {
-                dirs.remove(dir);
-            }
+            // Remember "no such dir" as an empty listing rather than no state:
+            // otherwise every load of a missing gated dir lists it again and
+            // bumps its generation, so nothing keyed on that generation
+            // (`task_model::TaskGraph::load_shared`) is ever reused. Creating
+            // the dir is a change the gate's watcher reports, which ends it.
+            self.dirs.lock().unwrap().get_or_insert_with(HashMap::new).insert(
+                dir.to_path_buf(),
+                DirState {
+                    entries: HashMap::new(),
+                    out: Vec::new(),
+                },
+            );
             return Vec::new();
         };
         let mut lock = self.dirs.lock().unwrap();
@@ -144,6 +153,9 @@ struct Gate {
     aliases: Vec<PathBuf>,
     dirty: bool,
     last_full: Option<Instant>,
+    /// Bumped by every full listing, so a value derived from a listing can be
+    /// cached against it (see [`listing_generation`]).
+    generation: u64,
 }
 
 impl Gate {
@@ -195,6 +207,7 @@ pub fn gate_dir(dir: &Path) {
         aliases,
         dirty: true,
         last_full: None,
+        generation: 0,
     });
 }
 
@@ -232,6 +245,23 @@ fn listing_fresh_at(dir: &Path, now: Instant) -> bool {
     })
 }
 
+/// The generation of `dir`'s current listing while that listing is
+/// [fresh](listing_fresh), else `None`. A value computed from loads of gated
+/// dirs can be reused for as long as every dir it read reports the same
+/// generation: an unchanged generation means no full listing ran since, and a
+/// fresh one means none is due. Ungated dirs always answer `None`, so a process
+/// without a watcher never reuses anything.
+pub fn listing_generation(dir: &Path) -> Option<u64> {
+    let now = Instant::now();
+    GATES.lock().unwrap().iter().find_map(|g| {
+        (g.dir == dir
+            && !g.dirty
+            && g.last_full
+                .is_some_and(|t| now.duration_since(t) < GATE_FULL_EVERY))
+        .then_some(g.generation)
+    })
+}
+
 /// Record that a full listing of `dir` starts now. Clears the dirty bit
 /// *before* the disk is read, so a change landing mid-listing is not lost: it
 /// sets the bit again and the next load lists once more.
@@ -244,6 +274,7 @@ fn begin_full_listing_at(dir: &Path, now: Instant) {
         if g.dir == dir {
             g.dirty = false;
             g.last_full = Some(now);
+            g.generation += 1;
         }
     }
 }
@@ -382,5 +413,22 @@ mod tests {
         assert!(listing_fresh(gated.path()));
         note_changed(gated.path());
         assert!(!listing_fresh(gated.path()));
+    }
+
+    #[test]
+    fn listing_generation_moves_with_each_full_listing_and_hides_stale_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let ungated = tempfile::tempdir().unwrap();
+        assert_eq!(listing_generation(ungated.path()), None);
+        gate_dir(dir.path());
+        assert_eq!(listing_generation(dir.path()), None, "a new gate starts dirty");
+        begin_full_listing(dir.path());
+        let g1 = listing_generation(dir.path()).expect("fresh after a listing");
+        assert_eq!(listing_generation(dir.path()), Some(g1), "stable while nothing changes");
+        note_changed(&dir.path().join("a.json"));
+        assert_eq!(listing_generation(dir.path()), None, "a noted change hides it");
+        begin_full_listing(dir.path());
+        let g2 = listing_generation(dir.path()).unwrap();
+        assert_ne!(g1, g2, "every full listing is a new generation");
     }
 }

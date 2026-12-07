@@ -57,7 +57,21 @@ const STALL_COOLDOWN: Duration = Duration::from_secs(15 * 60);
 pub fn maybe_drain_pending_messages(sessions: &Arc<Mutex<Vec<SessionInfo>>>) {
     // Snapshot under the lock, then drain without holding it — draining spawns a
     // detached `claude`, which must not run inside the sessions mutex.
-    let snapshot: Vec<SessionInfo> = { sessions.lock().unwrap().clone() };
+    //
+    // Only sessions with a queue file are cloned and tried: the listing is one
+    // `read_dir`, where trying every session meant one failed `open` each.
+    let queued = crate::pending_message::queued_session_ids();
+    let snapshot: Vec<SessionInfo> = if queued.is_empty() {
+        Vec::new()
+    } else {
+        sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| queued.contains(&s.id))
+            .cloned()
+            .collect()
+    };
     // A detached decision card answered after its turn ended resumes the
     // session with the answer, ahead of any queued follow-up.
     crate::ask_preempt::sweep_idle();

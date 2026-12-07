@@ -361,6 +361,25 @@ pub fn has_pending(session_id: &str) -> bool {
 
 /// Every session's queued follow-ups, `session_id → messages`. One directory
 /// read; the store is normally empty, so this is cheap on the scan path.
+/// The ids that have a queue file, from the directory listing alone — no file
+/// is opened. Lets a sweep skip the sessions with nothing queued, which is
+/// nearly all of them, without a failed `open` per session.
+pub fn queued_session_ids() -> std::collections::HashSet<String> {
+    let Some(dir) = pending_dir() else {
+        return Default::default();
+    };
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Default::default();
+    };
+    entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            name.strip_suffix(".json").map(str::to_string)
+        })
+        .collect()
+}
+
 pub fn all_pending() -> std::collections::HashMap<String, Vec<String>> {
     let mut map = std::collections::HashMap::new();
     let Some(dir) = pending_dir() else {

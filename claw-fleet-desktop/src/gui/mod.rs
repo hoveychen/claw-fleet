@@ -468,7 +468,7 @@ fn status_label(s: &session::SessionStatus) -> &'static str {
 /// is deliberately absent: its process is gone and it comes back on its own when
 /// the condition fires, so putting it here would pin a permanent row on a menu
 /// whose whole point is "what is running right now".
-fn is_session_active(s: &SessionInfo) -> bool {
+pub(crate) fn is_session_active(s: &SessionInfo) -> bool {
     use session::SessionStatus;
     matches!(
         s.status,
@@ -482,10 +482,19 @@ fn is_session_active(s: &SessionInfo) -> bool {
     )
 }
 
+/// Hand the tray the current sessions. Only the active ones are cached: both
+/// readers of `cached_sessions` (the tray model and the menu click) filter on
+/// [`is_session_active`] anyway, and copying ~1,500 rows every rescan round
+/// for a menu of a handful was most of what a tray update cost. Callers may
+/// pass the whole list or any superset of its active rows.
 pub fn update_tray(app: &tauri::AppHandle, sessions: &[SessionInfo]) {
-    // Cache sessions for use by background usage refresh.
+    let active: Vec<SessionInfo> = sessions
+        .iter()
+        .filter(|s| is_session_active(s))
+        .cloned()
+        .collect();
     let state = app.state::<AppState>();
-    *state.cached_sessions.lock().unwrap() = sessions.to_vec();
+    *state.cached_sessions.lock().unwrap() = active;
     refresh_tray(app);
 }
 

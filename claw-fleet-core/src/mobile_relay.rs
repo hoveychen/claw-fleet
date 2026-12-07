@@ -1253,55 +1253,78 @@ fn snapshot_task_key(s: &Value) -> &str {
     s.get("id").and_then(Value::as_str).unwrap_or("")
 }
 
-/// Tasks the boss has closed: any main-conversation hop (not a sub-task, whose
-/// own outcome does not close the parent) carries a `taskOutcome`.
-fn closed_task_keys<'a>(mains: &[&'a Value]) -> std::collections::HashSet<&'a str> {
-    mains
-        .iter()
-        .filter(|s| s.get("parentTaskId").and_then(Value::as_str).is_none_or(str::is_empty))
-        .filter(|s| s.get("taskOutcome").and_then(Value::as_str).is_some())
-        .map(|s| snapshot_task_key(s))
-        .collect()
-}
-
+/// The whole-list form of the phone snapshot: pick the rows
+/// ([`select_snapshot`]) and slim each one. See the comment above
+/// [`snapshot_task_key`] for the selection rules.
 pub fn slim_sessions_snapshot(sessions: &Value) -> Value {
     let Some(list) = sessions.as_array() else {
         return Value::Array(Vec::new());
     };
-    let is_subagent = |s: &&Value| {
-        s.get("isSubagent")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-    };
+    let keys: Vec<SelectKeys<'_>> = list.iter().map(select_keys).collect();
+    Value::Array(
+        select_snapshot(&keys)
+            .into_iter()
+            .map(|i| slim_session_row(&list[i]))
+            .collect(),
+    )
+}
+
+/// What the snapshot's row selection reads off one session row.
+struct SelectKeys<'a> {
+    id: Option<&'a str>,
+    is_subagent: bool,
+    fleet_owned: bool,
+    last_activity: u64,
+    task_key: &'a str,
+    /// A main-conversation hop (not a sub-task, whose own outcome does not
+    /// close the parent) carrying a `taskOutcome`: its task is closed.
+    closes_task: bool,
+    parent_session_id: Option<&'a str>,
+}
+
+fn select_keys(s: &Value) -> SelectKeys<'_> {
+    SelectKeys {
+        id: s.get("id").and_then(Value::as_str),
+        is_subagent: s.get("isSubagent").and_then(Value::as_bool).unwrap_or(false),
+        fleet_owned: crate::session_launch::is_fleet_owned_entrypoint(
+            s.get("entrypoint").and_then(Value::as_str),
+        ),
+        last_activity: s.get("lastActivityMs").and_then(Value::as_u64).unwrap_or(0),
+        task_key: snapshot_task_key(s),
+        closes_task: s.get("parentTaskId").and_then(Value::as_str).is_none_or(str::is_empty)
+            && s.get("taskOutcome").and_then(Value::as_str).is_some(),
+        parent_session_id: s.get("parentSessionId").and_then(Value::as_str),
+    }
+}
+
+/// The rows the phone snapshot keeps, as indices into `keys` in shipping
+/// order (see [`slim_sessions_snapshot`] for the rules). Shared by the
+/// whole-list slim and the incremental [`SessionsMirror`], so the two cannot
+/// pick different rows.
+fn select_snapshot(keys: &[SelectKeys<'_>]) -> Vec<usize> {
     // Main (non-subagent) Fleet-owned sessions: sorted most-recent-first and
-    // capped, exactly as before. The cap is spent only on tasks the phone can
-    // actually show — subagents must not evict a visible task from a slot.
-    let mut mains: Vec<&Value> = list
-        .iter()
-        .filter(|s| !is_subagent(s))
-        .filter(|s| {
-            crate::session_launch::is_fleet_owned_entrypoint(
-                s.get("entrypoint").and_then(Value::as_str),
-            )
-        })
+    // capped. The cap is spent only on tasks the phone can actually show —
+    // subagents must not evict a visible task from a slot.
+    let mut mains: Vec<usize> = (0..keys.len())
+        .filter(|&i| !keys[i].is_subagent && keys[i].fleet_owned)
         .collect();
-    mains.sort_by_key(|s| {
-        std::cmp::Reverse(s.get("lastActivityMs").and_then(Value::as_u64).unwrap_or(0))
-    });
+    mains.sort_by_key(|&i| std::cmp::Reverse(keys[i].last_activity));
     // The cap applies to closed tasks only. A task the boss has not accepted or
     // abandoned (ready-to-accept, waiting, needs-you) is something the phone
     // must show however long it has been idle; on 2026-11-19 this host had
     // 1396 Fleet-owned mains in the scanner window, the 500th was 47h old, and
     // two 4-day-old ready-to-accept tasks were missing from the phone.
-    let closed = closed_task_keys(&mains);
-    let (open, done): (Vec<&Value>, Vec<&Value>) = mains
+    let closed: std::collections::HashSet<&str> = mains
+        .iter()
+        .filter(|&&i| keys[i].closes_task)
+        .map(|&i| keys[i].task_key)
+        .collect();
+    let (open, done): (Vec<usize>, Vec<usize>) = mains
         .into_iter()
-        .partition(|s| !closed.contains(snapshot_task_key(s)));
+        .partition(|&i| !closed.contains(keys[i].task_key));
     let room = SNAPSHOT_MAX_SESSIONS.saturating_sub(open.len());
-    let mut mains: Vec<&Value> = open.into_iter().chain(done.into_iter().take(room)).collect();
-    mains.sort_by_key(|s| {
-        std::cmp::Reverse(s.get("lastActivityMs").and_then(Value::as_u64).unwrap_or(0))
-    });
+    let mut mains: Vec<usize> = open.into_iter().chain(done.into_iter().take(room)).collect();
+    mains.sort_by_key(|&i| std::cmp::Reverse(keys[i].last_activity));
 
     // Append subagent rows whose parent is among the most recent
     // [`SNAPSHOT_SUBAGENT_PARENTS`] kept mains, so the phone can drill into them
@@ -1312,47 +1335,186 @@ pub fn slim_sessions_snapshot(sessions: &Value) -> Value {
     let kept_ids: std::collections::HashSet<&str> = mains
         .iter()
         .take(SNAPSHOT_SUBAGENT_PARENTS)
-        .filter_map(|s| s.get("id").and_then(Value::as_str))
+        .filter_map(|&i| keys[i].id)
         .collect();
-    let subagents = list.iter().filter(is_subagent).filter(|s| {
-        s.get("parentSessionId")
-            .and_then(Value::as_str)
-            .is_some_and(|p| kept_ids.contains(p))
+    let subagents = (0..keys.len()).filter(|&i| {
+        keys[i].is_subagent
+            && keys[i]
+                .parent_session_id
+                .is_some_and(|p| kept_ids.contains(p))
     });
+    mains.into_iter().chain(subagents).collect()
+}
 
-    let slimmed: Vec<Value> = mains
-        .iter()
-        .copied()
-        .chain(subagents)
-        .map(|s| {
-            let mut out = serde_json::Map::new();
-            for &key in SNAPSHOT_FIELDS {
-                let Some(v) = s.get(key) else { continue };
-                if v.is_null() {
-                    continue;
-                }
-                if key == "agentTokenSpeed" {
-                    let rounded = v.as_f64().unwrap_or(0.0).round();
-                    if rounded >= 1.0 {
-                        out.insert(key.to_string(), Value::from(rounded as u64));
-                    }
-                    continue;
-                }
-                if key == "lastMessagePreview" {
-                    if let Some(text) = v.as_str() {
-                        if text.chars().count() > SNAPSHOT_PREVIEW_CHARS {
-                            let cut: String = text.chars().take(SNAPSHOT_PREVIEW_CHARS).collect();
-                            out.insert(key.to_string(), Value::String(format!("{cut}…")));
-                            continue;
-                        }
-                    }
-                }
-                out.insert(key.to_string(), v.clone());
+/// One session row cut down to [`SNAPSHOT_FIELDS`], previews truncated.
+fn slim_session_row(s: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    for &key in SNAPSHOT_FIELDS {
+        let Some(v) = s.get(key) else { continue };
+        if v.is_null() {
+            continue;
+        }
+        if key == "agentTokenSpeed" {
+            let rounded = v.as_f64().unwrap_or(0.0).round();
+            if rounded >= 1.0 {
+                out.insert(key.to_string(), Value::from(rounded as u64));
             }
-            Value::Object(out)
-        })
-        .collect();
-    Value::Array(slimmed)
+            continue;
+        }
+        if key == "lastMessagePreview" {
+            if let Some(text) = v.as_str() {
+                if text.chars().count() > SNAPSHOT_PREVIEW_CHARS {
+                    let cut: String = text.chars().take(SNAPSHOT_PREVIEW_CHARS).collect();
+                    out.insert(key.to_string(), Value::String(format!("{cut}…")));
+                    continue;
+                }
+            }
+        }
+        out.insert(key.to_string(), v.clone());
+    }
+    Value::Object(out)
+}
+
+/// The phone's copy of a host session list, kept per id so that a push
+/// re-slims only the rows whose content changed.
+///
+/// [`publish_sessions`] takes the whole list as JSON: it slims every row,
+/// hashes the slimmed list, and diffs it per id — ~25ms a push for 1,500 rows
+/// (`examples/session_round_bench.rs`, release), on every 2s rescan round
+/// while a phone is online, however little had changed. The desktop already
+/// keeps each row's content hash (`session_delta::DeltaTracker`), so here a
+/// row whose hash is unchanged keeps its slim row, slim hash and selection
+/// keys, and a push costs one hash compare per row plus the selection.
+#[derive(Default)]
+pub struct SessionsMirror {
+    rows: HashMap<String, MirrorRow>,
+}
+
+struct MirrorRow {
+    src_hash: u64,
+    is_subagent: bool,
+    fleet_owned: bool,
+    last_activity: u64,
+    task_key: String,
+    closes_task: bool,
+    parent_session_id: Option<String>,
+    slim: Value,
+    /// `snapshot_hash` of `slim` — the same per-id hash
+    /// [`publish_sessions`]' baseline holds, so either path can diff against
+    /// a baseline the other one left.
+    slim_hash: u64,
+}
+
+impl MirrorRow {
+    fn new(src_hash: u64, row: &Value) -> Self {
+        let k = select_keys(row);
+        let slim = slim_session_row(row);
+        Self {
+            src_hash,
+            is_subagent: k.is_subagent,
+            fleet_owned: k.fleet_owned,
+            last_activity: k.last_activity,
+            task_key: k.task_key.to_string(),
+            closes_task: k.closes_task,
+            parent_session_id: k.parent_session_id.map(str::to_string),
+            slim_hash: snapshot_hash(&slim),
+            slim,
+        }
+    }
+
+    fn keys<'a>(&'a self, id: &'a str) -> SelectKeys<'a> {
+        SelectKeys {
+            id: Some(id),
+            is_subagent: self.is_subagent,
+            fleet_owned: self.fleet_owned,
+            last_activity: self.last_activity,
+            task_key: &self.task_key,
+            closes_task: self.closes_task,
+            parent_session_id: self.parent_session_id.as_deref(),
+        }
+    }
+}
+
+/// The rows a mirror picked for the phone, in shipping order.
+pub struct MirrorPick<'m> {
+    rows: Vec<(&'m str, &'m MirrorRow)>,
+}
+
+impl MirrorPick<'_> {
+    /// Hash of the whole pick, for the unchanged-list dedup. Never 0.
+    pub fn hash(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for (id, r) in &self.rows {
+            id.hash(&mut h);
+            r.slim_hash.hash(&mut h);
+        }
+        h.finish() | 1
+    }
+
+    /// The slim rows, in shipping order.
+    pub fn slim_rows(&self) -> Vec<Value> {
+        self.rows.iter().map(|(_, r)| r.slim.clone()).collect()
+    }
+
+    /// `id → slim hash` of every picked row: the delta baseline.
+    pub fn baseline(&self) -> HashMap<String, u64> {
+        self.rows
+            .iter()
+            .map(|(id, r)| (id.to_string(), r.slim_hash))
+            .collect()
+    }
+
+    /// `(upsert, remove)` against `prev`, as `session_delta::diff_snapshot`
+    /// computes it for a whole slim list.
+    pub fn diff(&self, prev: &HashMap<String, u64>) -> (Vec<Value>, Vec<String>) {
+        let upsert = self
+            .rows
+            .iter()
+            .filter(|(id, r)| prev.get(*id) != Some(&r.slim_hash))
+            .map(|(_, r)| r.slim.clone())
+            .collect();
+        let kept: std::collections::HashSet<&str> = self.rows.iter().map(|(id, _)| *id).collect();
+        let remove = prev
+            .keys()
+            .filter(|id| !kept.contains(id.as_str()))
+            .cloned()
+            .collect();
+        (upsert, remove)
+    }
+}
+
+impl SessionsMirror {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Bring the mirror up to `rows` — the host's whole list in display
+    /// order, each row with a content hash that changes whenever the row
+    /// does — and pick the phone snapshot. Only rows whose hash moved are
+    /// re-slimmed; rows gone from `rows` are dropped.
+    pub fn sync<'a>(&mut self, rows: impl IntoIterator<Item = (&'a str, u64, &'a Value)>) -> MirrorPick<'_> {
+        let mut order: Vec<&'a str> = Vec::new();
+        for (id, hash, row) in rows {
+            order.push(id);
+            if self.rows.get(id).is_none_or(|m| m.src_hash != hash) {
+                self.rows.insert(id.to_string(), MirrorRow::new(hash, row));
+            }
+        }
+        if self.rows.len() != order.len() {
+            let present: std::collections::HashSet<&str> = order.iter().copied().collect();
+            self.rows.retain(|id, _| present.contains(id.as_str()));
+        }
+        let listed: Vec<(&str, &MirrorRow)> = order
+            .iter()
+            .filter_map(|id| self.rows.get_key_value(*id).map(|(k, v)| (k.as_str(), v)))
+            .collect();
+        let keys: Vec<SelectKeys<'_>> = listed.iter().map(|(id, r)| r.keys(id)).collect();
+        let picked = select_snapshot(&keys);
+        MirrorPick {
+            rows: picked.into_iter().map(|i| listed[i]).collect(),
+        }
+    }
 }
 
 // ── Transcript slimming (`tail` / `tail_delta`) ───────────────────────────────
@@ -2239,6 +2401,85 @@ pub fn publish_sessions(sessions: &Value) {
     send_out(encode_payload(&frame));
 }
 
+/// Whether a sessions push would go anywhere right now: the socket is up, a
+/// client is present and at least one has said hello. Callers check it before
+/// taking whatever lock guards the rows they would hand to
+/// [`publish_session_rows`], so an offline phone costs nothing.
+pub fn sessions_push_wanted() -> bool {
+    CONNECTED.load(Ordering::SeqCst)
+        && CLIENTS.load(Ordering::SeqCst) > 0
+        && !live_devices().is_empty()
+}
+
+/// The per-row mirror [`publish_session_rows`] keeps between pushes.
+static SESSIONS_MIRROR: Mutex<Option<SessionsMirror>> = Mutex::new(None);
+
+/// Set when [`publish_session_rows`] landed inside the throttle window: the
+/// trailing-edge flush then asks the registered puller for the current rows
+/// instead of replaying a held copy (the row form borrows the caller's list,
+/// so there is nothing to hold).
+static SESSIONS_PULL_PENDING: AtomicBool = AtomicBool::new(false);
+
+type RowsPuller = Box<dyn Fn() + Send + Sync + 'static>;
+static SESSIONS_ROWS_PULLER: Mutex<Option<RowsPuller>> = Mutex::new(None);
+
+/// Register the callback the trailing-edge flush runs to re-publish the
+/// current rows (it should end in [`publish_session_rows`]).
+pub fn set_session_rows_puller(f: impl Fn() + Send + Sync + 'static) {
+    *SESSIONS_ROWS_PULLER.lock().unwrap() = Some(Box::new(f));
+}
+
+/// [`publish_sessions`] for a host that already keeps each row's content hash
+/// (`session_delta::DeltaTracker::iter_rows`): `rows` is the whole list in
+/// display order as `(id, content hash, row JSON)`. Only rows whose hash
+/// moved are re-slimmed (see [`SessionsMirror`]); everything else — presence
+/// gate, 2s throttle with trailing edge, whole-list dedup, full-vs-delta
+/// choice and baseline — matches [`publish_sessions`], whose per-id baseline
+/// uses the same slim-row hash, so the two paths can follow one another.
+pub fn publish_session_rows<'a>(rows: impl IntoIterator<Item = (&'a str, u64, &'a Value)>) {
+    if !sessions_push_wanted() {
+        return;
+    }
+    {
+        let mut last = SESSIONS_LAST_SENT.lock().unwrap();
+        if let Some(t) = *last {
+            if t.elapsed() < SESSIONS_THROTTLE {
+                // Trailing edge, as in `publish_sessions`.
+                SESSIONS_PULL_PENDING.store(true, Ordering::SeqCst);
+                ensure_sessions_flush_thread();
+                return;
+            }
+        }
+        *last = Some(std::time::Instant::now());
+    }
+    *SESSIONS_PENDING.lock().unwrap() = None;
+    SESSIONS_PULL_PENDING.store(false, Ordering::SeqCst);
+
+    let mut mirror_slot = SESSIONS_MIRROR.lock().unwrap();
+    let mirror = mirror_slot.get_or_insert_with(SessionsMirror::new);
+    let pick = mirror.sync(rows);
+    let hash = pick.hash();
+    if SESSIONS_LAST_HASH.swap(hash, Ordering::SeqCst) == hash {
+        return;
+    }
+    let mut baseline = SESSIONS_BASELINE.lock().unwrap();
+    let can_delta = all_clients_support_delta() && baseline.is_some();
+    let frame = if can_delta {
+        let (upsert, remove) = pick.diff(baseline.as_ref().unwrap());
+        *baseline = Some(pick.baseline());
+        if upsert.is_empty() && remove.is_empty() {
+            return;
+        }
+        json!({ "event": "sessions_delta", "upsert": upsert, "remove": remove })
+    } else {
+        *baseline = Some(pick.baseline());
+        json!({ "event": "sessions", "sessions": pick.slim_rows() })
+    };
+    drop(baseline);
+    drop(mirror_slot);
+    send_out(encode_payload(&frame));
+}
+
 /// The most recent snapshot the throttle held back, waiting for the window to
 /// close. At most one — a newer snapshot supersedes an older one, since both
 /// describe the same thing and only the latest is true.
@@ -2279,6 +2520,23 @@ fn flush_pending_sessions() {
         // same lock — holding it across the call would deadlock.
         let last = SESSIONS_LAST_SENT.lock().unwrap();
         if last.is_some_and(|t| t.elapsed() < SESSIONS_THROTTLE) {
+            return;
+        }
+    }
+    if SESSIONS_PULL_PENDING.swap(false, Ordering::SeqCst) {
+        // The row form held nothing back; ask the host for its current rows.
+        // Taken out of the lock first: the puller ends in
+        // `publish_session_rows`, which may register a new pull.
+        let puller = SESSIONS_ROWS_PULLER.lock().unwrap().take();
+        if let Some(pull) = puller {
+            pull();
+            let mut slot = SESSIONS_ROWS_PULLER.lock().unwrap();
+            if slot.is_none() {
+                *slot = Some(pull);
+            }
+            // A newer JSON snapshot parked meanwhile is older than the rows
+            // just pulled; drop it.
+            *SESSIONS_PENDING.lock().unwrap() = None;
             return;
         }
     }
@@ -7377,6 +7635,72 @@ mod tests {
         // Still most-recent first.
         assert_eq!(ids[0], format!("done-{}", n - 1));
         assert_eq!(*ids.last().unwrap(), "open-1");
+    }
+
+    /// `SessionsMirror` must pick and slim exactly what the whole-list
+    /// `slim_sessions_snapshot` does — across the cap, subagents, external
+    /// sessions and closed tasks — before and after a row changes or goes.
+    #[test]
+    fn sessions_mirror_matches_whole_list_snapshot() {
+        use crate::session_launch::NEW_SESSION_ENTRYPOINT;
+        let mut rows: Vec<Value> = (0..SNAPSHOT_MAX_SESSIONS as u64 + 20)
+            .map(|i| {
+                json!({
+                    "id": format!("s{i}"), "taskId": format!("t{i}"), "isSubagent": false,
+                    "lastActivityMs": 1_000 + i, "entrypoint": NEW_SESSION_ENTRYPOINT,
+                    "taskOutcome": if i % 3 == 0 { Value::from("completed") } else { Value::Null },
+                    "lastMessagePreview": "x".repeat(200),
+                })
+            })
+            .collect();
+        rows.push(json!({"id": "agent-a", "isSubagent": true, "parentSessionId": "s510",
+            "lastActivityMs": 5, "entrypoint": NEW_SESSION_ENTRYPOINT}));
+        rows.push(json!({"id": "agent-orphan", "isSubagent": true, "parentSessionId": "gone",
+            "lastActivityMs": 6, "entrypoint": NEW_SESSION_ENTRYPOINT}));
+        rows.push(json!({"id": "ext", "isSubagent": false, "lastActivityMs": 9_999,
+            "entrypoint": "vscode"}));
+        rows.push(json!({"id": "old-open", "taskId": "old-open", "isSubagent": false,
+            "lastActivityMs": 1, "entrypoint": NEW_SESSION_ENTRYPOINT}));
+
+        let hashed = |rows: &[Value]| -> Vec<(String, u64, Value)> {
+            rows.iter()
+                .map(|r| (r["id"].as_str().unwrap().to_string(), snapshot_hash(r), r.clone()))
+                .collect()
+        };
+        let mut mirror = SessionsMirror::new();
+        let check = |mirror: &mut SessionsMirror, rows: &[Value]| {
+            let h = hashed(rows);
+            let pick = mirror.sync(h.iter().map(|(id, hash, v)| (id.as_str(), *hash, v)));
+            let want = slim_sessions_snapshot(&Value::Array(rows.to_vec()));
+            assert_eq!(Value::Array(pick.slim_rows()), want);
+            assert_eq!(pick.baseline(), per_id_hashes(&want));
+            pick.hash()
+        };
+        let h0 = check(&mut mirror, &rows);
+        assert!(h0 != 0);
+
+        // One row changes: it moves to the top and its preview changes.
+        rows[3]["lastActivityMs"] = json!(50_000);
+        rows[3]["lastMessagePreview"] = json!("fresh");
+        let h1 = check(&mut mirror, &rows);
+        assert_ne!(h0, h1);
+        {
+            let h = hashed(&rows);
+            let base = per_id_hashes(&slim_sessions_snapshot(&Value::Array(rows.clone())));
+            // A diff against its own baseline is empty.
+            let pick = mirror.sync(h.iter().map(|(id, hash, v)| (id.as_str(), *hash, v)));
+            let (up, rm) = pick.diff(&base);
+            assert!(up.is_empty() && rm.is_empty());
+        }
+
+        // A kept parent goes away: it and its subagent drop out.
+        rows.retain(|r| r["id"] != "s510");
+        check(&mut mirror, &rows);
+        let h = hashed(&rows);
+        let pick = mirror.sync(h.iter().map(|(id, hash, v)| (id.as_str(), *hash, v)));
+        let ids: Vec<String> = pick.slim_rows().iter().map(|r| r["id"].as_str().unwrap().to_string()).collect();
+        assert!(!ids.iter().any(|i| i == "s510" || i == "agent-a"));
+        assert!(ids.iter().any(|i| i == "old-open"));
     }
 
     #[test]

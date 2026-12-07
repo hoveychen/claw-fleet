@@ -390,7 +390,9 @@ enum CacheLookup {
     Miss,
 }
 
-fn check_session_cache(path: &Path, cache: &HashMap<String, (u64, SessionInfo)>) -> CacheLookup {
+/// Looks up one entry under the cache lock rather than taking a copy of the
+/// whole cache: a scan used to clone all ~1.5k cached rows up front.
+fn check_session_cache(path: &Path, scan_cache: &ScanCache) -> CacheLookup {
     let Some(last_modified) = fs::metadata(path).ok().and_then(|m| m.modified().ok()) else {
         return CacheLookup::Miss;
     };
@@ -410,6 +412,7 @@ fn check_session_cache(path: &Path, cache: &HashMap<String, (u64, SessionInfo)>)
         return CacheLookup::Expired;
     }
 
+    let cache = scan_cache.session_cache.lock().unwrap();
     match cache.get(path.to_string_lossy().as_ref()) {
         Some((cached_mt, cached_info)) if *cached_mt == mtime_ms => {
             CacheLookup::Hit(cached_info.clone(), age_secs)
@@ -540,14 +543,181 @@ fn registered_claude_transcripts(
     groups
 }
 
+/// What every transcript of one project dir shares while it is scanned.
+struct TranscriptCtx<'a> {
+    workspace_path: &'a str,
+    ws_name: &'a str,
+    hooks: &'a crate::hooks::HookSnapshot,
+    scan_cache: &'a ScanCache,
+}
+
+/// The row for one main-session transcript, or `None` when it lists nothing
+/// (untouched for over 7 days, or a parse that yields no session).
+///
+/// `session_pid` is the process Fleet spawned for exactly this session: its
+/// pid is always precise, and its liveness is the definitive signal.
+fn scan_main_transcript(
+    path: &Path,
+    session_id: &str,
+    session_pid: Option<u32>,
+    ctx: &TranscriptCtx,
+) -> Option<SessionInfo> {
+    let pid_precise = session_pid.is_some();
+    let exact_proc_alive = session_pid.is_some();
+    let hook_states = &ctx.hooks.states;
+    let background_tasks = || {
+        ctx.hooks
+            .background_tasks
+            .get(session_id)
+            .cloned()
+            .unwrap_or_default()
+    };
+
+    // Try session cache first (skip re-reading unchanged files).
+    match check_session_cache(path, ctx.scan_cache) {
+        CacheLookup::Expired => None,
+        CacheLookup::Hit(mut info, age) => {
+            age_out_status(&mut info, age);
+            // Re-stamp the workspace identity resolved by the caller rather
+            // than trusting the cached copy. The cache is keyed on transcript
+            // mtime, so a workspace path that was wrong when it was written
+            // (issue #105) would otherwise stay wrong — on disk, in
+            // `~/.fleet/session-cache.json`, across restarts — for as long as
+            // the session stays quiet. The caller's value is derived from the
+            // same project dir and can only be better.
+            info.workspace_path = ctx.workspace_path.to_string();
+            info.workspace_name = ctx.ws_name.to_string();
+            apply_pid_liveness(&mut info, exact_proc_alive, hook_states.get(session_id), age);
+            info.background_tasks = background_tasks();
+            info.pid = session_pid;
+            info.pid_precise = pid_precise;
+            Some(info)
+        }
+        CacheLookup::Miss => {
+            let key = path.to_string_lossy().to_string();
+            // Take the fold state in its own statement so the guard is
+            // dropped here. Inlining this into the `if let` scrutinee would
+            // keep the guard alive across the whole body — and the body locks
+            // `incr_cache` again, which self-deadlocks.
+            let prev_incr = ctx.scan_cache.incr_cache.lock().unwrap().get(&key).cloned();
+            let (mut info, incr) = parse_session_info(
+                path,
+                session_id.to_string(),
+                ctx.workspace_path.to_string(),
+                ctx.ws_name.to_string(),
+                false,
+                None,
+                None,
+                None,
+                None,
+                None,
+                session_pid,
+                pid_precise,
+                hook_states.get(session_id),
+                prev_incr,
+            )?;
+            // Cache-miss = the transcript just changed, so it is not frozen;
+            // pass age 0 so a freshly-written turn is never misread as stuck.
+            // Stuck only fires on the cache-hit path above, where `age`
+            // reflects a genuinely quiet file.
+            apply_pid_liveness(&mut info, exact_proc_alive, hook_states.get(session_id), 0.0);
+            info.background_tasks = background_tasks();
+            ctx.scan_cache
+                .session_cache
+                .lock()
+                .unwrap()
+                .insert(key.clone(), (info.last_activity_ms, info.clone()));
+            ctx.scan_cache.incr_cache.lock().unwrap().insert(key, incr);
+            Some(info)
+        }
+    }
+}
+
+/// The row for one subagent transcript (`<parent>/subagents/…/agent-*.jsonl`),
+/// or `None` when it lists nothing. `sub_pid` is the parent's live pid:
+/// subagents run in the parent's process and are never precise on their own,
+/// since the subagent alone can't be killed.
+fn scan_agent_transcript(
+    agent_path: &Path,
+    parent_session_id: &str,
+    sub_pid: Option<u32>,
+    ctx: &TranscriptCtx,
+) -> Option<SessionInfo> {
+    let agent_id = agent_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_string();
+
+    match check_session_cache(agent_path, ctx.scan_cache) {
+        CacheLookup::Expired => None,
+        CacheLookup::Hit(mut info, age) => {
+            age_out_status(&mut info, age);
+            apply_subagent_tool_liveness(&mut info, sub_pid.is_some(), age);
+            // Same re-stamp as the main-session cache hit.
+            info.workspace_path = ctx.workspace_path.to_string();
+            info.workspace_name = ctx.ws_name.to_string();
+            info.pid = sub_pid;
+            info.pid_precise = false;
+            Some(info)
+        }
+        CacheLookup::Miss => {
+            let key = agent_path.to_string_lossy().to_string();
+            // Guard dropped before the call — see `scan_main_transcript`.
+            let prev_incr = ctx.scan_cache.incr_cache.lock().unwrap().get(&key).cloned();
+
+            // The optional meta.json only feeds the parse, so it is read on a
+            // miss alone — reading it for every cached subagent was a quarter
+            // of a quiet scan (~1.9k reads).
+            let meta = fs::read_to_string(agent_path.with_extension("meta.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str::<SubagentMeta>(&s).ok());
+            let agent_type = meta.as_ref().and_then(|m| m.agent_type.clone());
+            let agent_description = meta.as_ref().and_then(|m| m.description.clone());
+            let meta_model = meta.as_ref().and_then(|m| m.model.clone());
+            let meta_thinking_level = meta.and_then(|m| m.thinking_level.clone());
+
+            let (info, incr) = parse_session_info(
+                agent_path,
+                agent_id.clone(),
+                ctx.workspace_path.to_string(),
+                ctx.ws_name.to_string(),
+                true,
+                Some(parent_session_id.to_string()),
+                agent_type,
+                agent_description,
+                meta_model,
+                meta_thinking_level,
+                sub_pid,
+                false, // subagents are never pid_precise: stop parent instead
+                ctx.hooks.states.get(&agent_id),
+                prev_incr,
+            )?;
+            ctx.scan_cache
+                .session_cache
+                .lock()
+                .unwrap()
+                .insert(key.clone(), (info.last_activity_ms, info.clone()));
+            ctx.scan_cache.incr_cache.lock().unwrap().insert(key, incr);
+            Some(info)
+        }
+    }
+}
+
+/// Is the workspace behind a project dir gone? TCC-protected paths count as
+/// present: we can't stat them without triggering a macOS permission dialog,
+/// so we never hide those (decode already left them naively decoded).
+fn workspace_is_missing(workspace_path: &str) -> bool {
+    let ws_path = Path::new(workspace_path);
+    !crate::tcc::is_tcc_protected(ws_path) && !ws_path.is_dir()
+}
+
 pub fn scan_claude_sessions(claude_dir: &Path, scan_cache: &ScanCache) -> Vec<SessionInfo> {
     let mut sessions = Vec::new();
 
     // One pass over hooks.jsonl yields both the state map and the outstanding
     // background tasks — the file is huge, so the scan must not read it twice.
     let hook_snapshot = crate::hooks::read_hook_snapshot();
-    let hook_states = &hook_snapshot.states;
-    let session_cache_snapshot = scan_cache.session_cache.lock().unwrap().clone();
 
     // Only the sessions Fleet started are listed: walk the launch registry,
     // not `projects/`. A `claude` the user opened by hand has no note and is
@@ -559,7 +729,6 @@ pub fn scan_claude_sessions(claude_dir: &Path, scan_cache: &ScanCache) -> Vec<Se
     let mut listed_subagent_dirs: HashSet<PathBuf> = HashSet::new();
 
     for (workspace_dir, members) in groups {
-
         let encoded = workspace_dir
             .file_name()
             .and_then(|n| n.to_str())
@@ -582,9 +751,7 @@ pub fn scan_claude_sessions(claude_dir: &Path, scan_cache: &ScanCache) -> Vec<Se
         // worktree that was removed. Their transcripts linger under
         // ~/.claude/projects/<encoded>/ and would otherwise show as permanently
         // RateLimited cards with a Resume button that can never work (`claude
-        // --resume` bails the moment it sees the cwd is gone). Skip TCC-protected
-        // paths: we can't stat them without triggering a macOS permission dialog,
-        // so we never hide those (decode already left them naively decoded).
+        // --resume` bails the moment it sees the cwd is gone).
         //
         // Hiding them *unconditionally* was too blunt: the Rule-3 worktree
         // workflow has an agent remove its own worktree when the plan merges, so
@@ -594,205 +761,53 @@ pub fn scan_claude_sessions(claude_dir: &Path, scan_cache: &ScanCache) -> Vec<Se
         // its pending card. So keep the recently active ones (see
         // `MISSING_WS_KEEP_MS`) and hide only the stale zombies this filter was
         // written for.
-        let ws_path = Path::new(&workspace_path);
-        let workspace_missing = !crate::tcc::is_tcc_protected(ws_path) && !ws_path.is_dir();
+        let workspace_missing = workspace_is_missing(&workspace_path);
 
         let ws_name = workspace_name(&workspace_path);
+        let ctx = TranscriptCtx {
+            workspace_path: &workspace_path,
+            ws_name: &ws_name,
+            hooks: &hook_snapshot,
+            scan_cache,
+        };
 
-        // Liveness is the launch note's pid (and its start time), per session.
-        let live_pids: HashMap<&str, u32> = members
-            .iter()
-            .filter_map(|m| Some((m.id.as_str(), m.live_pid?)))
-            .collect();
+        for m in &members {
+            // Liveness is the launch note's pid (and its start time), per session.
+            let live_pid = m.live_pid;
 
-        // Each registered session's transcript, then its subagent dir
-        // (`<id>/subagents/…`), which the loop below tells apart by kind.
-        let paths: Vec<PathBuf> = members
-            .iter()
-            .flat_map(|m| [m.transcript.clone(), workspace_dir.join(&m.id)])
-            .collect();
-
-        for path in paths {
-
-            // Workspace gone: keep only transcripts still being written to.
-            if workspace_missing && !touched_within_keep_window(&path) {
-                continue;
-            }
-
-            // Main session JSONL files
-            if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+            // Main session JSONL file. Workspace gone: keep only transcripts
+            // still being written to.
+            let path = &m.transcript;
+            if !(workspace_missing && !touched_within_keep_window(path))
+                && path.is_file()
+                && path.extension().and_then(|e| e.to_str()) == Some("jsonl")
+            {
                 let session_id = path
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .unwrap_or_default()
                     .to_string();
-
-                // The process Fleet spawned for exactly this session: its pid
-                // is always precise, and its liveness is the definitive signal.
-                let session_pid = live_pids.get(session_id.as_str()).copied();
-                let pid_precise = session_pid.is_some();
-                let exact_proc_alive = session_pid.is_some();
-
-                // Try session cache first (skip re-reading unchanged files).
-                let lookup = check_session_cache(&path, &session_cache_snapshot);
-                if let CacheLookup::Expired = lookup {
-                    // Fall through to the subagent dir: it is a separate path.
-                } else if let CacheLookup::Hit(mut info, age) = lookup {
-                    age_out_status(&mut info, age);
-                    // Re-stamp the workspace identity resolved above rather than
-                    // trusting the cached copy. The cache is keyed on transcript
-                    // mtime, so a workspace path that was wrong when it was
-                    // written (issue #105) would otherwise stay wrong — on disk,
-                    // in `~/.fleet/session-cache.json`, across restarts —  for as
-                    // long as the session stays quiet. This scan's value is
-                    // derived from the same project dir and can only be better.
-                    info.workspace_path = workspace_path.clone();
-                    info.workspace_name = ws_name.clone();
-                    apply_pid_liveness(
-                        &mut info,
-                        exact_proc_alive,
-                        hook_states.get(&session_id),
-                        age,
-                    );
-                    info.background_tasks = hook_snapshot
-                        .background_tasks
-                        .get(&session_id)
-                        .cloned()
-                        .unwrap_or_default();
-                    info.pid = session_pid;
-                    info.pid_precise = pid_precise;
+                if let Some(info) = scan_main_transcript(path, &session_id, live_pid, &ctx) {
                     sessions.push(info);
-                } else {
-                    let key = path.to_string_lossy().to_string();
-                    // Take the fold state in its own statement so the guard is
-                    // dropped here. Inlining this into the `if let` scrutinee
-                    // would keep the guard alive across the whole body — and the
-                    // body locks `incr_cache` again, which self-deadlocks.
-                    let prev_incr = scan_cache.incr_cache.lock().unwrap().get(&key).cloned();
-
-                    if let Some((mut info, incr)) = parse_session_info(
-                        &path,
-                        session_id.clone(),
-                        workspace_path.clone(),
-                        ws_name.clone(),
-                        false,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        session_pid,
-                        pid_precise,
-                        hook_states.get(&session_id),
-                        prev_incr,
-                    ) {
-                        // Cache-miss = the transcript just changed, so it is not
-                        // frozen; pass age 0 so a freshly-written turn is never
-                        // misread as stuck. Stuck only fires on the cache-hit path
-                        // above, where `age` reflects a genuinely quiet file.
-                        apply_pid_liveness(
-                            &mut info,
-                            exact_proc_alive,
-                            hook_states.get(&session_id),
-                            0.0,
-                        );
-                        info.background_tasks = hook_snapshot
-                            .background_tasks
-                            .get(&session_id)
-                            .cloned()
-                            .unwrap_or_default();
-                        scan_cache
-                            .session_cache
-                            .lock()
-                            .unwrap()
-                            .insert(key.clone(), (info.last_activity_ms, info.clone()));
-                        scan_cache.incr_cache.lock().unwrap().insert(key, incr);
-                        sessions.push(info);
-                    }
                 }
             }
 
-            // Subagent directories: <session-uuid>/subagents/agent-*.jsonl
-            if path.is_dir() {
-                let parent_session_id = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or_default()
-                    .to_string();
-
-                let subagents_dir = path.join("subagents");
-                let Some(agent_paths) = list_agent_transcripts(&subagents_dir, scan_cache) else {
-                    continue;
-                };
-                listed_subagent_dirs.insert(subagents_dir);
-
-                for agent_path in agent_paths {
-                    let agent_id = agent_path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or_default()
-                        .to_string();
-
-                    // Subagents run in the parent's process; never precise on their
-                    // own since we can't kill just the subagent independently.
-                    let sub_pid = live_pids.get(parent_session_id.as_str()).copied();
-
-                    // Try session cache first for subagents too.
-                    let lookup = check_session_cache(&agent_path, &session_cache_snapshot);
-                    if let CacheLookup::Expired = lookup {
-                        continue;
-                    }
-                    if let CacheLookup::Hit(mut info, age) = lookup {
-                        age_out_status(&mut info, age);
-                        apply_subagent_tool_liveness(&mut info, sub_pid.is_some(), age);
-                        // Same re-stamp as the main-session cache hit above.
-                        info.workspace_path = workspace_path.clone();
-                        info.workspace_name = ws_name.clone();
-                        info.pid = sub_pid;
-                        info.pid_precise = false;
-                        sessions.push(info);
-                    } else {
-                        let key = agent_path.to_string_lossy().to_string();
-                        // Guard dropped before the call — see the note at the
-                        // main-session call site.
-                        let prev_incr = scan_cache.incr_cache.lock().unwrap().get(&key).cloned();
-
-                        // The optional meta.json only feeds the parse, so it is
-                        // read on a miss alone — reading it for every cached
-                        // subagent was a quarter of a quiet scan (~1.9k reads).
-                        let meta = fs::read_to_string(agent_path.with_extension("meta.json"))
-                            .ok()
-                            .and_then(|s| serde_json::from_str::<SubagentMeta>(&s).ok());
-                        let agent_type = meta.as_ref().and_then(|m| m.agent_type.clone());
-                        let agent_description = meta.as_ref().and_then(|m| m.description.clone());
-                        let meta_model = meta.as_ref().and_then(|m| m.model.clone());
-                        let meta_thinking_level = meta.and_then(|m| m.thinking_level.clone());
-
-                        if let Some((info, incr)) = parse_session_info(
-                            &agent_path,
-                            agent_id.clone(),
-                            workspace_path.clone(),
-                            ws_name.clone(),
-                            true,
-                            Some(parent_session_id.clone()),
-                            agent_type,
-                            agent_description,
-                            meta_model,
-                            meta_thinking_level,
-                            sub_pid,
-                            false, // subagents are never pid_precise: stop parent instead
-                            hook_states.get(&agent_id),
-                            prev_incr,
-                        ) {
-                            scan_cache
-                                .session_cache
-                                .lock()
-                                .unwrap()
-                                .insert(key.clone(), (info.last_activity_ms, info.clone()));
-                            scan_cache.incr_cache.lock().unwrap().insert(key, incr);
-                            sessions.push(info);
-                        }
-                    }
+            // Subagent directory: <session-uuid>/subagents/agent-*.jsonl
+            let sub_root = workspace_dir.join(&m.id);
+            if workspace_missing && !touched_within_keep_window(&sub_root) {
+                continue;
+            }
+            if !sub_root.is_dir() {
+                continue;
+            }
+            let subagents_dir = sub_root.join("subagents");
+            let Some(agent_paths) = list_agent_transcripts(&subagents_dir, scan_cache) else {
+                continue;
+            };
+            listed_subagent_dirs.insert(subagents_dir);
+            for agent_path in agent_paths {
+                if let Some(info) = scan_agent_transcript(&agent_path, &m.id, live_pid, &ctx) {
+                    sessions.push(info);
                 }
             }
         }
@@ -852,6 +867,213 @@ pub fn scan_claude_sessions(claude_dir: &Path, scan_cache: &ScanCache) -> Vec<Se
     }
 
     sessions
+}
+
+/// The outcome of [`scan_claude_paths`]: rows to insert or replace (keyed on
+/// `jsonl_path`), and transcript paths whose row must go.
+#[derive(Debug, Default)]
+pub struct PathScan {
+    pub upserts: Vec<SessionInfo>,
+    pub removed_paths: Vec<String>,
+}
+
+/// Where a transcript path sits in `projects/`.
+enum TranscriptKind {
+    /// `<projdir>/<id>.jsonl`
+    Main { projdir: PathBuf, id: String },
+    /// `<projdir>/<parent>/subagents/[workflows/<run>/]agent-*.jsonl`
+    Agent { projdir: PathBuf, parent: String },
+}
+
+/// The main transcript (`<projdir>/<parent>.jsonl`) of the session a subagent
+/// transcript belongs to; `None` for anything that is not a subagent transcript.
+pub fn parent_transcript_of(path: &Path) -> Option<PathBuf> {
+    match classify_transcript(path)? {
+        TranscriptKind::Agent { projdir, parent } => Some(projdir.join(format!("{parent}.jsonl"))),
+        TranscriptKind::Main { .. } => None,
+    }
+}
+
+fn classify_transcript(path: &Path) -> Option<TranscriptKind> {
+    if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+        return None;
+    }
+    let name_of = |p: &Path| p.file_name().and_then(|n| n.to_str()).map(str::to_string);
+    let file = name_of(path)?;
+    let dir = path.parent()?;
+    let subagents = if name_of(dir).as_deref() == Some("subagents") {
+        Some(dir)
+    } else {
+        // `subagents/workflows/<run>/agent-*.jsonl`
+        let workflows = dir.parent()?;
+        let subagents = workflows.parent()?;
+        (name_of(workflows).as_deref() == Some("workflows")
+            && name_of(subagents).as_deref() == Some("subagents"))
+        .then_some(subagents)
+    };
+    match subagents {
+        Some(subagents) if file.starts_with("agent-") => {
+            let parent_dir = subagents.parent()?;
+            Some(TranscriptKind::Agent {
+                parent: name_of(parent_dir)?,
+                projdir: parent_dir.parent()?.to_path_buf(),
+            })
+        }
+        Some(_) => None,
+        None => Some(TranscriptKind::Main {
+            projdir: dir.to_path_buf(),
+            id: path.file_stem()?.to_str()?.to_string(),
+        }),
+    }
+}
+
+/// Rescan just `paths` — Claude transcripts the file watcher saw change, plus
+/// whatever the caller wants re-derived (age-out, liveness) — instead of every
+/// registered transcript.
+///
+/// Each path yields exactly the row a full [`scan_claude_sessions`] would
+/// derive for it, with one launch note read instead of the whole registry and
+/// one cache entry looked up instead of the whole cache cloned. For an
+/// unchanged file that is a `stat` plus the cache-hit path, so re-deriving a
+/// quiet row costs microseconds.
+///
+/// Deliberately left to the next full scan: the cross-row passes (subagent
+/// promotion and rollup — the caller runs them over the rows it splices),
+/// pruning the caches of transcripts nobody mentions, and persisting the cache.
+pub fn scan_claude_paths(claude_dir: &Path, scan_cache: &ScanCache, paths: &[PathBuf]) -> PathScan {
+    let mut out = PathScan::default();
+    if paths.is_empty() {
+        return out;
+    }
+    let hook_snapshot = crate::hooks::read_hook_snapshot();
+    let projects_dir = claude_dir.join("projects");
+    let mut seen: HashSet<&Path> = HashSet::new();
+    for path in paths {
+        if !seen.insert(path.as_path()) {
+            continue;
+        }
+        match scan_one_path(&projects_dir, scan_cache, &hook_snapshot, path) {
+            PathRow::Row(info) => out.upserts.push(info),
+            PathRow::Gone => {
+                let key = path.to_string_lossy().to_string();
+                scan_cache.session_cache.lock().unwrap().remove(&key);
+                scan_cache.incr_cache.lock().unwrap().remove(&key);
+                out.removed_paths.push(key);
+            }
+            PathRow::Defer => {}
+        }
+    }
+    out
+}
+
+enum PathRow {
+    Row(SessionInfo),
+    /// The path lists no row (any more).
+    Gone,
+    /// Can't be settled from this path alone; the next full scan decides.
+    Defer,
+}
+
+fn scan_one_path(
+    projects_dir: &Path,
+    scan_cache: &ScanCache,
+    hooks: &crate::hooks::HookSnapshot,
+    path: &Path,
+) -> PathRow {
+    let Some(kind) = classify_transcript(path) else {
+        return PathRow::Defer;
+    };
+    let (projdir, main_id) = match &kind {
+        TranscriptKind::Main { projdir, id } => (projdir, id),
+        TranscriptKind::Agent { projdir, parent } => (projdir, parent),
+    };
+    let Some(spec) = crate::launch_spec::get(main_id) else {
+        return PathRow::Gone;
+    };
+    if spec.kind.as_deref() == Some("fork") {
+        return PathRow::Gone;
+    }
+    match spec.source.as_deref() {
+        Some("claude") => {}
+        // `registry()` fills a missing source from the agent stores; that is
+        // the full scan's business.
+        None => return PathRow::Defer,
+        Some(_) => return PathRow::Gone,
+    }
+    // The full scan lists a session at its recorded transcript only, and its
+    // subagents under that transcript's dir.
+    let main_transcript = projdir.join(format!("{main_id}.jsonl"));
+    match spec.transcript.as_deref() {
+        Some(stored) if Path::new(stored) != main_transcript => {
+            // Under the default projects dir a mismatch means another copy;
+            // anywhere else (an incognito config dir) defer to the full scan.
+            return if projdir.starts_with(projects_dir) {
+                PathRow::Gone
+            } else {
+                PathRow::Defer
+            };
+        }
+        Some(_) => {}
+        None => {
+            if main_transcript.is_file() {
+                crate::launch_spec::note_transcript(main_id, &main_transcript.to_string_lossy());
+            }
+        }
+    }
+    if !main_transcript.is_file() {
+        return PathRow::Gone;
+    }
+    if !path.is_file() {
+        return PathRow::Gone;
+    }
+
+    // Workspace identity: the spawn's own workspace when it names this dir,
+    // else the cached row's (resolved by an earlier full scan), else the
+    // healed decode — the same precedence the full scan reaches.
+    let encoded = projdir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    let cached_ws = || {
+        scan_cache
+            .session_cache
+            .lock()
+            .unwrap()
+            .get(path.to_string_lossy().as_ref())
+            .map(|(_, info)| info.workspace_path.clone())
+    };
+    let workspace_path = spec
+        .workspace
+        .as_deref()
+        .filter(|w| encode_workspace_path(w) == encoded)
+        .map(str::to_string)
+        .or_else(cached_ws)
+        .unwrap_or_else(|| heal_workspace_path(projdir, decode_workspace_path(encoded)));
+    if workspace_is_missing(&workspace_path) {
+        let keep_probe = match &kind {
+            TranscriptKind::Main { .. } => path.to_path_buf(),
+            TranscriptKind::Agent { parent, .. } => projdir.join(parent),
+        };
+        if !touched_within_keep_window(&keep_probe) {
+            return PathRow::Gone;
+        }
+    }
+    let ws_name = workspace_name(&workspace_path);
+    let ctx = TranscriptCtx {
+        workspace_path: &workspace_path,
+        ws_name: &ws_name,
+        hooks,
+        scan_cache,
+    };
+    let live_pid = spec.live_pid();
+    let row = match &kind {
+        TranscriptKind::Main { id, .. } => scan_main_transcript(path, id, live_pid, &ctx),
+        TranscriptKind::Agent { parent, .. } => scan_agent_transcript(path, parent, live_pid, &ctx),
+    };
+    match row {
+        Some(info) => PathRow::Row(info),
+        None => PathRow::Gone,
+    }
 }
 
 /// Sort sessions: active first, then by created_at_ms asc.
@@ -1077,6 +1299,16 @@ pub(crate) fn test_session(id: &str) -> SessionInfo {
 /// back off disk with these fields unset, so skipping an enricher silently
 /// clears whatever the human had set.
 pub fn enrich_all(sessions: &mut [SessionInfo]) {
+    enrich_rows(sessions);
+    // Last: it rolls up statuses, watches and outcomes stamped above.
+    crate::task_model::enrich_summaries(sessions);
+}
+
+/// Every enricher of [`enrich_all`] that stamps a row from that row alone —
+/// all but the task summaries, which roll up whole tasks. What an incremental
+/// round runs over the rows it touched; it then recomputes the summaries of
+/// just the affected tasks (`task_model::enrich_summaries_for`).
+pub fn enrich_rows(sessions: &mut [SessionInfo]) {
     crate::incognito::enrich_sessions(sessions);
     crate::handoff::enrich_sessions(sessions);
     crate::task_model::enrich_sessions(sessions);
@@ -1092,8 +1324,6 @@ pub fn enrich_all(sessions: &mut [SessionInfo]) {
     crate::mirror_guard::enrich_sessions(sessions);
     // After every status override above.
     settle_current_tool(sessions);
-    // Last: it rolls up statuses, watches and outcomes stamped above.
-    crate::task_model::enrich_summaries(sessions);
 }
 
 /// Drop `current_tool` from sessions whose final status says no tool is in
