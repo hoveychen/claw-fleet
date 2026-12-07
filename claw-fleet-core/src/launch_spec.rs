@@ -515,11 +515,23 @@ pub fn live_pid_or_scan(session_id: &str) -> Option<u32> {
     live_pid_or_scan_with(session_id, crate::session::scan_cli_processes)
 }
 
+/// [`live_pid_or_scan`] for a note the caller already read.
+pub fn live_pid_or_scan_spec(session_id: &str, spec: &LaunchSpec) -> Option<u32> {
+    live_pid_or_scan_spec_with(session_id, spec, crate::session::scan_cli_processes)
+}
+
 fn live_pid_or_scan_with(
     session_id: &str,
     scan: impl FnOnce() -> Vec<crate::session::CliProcess>,
 ) -> Option<u32> {
-    let spec = get(session_id)?;
+    live_pid_or_scan_spec_with(session_id, &get(session_id)?, scan)
+}
+
+fn live_pid_or_scan_spec_with(
+    session_id: &str,
+    spec: &LaunchSpec,
+    scan: impl FnOnce() -> Vec<crate::session::CliProcess>,
+) -> Option<u32> {
     if spec.pid.is_some() {
         return spec.live_pid();
     }

@@ -40,6 +40,8 @@ use crate::agent_source::{AgentSource, ResumeSpec, SpawnSpec, WatchStrategy};
 use crate::session::{SessionInfo, SessionStatus, TurnEnd};
 use crate::session_launch::SpawnSessionResponse;
 
+mod run_cache;
+
 /// Config / `agent_source` / api name of this source.
 pub const SOURCE_NAME: &str = "agy";
 /// URI scheme of an agy session's `jsonl_path` (there is no jsonl file).
@@ -953,12 +955,12 @@ impl RunRecord {
         None
     }
 
-    fn ended(&self) -> bool {
+    pub(crate) fn ended(&self) -> bool {
         self.meta.settled_clean || self.outcome.status.is_some() || self.meta.ended_ms.is_some()
     }
 }
 
-fn last_non_empty_line(text: &str) -> Option<String> {
+pub(crate) fn last_non_empty_line(text: &str) -> Option<String> {
     text.lines()
         .map(str::trim)
         .rfind(|l| !l.is_empty())
@@ -1991,7 +1993,12 @@ fn apply_launch_env(cmd: &mut std::process::Command, run_id: &str, conversation:
 
 /// Every Fleet run record on this machine, oldest first.
 pub fn runs() -> Option<Vec<RunRecord>> {
-    runs_dir().map(|d| load_runs(&d))
+    cached_runs().map(|r| r.records.clone())
+}
+
+/// [`runs`] without the copy, from the process-wide record cache.
+fn cached_runs() -> Option<std::sync::Arc<run_cache::Runs>> {
+    runs_dir().map(|d| run_cache::runs(&d))
 }
 
 /// The session a Fleet-launched agy process belongs to, from the run id Fleet
@@ -2024,7 +2031,7 @@ fn runs_of(runs: &[RunRecord], session_id: &str) -> Vec<RunRecord> {
 /// Fleet-owned gate of follow-up queues and parked cards, and agy keeps no
 /// other record Fleet can read ownership from.
 pub fn fleet_owned_cwd(session_id: &str) -> Option<String> {
-    fleet_owned_cwd_in(&runs()?, session_id)
+    fleet_owned_cwd_in(&cached_runs()?.records, session_id)
 }
 
 fn fleet_owned_cwd_in(runs: &[RunRecord], session_id: &str) -> Option<String> {
@@ -2042,7 +2049,11 @@ fn fleet_owned_cwd_in(runs: &[RunRecord], session_id: &str) -> Option<String> {
 /// agy turns carry no `--resume <id>` in their argv and are not in the launch
 /// registry's pid column, so the Claude/Codex lookups never find them.
 pub fn live_turn_pid(session_id: &str) -> Option<u32> {
-    live_turn_pid_in(&runs()?, session_id, &crate::session::is_process_alive)
+    live_turn_pid_in(
+        &cached_runs()?.records,
+        session_id,
+        &crate::session::is_process_alive,
+    )
 }
 
 fn live_turn_pid_in(
@@ -2166,42 +2177,13 @@ pub fn probe_session(session_id: &str) -> Option<AgyProbe> {
 }
 
 fn load_runs_for_session(dir: &Path, session_id: &str) -> Vec<(RunRecord, Option<u64>)> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut matched: Vec<(RunRecord, Option<u64>)> = entries
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "json"))
-        .filter_map(|p| {
-            let meta: RunMeta = serde_json::from_slice(&std::fs::read(&p).ok()?).ok()?;
-            // Skip runs whose meta already names a *different* conversation so
-            // we don't read unrelated `.out` files on every poll.
-            if let Some(conv) = meta.conversation_id.as_deref().filter(|s| !s.is_empty()) {
-                if conv != session_id {
-                    return None;
-                }
-            }
-            let out_path = p.with_extension("out");
-            let out = std::fs::read_to_string(&out_path).unwrap_or_default();
-            let outcome = parse_run_output(&out);
-            let record = RunRecord {
-                meta,
-                outcome,
-                stderr_tail: None,
-            };
-            if record.session_key() != session_id {
-                return None;
-            }
-            let err = std::fs::read_to_string(p.with_extension("err")).unwrap_or_default();
-            let mut record = record;
-            record.outcome.absorb_stderr(&err);
-            record.stderr_tail = last_non_empty_line(&err);
-            Some((record, mtime_ms(&out_path)))
-        })
-        .collect();
-    matched.sort_by_key(|(r, _)| r.meta.started_ms);
-    matched
+    let runs = run_cache::runs(dir);
+    runs.records
+        .iter()
+        .zip(&runs.out_mtime_ms)
+        .filter(|(r, _)| r.session_key() == session_id)
+        .map(|(r, m)| (r.clone(), *m))
+        .collect()
 }
 
 fn agy_error_verdict(r: &RunRecord, err: &str) -> crate::session_probe::TailVerdict {
@@ -2509,7 +2491,7 @@ impl AgentSource for AgySource {
         };
         let runs = match runs_dir() {
             Some(d) => {
-                let mut runs = load_runs(&d);
+                let mut runs = run_cache::runs(&d).records.clone();
                 settle_orphan_runs(&d, &mut runs, &crate::session::is_process_alive);
                 if let Some(conv_dir) = home.as_ref().map(|h| h.join("conversations")) {
                     settle_stuck_runs(
@@ -2535,7 +2517,7 @@ impl AgentSource for AgySource {
 
     fn get_messages(&self, path: &str) -> Result<Vec<Value>, String> {
         let key = key_of(path);
-        let runs = runs_dir().map(|d| load_runs(&d)).unwrap_or_default();
+        let runs = runs().unwrap_or_default();
         let conv = (!key.starts_with(RUN_ID_PREFIX))
             .then(|| conversation_db(key))
             .flatten()
