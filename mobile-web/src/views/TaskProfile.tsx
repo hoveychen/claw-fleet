@@ -41,15 +41,21 @@ export function TaskTypeChip({ profile }: { profile: TaskProfileBrief | null | u
   );
 }
 
+/** The task goal (with the boss's editor) and, under it, the relay chain's
+ *  stage goal — two lines, never merged: a task without a goal shows its
+ *  empty state, not the stage. */
 export function TaskProfileSection({
   sessionId,
   profile,
   client,
   splitFrom,
   onOpenTask,
+  stageGoal,
 }: {
   sessionId: string;
   profile: TaskProfileBrief | null | undefined;
+  /** The relay chain's stage goal (`TaskSummary.stageGoal`). */
+  stageGoal?: string | null;
   /** The task this one was split off from (`fleet__task action=split`). */
   splitFrom?: SplitFromRef | null;
   /** Open the source task; omitted, the "split from" line is plain text. */
@@ -119,9 +125,18 @@ export function TaskProfileSection({
             </button>
           )}
         </div>
-        <div className={saved?.goal ? styles.goal : styles.goalEmpty}>
-          {saved?.goal || t("还没定目标")}
+        <div className={styles.goalLabel}>{t("任务目标")}</div>
+        <div className={saved?.goal ? styles.goal : styles.goalEmpty} data-testid="task-goal">
+          {saved?.goal || t("未写任务目标")}
         </div>
+        {stageGoal && (
+          <>
+            <div className={styles.goalLabel}>{t("阶段目标")}</div>
+            <div className={styles.stageGoal} data-testid="stage-goal">
+              {stageGoal}
+            </div>
+          </>
+        )}
         {splitFrom && (
           <button
             type="button"
@@ -157,7 +172,7 @@ export function TaskProfileSection({
         ))}
       </div>
       <label className={styles.field}>
-        <span className={styles.label}>{t("目标")}</span>
+        <span className={styles.label}>{t("任务目标")}</span>
         <textarea
           className={styles.input}
           rows={3}

@@ -255,6 +255,12 @@ pub struct TaskSummary {
     /// with that task's display title so a client can link back to it.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub split_from: Option<SplitFromRef>,
+    /// The stage goal: the `--goal` of the relay chain the main conversation's
+    /// newest hop sits on. Context for the step in hand, never the task's
+    /// finish line — that is `profile.goal`, and a client must not show this in
+    /// its place.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub stage_goal: Option<String>,
 }
 
 /// Where a split-off task came from: the source task's id (its first hop's
@@ -408,6 +414,37 @@ pub fn enrich_summaries(sessions: &mut [SessionInfo]) {
         |task| profiles.get(task).map(Into::into),
         |task| notes.get(task)?.split_from_task.clone(),
     );
+    let goals = crate::handoff::chain_goal_index();
+    stamp_stage_goals(sessions, |chain| goals.get(chain).cloned());
+}
+
+/// Stamp [`TaskSummary::stage_goal`] from the relay chain of each task's
+/// newest main-line hop. Runs after [`stamp_summaries`]; `goal_of` resolves a
+/// chain id to its goal — injected for tests.
+fn stamp_stage_goals(sessions: &mut [SessionInfo], goal_of: impl Fn(&str) -> Option<String>) {
+    let mut newest: HashMap<String, (u64, String)> = HashMap::new();
+    for s in sessions.iter() {
+        let (Some(task), None, Some(h)) = (&s.task_id, &s.parent_task_id, &s.handoff) else {
+            continue;
+        };
+        let slot = newest.entry(task.clone()).or_insert((0, String::new()));
+        if slot.1.is_empty() || s.created_at_ms >= slot.0 {
+            *slot = (s.created_at_ms, h.chain_id.clone());
+        }
+    }
+    let goals: HashMap<String, String> = newest
+        .into_iter()
+        .filter_map(|(task, (_, chain))| {
+            goal_of(&chain)
+                .filter(|g| !g.trim().is_empty())
+                .map(|g| (task, g))
+        })
+        .collect();
+    for s in sessions.iter_mut() {
+        if let (Some(sum), Some(task)) = (s.task_summary.as_mut(), s.task_id.as_deref()) {
+            sum.stage_goal = goals.get(task).cloned();
+        }
+    }
 }
 
 /// Refresh just the profile slice of already-stamped summaries, after a
@@ -822,6 +859,38 @@ mod tests {
             "a source no longer scanned still links by id"
         );
         assert_eq!(rows[0].task_summary.as_ref().and_then(|s| s.split_from.clone()), None);
+    }
+
+    #[test]
+    fn stage_goal_comes_from_the_newest_main_hop_chain_and_never_from_a_subtask() {
+        use crate::handoff::SessionHandoffInfo;
+        let g = TaskGraph::new(vec![ids(&["a1", "a2"]), ids(&["b1", "b2"])], vec![edge("b1", "a2")]);
+        let on = |id: &str, created: u64, chain: Option<&str>| SessionInfo {
+            id: id.into(),
+            created_at_ms: created,
+            handoff: chain.map(|c| SessionHandoffInfo { chain_id: c.into(), hop: 1, chain_len: 2 }),
+            ..Default::default()
+        };
+        let mut rows = vec![
+            on("a1", 100, Some("old")),
+            on("a2", 200, Some("main")),
+            on("b1", 150, Some("sub")),
+            on("b2", 300, Some("sub")),
+            on("lone", 10, None),
+        ];
+        stamp(&g, &mut rows);
+        stamp_summaries(&mut rows, |_| None, |_| None, |_| None, |_| None);
+        stamp_stage_goals(&mut rows, |chain| match chain {
+            "old" => Some("stale stage".into()),
+            "main" => Some("ship the UI".into()),
+            "sub" => Some("subtask stage".into()),
+            _ => None,
+        });
+        let stage = |i: usize| rows[i].task_summary.as_ref().and_then(|s| s.stage_goal.clone());
+        assert_eq!(stage(0).as_deref(), Some("ship the UI"), "every main hop carries the newest chain's goal");
+        assert_eq!(stage(1).as_deref(), Some("ship the UI"));
+        assert!(rows[2].task_summary.is_none(), "a sub-task carries no summary");
+        assert_eq!(stage(4), None, "no chain, no stage goal");
     }
 
     #[test]

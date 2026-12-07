@@ -356,7 +356,8 @@ lastActivityMs: number,
 costUsd: number, 
 subtaskSteps?: Array<SubtaskStep>, 
 profile?: TaskProfileBrief | null, 
-splitFrom?: SplitFromRef | null, };
+splitFrom?: SplitFromRef | null, 
+stageGoal?: string | null, };
 
 export type SubtaskStep = { 
 taskId: string, planId: string, 
@@ -619,7 +620,8 @@ violations: Array<LessonViolation>, };
 
 export type DriftVerdict = "on_track" | "polishing" | "goal_shifted" | "unclear";
 
-export type DriftCheck = { chainId: string, workspacePath: string, workspaceName: string, planId: string | null, goal: string, 
+export type DriftCheck = { chainId: string, workspacePath: string, workspaceName: string, planId: string | null, 
+goal: string, 
 sessionCount: number, 
 latestSessionId: string, verdict: DriftVerdict, 
 evidence: string, 

@@ -66,6 +66,26 @@
   color: var(--color-text-dim);
 }
 
+.goalLabel {
+  margin-top: 10px;
+  font-size: var(--t-meta, 11px);
+  color: var(--color-text-dim);
+}
+
+.goalLabel + .goal,
+.goalLabel + .goalEmpty,
+.goalLabel + .stageGoal {
+  margin-top: 2px;
+}
+
+/* The stage goal is context for the step in hand, so it reads quieter. */
+.stageGoal {
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--color-text-secondary, var(--color-text-dim));
+  overflow-wrap: anywhere;
+}
+
 .editor {
   display: flex;
   flex-direction: column;
