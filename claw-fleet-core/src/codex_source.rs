@@ -656,6 +656,20 @@ fn extract_first_user_prompt(lines: &[Value]) -> Option<String> {
     None
 }
 
+/// [`extract_first_user_prompt`] over the head of a rollout file: the first
+/// `max_lines` lines, read without loading the whole rollout.
+pub(crate) fn first_user_prompt_in_rollout(path: &Path, max_lines: usize) -> Option<String> {
+    use std::io::{BufRead, BufReader};
+    let file = std::fs::File::open(path).ok()?;
+    let lines: Vec<Value> = BufReader::new(file)
+        .lines()
+        .take(max_lines)
+        .map_while(Result::ok)
+        .filter_map(|l| serde_json::from_str(&l).ok())
+        .collect();
+    extract_first_user_prompt(&lines)
+}
+
 /// Extract the last text content for preview from the session.
 fn extract_last_text(lines: &[Value]) -> Option<String> {
     for line in lines.iter().rev() {

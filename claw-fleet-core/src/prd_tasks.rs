@@ -2364,24 +2364,30 @@ fn render_chain_goal_block(session_id: Option<&str>) -> Option<String> {
     task_lead_for(&crate::task_model::TaskGraph::load(), session_id?, "", "zh").goal_block
 }
 
-/// The task-level part of the lead section: the goal line (with the task's
-/// type and, for a main conversation, the goal-drift test) and the workflow
-/// block for the task's type.
+/// The task-level part of the lead section: the goal block (task goal, the
+/// current stage's goal, and for a main conversation the goal-drift test) and
+/// the workflow block for the task's type.
 ///
-/// The goal sits in the per-turn injection rather than only in a successor's
+/// The goals sit in the per-turn injection rather than only in a successor's
 /// opening prompt because the opening prompt is the first thing a compaction
-/// summarises away — and a 26-hop chain is exactly where the objective gets
-/// lost. It comes from the task profile when this session is a task's main
-/// line and the profile has one, else from the relay chain — chains recorded
-/// before task profiles existed keep rendering as before.
+/// summarises away — and a long relay chain is exactly where the objective
+/// gets lost.
 struct TaskLead {
     goal_block: Option<String>,
     workflow: Option<String>,
 }
 
-/// Resolve [`TaskLead`] for `sid`. A sub-task reads the profile of the task it
-/// belongs to for the workflow, but its goal line stays its own chain's — the
-/// task's goal is the main conversation's finish line, not the sub-task's.
+/// Resolve [`TaskLead`] for `sid`.
+///
+/// Two goals, never conflated: the **task goal** (the task profile's, the
+/// finish line and the split test) and the **stage goal** (the relay chain's,
+/// written by a hop's `--goal`, the step in hand). A main line without a task
+/// goal is anchored on the boss's first message instead, and told to write the
+/// goal down; a stage goal never stands in for it.
+///
+/// A sub-task reads the profile of the task it belongs to for the workflow,
+/// but gets only its own chain's stage line — the task's goal is the main
+/// conversation's finish line, and the sub-task's is the brief it opened with.
 fn task_lead_for(
     graph: &crate::task_model::TaskGraph,
     sid: &str,
@@ -2395,23 +2401,32 @@ fn task_lead_for(
     let task_type = profile.as_ref().map(|p| p.task_type).unwrap_or_default();
 
     let chain = crate::handoff::chain_containing(sid);
-    let profile_goal = (!is_subtask)
-        .then(|| profile.as_ref().and_then(|p| p.goal.clone()))
-        .flatten()
+    let position = chain
+        .as_ref()
+        .and_then(|c| c.hop_of(sid).map(|hop| (hop, c.session_ids().len())));
+    let stage = chain
+        .as_ref()
+        .and_then(|c| c.goal.clone())
         .filter(|g| !g.trim().is_empty());
-    let goal = profile_goal.or_else(|| chain.as_ref().and_then(|c| c.goal.clone()));
-    let goal_block = goal.map(|goal| {
-        let position = chain
+    let goal_block = if is_subtask {
+        stage.map(|stage| render_subtask_stage_line(&stage, position))
+    } else {
+        let task_goal = profile
             .as_ref()
-            .and_then(|c| c.hop_of(sid).map(|hop| (hop, c.session_ids().len())));
-        let label = profile.as_ref().map(|_| wf::type_label(task_type, locale));
-        let mut block = render_goal_lines(&goal, position, label);
-        if !is_subtask {
+            .and_then(|p| p.goal.clone())
+            .filter(|g| !g.trim().is_empty());
+        // Nothing to say for a lone session with no goal of either kind.
+        (task_goal.is_some() || stage.is_some() || position.is_some()).then(|| {
+            let finish = crate::task_profile::pick_finish_line(task_goal, || {
+                crate::task_origin::first_user_words(&place.task_id)
+            });
+            let label = profile.as_ref().map(|_| wf::type_label(task_type, locale));
+            let mut block = render_goal_lines(finish.as_ref(), stage.as_deref(), position, label);
             block.push('\n');
             block.push_str(&wf::drift_line(title, locale));
-        }
-        block
-    });
+            block
+        })
+    };
     let profiled_type = profile.as_ref().map(|p| p.task_type);
     let workflow = workflow_for(profiled_type, is_subtask, title, locale);
     TaskLead {
@@ -2420,27 +2435,73 @@ fn task_lead_for(
     }
 }
 
-/// Body of the goal block; `position` is `(hop, chain length)` when the
-/// session sits on a relay chain, `type_label` the task's type when it has a
-/// profile.
-fn render_goal_lines(goal: &str, position: Option<(u32, usize)>, type_label: Option<&str>) -> String {
+/// Body of a main conversation's goal block. `finish` is the task's finish
+/// line (its goal, or the boss's opening words when none is written), `stage`
+/// the relay chain's current stage goal, `position` `(hop, chain length)` when
+/// the session sits on a relay chain, `type_label` the task's type when it has
+/// a profile.
+fn render_goal_lines(
+    finish: Option<&crate::task_profile::FinishLine>,
+    stage: Option<&str>,
+    position: Option<(u32, usize)>,
+    type_label: Option<&str>,
+) -> String {
+    use crate::task_profile::FinishLine;
     let kind = type_label.map(|t| format!("（类型：{t}）")).unwrap_or_default();
-    let head = match position {
-        Some((hop, len)) => format!("本链目标（你是第 {hop}/{len} 棒）：{goal}{kind}"),
-        None => format!("本任务目标：{goal}{kind}"),
+    let mut lines = Vec::new();
+    match finish {
+        Some(FinishLine::Goal(goal)) => lines.push(format!("本任务目标：{goal}{kind}")),
+        Some(FinishLine::OpeningWords(words)) => {
+            lines.push(format!(
+                "本任务还没写下目标{kind}。老板在这个任务里的第一句原话：「{words}」"
+            ));
+            lines.push(
+                "先用 `fleet__task action=set goal=…` 写下任务目标（一句话「做完时……」），以老板原话\
+                 为准——不要拿手上这一段代替整个任务。"
+                    .to_string(),
+            );
+        }
+        None => lines.push(format!(
+            "本任务还没写下目标{kind}。先用 `fleet__task action=set goal=…` 写下来；拿不准老板最初要\
+             什么，就用 `fleet__handoff action=show` 读第 1 棒。"
+        )),
+    }
+    match (stage, position) {
+        (Some(stage), Some((hop, len))) => {
+            lines.push(format!("本阶段目标（你是第 {hop}/{len} 棒）：{stage}"))
+        }
+        (Some(stage), None) => lines.push(format!("本阶段目标：{stage}")),
+        (None, Some((hop, len))) => lines.push(format!("你是接力链的第 {hop}/{len} 棒。")),
+        (None, None) => {}
+    }
+    let judge = match finish {
+        Some(FinishLine::Goal(_)) => "任务目标",
+        _ => "老板原话所说的那件事",
     };
-    format!(
-        "{head}\n\
-         这是收工的判据——**不是**你手上这个 plan 做完。计划树全勾了，只要这件事没达成，\
-         就不要把决策卡标成 `taskComplete: true`。目标真的变了（老板改了路线、或这件事已经\
-         不成立），用 `fleet__task` 的 `goal` + `goalReason` 显式改，并在卡里告诉老板。"
-    )
+    lines.push(format!(
+        "收工的判据是**{judge}**达成——**不是**本阶段目标，也不是你手上这个 plan 做完。计划树全勾了、\
+         本阶段也达成了，只要任务没做完，就不要把决策卡标成 `taskComplete: true`，而是定下一阶段\
+         （交接时用 `--goal` 写新的阶段目标）。任务目标真的变了（老板改了路线、或这件事已经不成立），\
+         用 `fleet__task` 的 `goal` + `goalReason` 显式改，并在卡里告诉老板。"
+    ));
+    lines.join("\n")
+}
+
+/// A sub-task's goal block: only its chain's stage goal — its finish line is
+/// the brief it was spawned with, which its own role section already points at.
+fn render_subtask_stage_line(stage: &str, position: Option<(u32, usize)>) -> String {
+    let head = match position {
+        Some((hop, len)) => format!("本阶段目标（你是第 {hop}/{len} 棒）：{stage}"),
+        None => format!("本阶段目标：{stage}"),
+    };
+    format!("{head}\n这只是手上这一段；子任务交付以统筹派活时的简报为准。")
 }
 
 /// Ceiling for the lead section (role line, recovery list, goal, workflow),
 /// which sits outside [`BODY_CAP_BYTES`]. A workflow block is ~1.8 KB and the
-/// goal block ~0.8 KB; the rest is headroom for a long recovery list.
-const LEAD_CAP_BYTES: usize = 4 * 1024;
+/// goal block ~1.5 KB — ~2.5 KB when it quotes the boss's opening words for a
+/// task with no written goal; the rest is headroom for a long recovery list.
+const LEAD_CAP_BYTES: usize = 5 * 1024;
 
 /// Truncate an oversized lead section on a char boundary, saying so.
 fn cap_lead(lead: &str) -> String {
@@ -2915,11 +2976,12 @@ trailing notes outside\n";
         assert_eq!(ids, vec!["b", "a", "c"]);
     }
 
-    /// The chain's finish line rides the per-turn injection, above the plans —
-    /// the opening prompt is the first thing a compaction drops, and a long
-    /// chain is exactly where the objective goes missing.
+    /// The goal block rides the per-turn injection, above the plans — the
+    /// opening prompt is the first thing a compaction drops, and a long chain
+    /// is exactly where the objective goes missing. A chain's goal is the
+    /// current stage's, never presented as the task's.
     #[test]
-    fn the_chain_goal_leads_the_reminder_and_names_the_hop() {
+    fn the_stage_goal_leads_the_reminder_and_names_the_hop() {
         let dir = tempfile::tempdir().unwrap();
         let _home = crate::paths::fleet_home_guard(dir.path());
         let cdir = crate::session::get_fleet_dir()
@@ -2948,8 +3010,9 @@ trailing notes outside\n";
         let ws = dir.path().join("ws-no-tasks");
         std::fs::create_dir_all(&ws).unwrap();
         let out = render_active_plans_reminder(&ws, Some("s2")).expect("goal alone injects");
-        assert!(out.contains("本链目标（你是第 2/2 棒）"), "{out}");
-        assert!(out.contains("27 页前端全重写"), "{out}");
+        assert!(out.contains("本阶段目标（你是第 2/2 棒）：27 页前端全重写"), "{out}");
+        assert!(out.contains("本任务还没写下目标"), "no task goal, no transcript to quote: {out}");
+        assert!(!out.contains("本任务目标："), "{out}");
         assert!(
             out.contains("taskComplete"),
             "names the flag it governs: {out}"
@@ -2965,11 +3028,11 @@ trailing notes outside\n";
         );
     }
 
-    /// The task profile's goal is the finish line once it exists: it beats
-    /// the chain's own goal, and a main-line session that never relayed still
-    /// sees it.
+    /// The task profile's goal and the chain's stage goal render as two
+    /// separate lines, and a main-line session that never relayed still sees
+    /// the task goal.
     #[test]
-    fn the_task_profile_goal_wins_over_the_chain_goal() {
+    fn task_goal_and_stage_goal_render_as_two_lines() {
         let dir = tempfile::tempdir().unwrap();
         let _home = crate::paths::fleet_home_guard(dir.path());
         let cdir = crate::session::get_fleet_dir()
@@ -2981,7 +3044,7 @@ trailing notes outside\n";
             chain_id: "c1".into(),
             workspace_path: "/ws".into(),
             plan_id: None,
-            goal: Some("旧的链目标".into()),
+            goal: Some("这一段的目标".into()),
             goal_history: Vec::new(),
             links: vec![crate::handoff::HandoffLink {
                 from_session_id: "t1".into(),
@@ -2998,8 +3061,9 @@ trailing notes outside\n";
         crate::task_profile::set("solo", None, Some("单会话的目标"), None, by).unwrap();
 
         let out = render_chain_goal_block(Some("t2")).expect("goal block");
-        assert!(out.contains("本链目标（你是第 2/2 棒）：画像里的目标"), "{out}");
-        assert!(!out.contains("旧的链目标"), "{out}");
+        assert!(out.starts_with("本任务目标：画像里的目标"), "{out}");
+        assert!(out.contains("本阶段目标（你是第 2/2 棒）：这一段的目标"), "{out}");
+        assert!(out.contains("收工的判据是**任务目标**达成"), "{out}");
 
         let out = render_chain_goal_block(Some("solo")).expect("no chain, profile goal");
         assert!(out.starts_with("本任务目标：单会话的目标"), "{out}");
@@ -3367,7 +3431,7 @@ trailing notes outside\n";
     fn cap_lead_cuts_on_a_char_boundary_and_says_so() {
         let long = "研".repeat(LEAD_CAP_BYTES);
         let out = cap_lead(&long);
-        assert!(out.ends_with("truncated at 4 KB)"), "{out}");
+        assert!(out.ends_with("truncated at 5 KB)"), "{out}");
         assert!(out.len() <= LEAD_CAP_BYTES + 64);
         assert_eq!(cap_lead("short"), "short");
     }

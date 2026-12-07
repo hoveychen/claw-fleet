@@ -489,14 +489,13 @@ enum Commands {
         /// Overrides the value otherwise inherited from CLAUDE_EFFORT.
         #[arg(long)]
         effort: Option<String>,
-        /// What this whole relay chain is for — one sentence of "the work is
-        /// done when ...". Set it on the first hop; later hops inherit it and
-        /// are judged against it rather than against the plan they hold. Repeat
-        /// the same text to leave it alone; omit to leave it alone too.
+        /// The stage goal — one sentence of "this stage is done when ..." for
+        /// the step the successor picks up. Stored on the relay chain only; it
+        /// never becomes the task's goal (set that with `fleet task set
+        /// --goal`). Omit, or repeat the same text, to leave it alone.
         #[arg(long)]
         goal: Option<String>,
-        /// Why you are replacing the chain's existing goal. Required to change
-        /// one that is already set; not needed to set the first one.
+        /// Optional: why the stage goal changed.
         #[arg(long)]
         goal_reason: Option<String>,
         #[command(subcommand)]

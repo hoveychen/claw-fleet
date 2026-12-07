@@ -4,10 +4,16 @@
 //! made clear what the job is, the agent calls `fleet__task action=kickoff`
 //! with the structured first step of that type's method; Fleet renders it as a
 //! Decision Card with three options — 开工 / 改一下再开 / 还没聊完. Only 开工
-//! settles the type: the profile is written as boss-approved, the type's plan
-//! is created, and the type's workflow comes back in the tool result so it
-//! applies from that moment rather than from the next turn's injection.
-//! Every other answer goes back to the agent unchanged and writes nothing.
+//! settles the type: the profile is written as boss-approved, the task goal
+//! the card showed is written with it, the type's plan is created, and the
+//! type's workflow comes back in the tool result so it applies from that
+//! moment rather than from the next turn's injection. Every other answer goes
+//! back to the agent unchanged and writes nothing.
+//!
+//! The goal rides the card because the session that raises it knows the task
+//! best — before any relay, it holds the whole conversation. Without it a task
+//! could start with no written goal, and the first relay's stage goal used to
+//! fill the gap (esp-os, 2026-12-06); the card closes that window at the start.
 //!
 //! Phase 1 knows one type, research: question, sub-questions, budget tier,
 //! stop condition and deliverable. The research plan gets one P per
@@ -94,6 +100,12 @@ impl Deliverable {
 /// The research kickoff the agent proposes.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct ResearchKickoff {
+    /// The task's goal — one sentence of "the work is done when …". Written
+    /// into the task profile on 开工. `default` only so a kickoff filed by an
+    /// older build (parked card, no goal) still parses; such a start writes
+    /// no goal.
+    #[serde(default)]
+    pub goal: String,
     pub question: String,
     pub subquestions: Vec<String>,
     pub budget: Budget,
@@ -119,6 +131,12 @@ fn text_field(args: &Value, key: &str) -> Option<String> {
 /// what the card is meant to surface.
 pub fn parse_research(args: &Value) -> Result<ResearchKickoff, String> {
     let mut problems: Vec<String> = Vec::new();
+    let goal = text_field(args, "goal");
+    if goal.is_none() {
+        problems.push(
+            "`goal` (the whole task's goal, one sentence of \"the work is done when …\")".into(),
+        );
+    }
     let question = text_field(args, "question");
     if question.is_none() {
         problems.push("`question` (the research question, one sentence)".into());
@@ -165,9 +183,12 @@ pub fn parse_research(args: &Value) -> Result<ResearchKickoff, String> {
             parsed
         }
     };
-    match (question, budget, stop, deliverable) {
-        (Some(question), Some(budget), Some(stop), Some(deliverable)) if problems.is_empty() => {
+    match (goal, question, budget, stop, deliverable) {
+        (Some(goal), Some(question), Some(budget), Some(stop), Some(deliverable))
+            if problems.is_empty() =>
+        {
             Ok(ResearchKickoff {
+                goal,
                 question,
                 subquestions,
                 budget,
@@ -207,9 +228,11 @@ pub fn card_question(k: &ResearchKickoff, locale: &str) -> FleetAskQuestion {
         (
             "开工卡",
             format!(
-                "**研究开工卡**——点「开工」后本任务定为研究型，按下面的拆法建 research 计划。\n\n\
+                "**研究开工卡**——点「开工」后本任务定为研究型，记下任务目标，按下面的拆法建 research 计划。\n\n\
+                 **任务目标**：{goal}\n\n\
                  **研究问题**：{q}\n\n**子问题**\n{subs}\n\n\
                  **预算**：{b}\n\n**停止条件**：{stop}\n\n**交付形式**：{d}",
+                goal = k.goal,
                 q = k.question,
                 b = k.budget.label(true),
                 stop = k.stop,
@@ -225,9 +248,11 @@ pub fn card_question(k: &ResearchKickoff, locale: &str) -> FleetAskQuestion {
         (
             "Kickoff",
             format!(
-                "**Research kickoff** — pressing Start makes this a research task and creates a \
-                 research plan split as below.\n\n**Question**: {q}\n\n**Sub-questions**\n{subs}\n\n\
+                "**Research kickoff** — pressing Start makes this a research task, records its \
+                 goal and creates a research plan split as below.\n\n**Task goal**: {goal}\n\n\
+                 **Question**: {q}\n\n**Sub-questions**\n{subs}\n\n\
                  **Budget**: {b}\n\n**Stop when**: {stop}\n\n**Deliverable**: {d}",
+                goal = k.goal,
                 q = k.question,
                 b = k.budget.label(false),
                 stop = k.stop,
@@ -404,6 +429,18 @@ pub fn apply_start(
         None,
         ProfileSetter::Boss,
     )?;
+    // The goal is the agent's sentence, so it is written as the agent's; the
+    // boss pressing 开工 on a card that showed it is the reason on record when
+    // it replaces a goal set earlier with `fleet__task set`.
+    if !k.goal.trim().is_empty() {
+        crate::task_profile::set(
+            &profile.task_id,
+            None,
+            Some(&k.goal),
+            Some(if zh { "开工卡上的任务目标（老板点了「开工」）" } else { "the task goal on the kickoff card the boss started" }),
+            ProfileSetter::Agent,
+        )?;
+    }
     let plan_id = plan_id_for(&profile.task_id, |id| {
         crate::prd_tasks::find_plan_source(cwd, id).is_some()
     });
@@ -431,7 +468,7 @@ pub fn apply_start(
         .then(|| created.message.clone());
     let confirm = if zh {
         format!(
-            "ok: 老板点了「开工」——任务 {task} 定为研究型。已在 {path} 建 research 计划 \
+            "ok: 老板点了「开工」——任务 {task} 定为研究型，任务目标已记下。已在 {path} 建 research 计划 \
              '{plan_id}'（P1–P{n} 对应子问题，块里有知识台账表头），焦点已指向 P1。",
             task = profile.task_id,
             path = path.display(),
@@ -439,7 +476,8 @@ pub fn apply_start(
         )
     } else {
         format!(
-            "ok: the boss pressed Start — task {task} is now a research task. Created research \
+            "ok: the boss pressed Start — task {task} is now a research task and its goal is \
+             recorded. Created research \
              plan '{plan_id}' in {path} (P1–P{n} are the sub-questions; the block carries the \
              findings-ledger header) and pointed your focus at P1.",
             task = profile.task_id,
@@ -548,6 +586,7 @@ mod tests {
     fn full_args() -> Value {
         json!({
             "action": "kickoff",
+            "goal": "选定并落地最省钱的缓存策略",
             "question": "哪种缓存策略最省钱？",
             "subquestions": ["现有缓存命中率", "竞品做法"],
             "budget": "2-4",
@@ -562,7 +601,7 @@ mod tests {
         assert_eq!(k.subquestions.len(), 2);
         assert_eq!((k.budget, k.deliverable), (Budget::Few, Deliverable::Wiki));
 
-        for key in ["question", "subquestions", "budget", "stop", "deliverable"] {
+        for key in ["goal", "question", "subquestions", "budget", "stop", "deliverable"] {
             let mut args = full_args();
             args.as_object_mut().unwrap().remove(key);
             let err = parse_research(&args).unwrap_err();
@@ -588,13 +627,36 @@ mod tests {
     fn card_renders_every_field_and_the_three_options() {
         let k = parse_research(&full_args()).unwrap();
         let q = card_question(&k, "zh");
-        for needle in ["哪种缓存策略最省钱", "1. 现有缓存命中率", "2. 竞品做法", "派 2–4 个子 agent", "成本差", "wiki 报告"] {
+        for needle in ["**任务目标**：选定并落地最省钱的缓存策略", "哪种缓存策略最省钱", "1. 现有缓存命中率", "2. 竞品做法", "派 2–4 个子 agent", "成本差", "wiki 报告"] {
             assert!(q.question.contains(needle), "{needle}: {}", q.question);
         }
         let labels: Vec<&str> = q.options.iter().map(|o| o.label.as_str()).collect();
         assert_eq!(labels, ["开工", "改一下再开", "还没聊完"]);
         let en = card_question(&k, "en");
         assert_eq!(en.options[0].label, "Start");
+    }
+
+    /// A goal set earlier with `fleet__task set` is replaced by the one on the
+    /// card the boss started, with the card as the recorded reason; a kickoff
+    /// filed by an older build (no goal) leaves the goal alone.
+    #[test]
+    fn start_replaces_an_earlier_goal_and_an_old_kickoff_writes_none() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::paths::fleet_home_guard(home.path());
+        let ws = tempfile::tempdir().unwrap();
+        crate::task_profile::set("lead-3", None, Some("旧目标"), None, ProfileSetter::Agent).unwrap();
+        apply_start("lead-3", ws.path(), &parse_research(&full_args()).unwrap(), "", "zh").unwrap();
+        let p = crate::task_profile::read("lead-3").unwrap();
+        assert_eq!(p.goal.as_deref(), Some("选定并落地最省钱的缓存策略"));
+        let last = p.goal_history.last().unwrap();
+        assert_eq!(last.from.as_deref(), Some("旧目标"));
+        assert!(last.reason.as_deref().unwrap().contains("开工卡"), "{last:?}");
+
+        let mut old: Value = serde_json::to_value(parse_research(&full_args()).unwrap()).unwrap();
+        old.as_object_mut().unwrap().remove("goal");
+        let old: ResearchKickoff = serde_json::from_value(old).expect("pre-goal kickoffs parse");
+        apply_start("lead-4", ws.path(), &old, "", "zh").unwrap();
+        assert_eq!(crate::task_profile::read("lead-4").unwrap().goal, None);
     }
 
     #[test]
@@ -633,6 +695,9 @@ mod tests {
 
         let p = crate::task_profile::read("lead-1").unwrap();
         assert_eq!(p.task_type, TaskType::Research);
+        assert_eq!(p.goal.as_deref(), Some("选定并落地最省钱的缓存策略"));
+        assert_eq!(p.type_set_by, Some(ProfileSetter::Boss), "the type is the boss's");
+        assert_eq!(p.set_by, ProfileSetter::Agent, "the goal is the agent's sentence");
 
         let content = std::fs::read_to_string(ws.path().join("TASKS.md")).unwrap();
         let block = crate::prd_tasks::plan_block(&content, "research-lead1").expect("plan");
@@ -682,7 +747,9 @@ mod tests {
         save_pending("req-b", &pending).unwrap();
         let out = on_parked_answer("req-b", &json!({ "answers": { question: "开工" } })).unwrap();
         assert!(out.contains("知识台账"), "{out}");
-        assert_eq!(crate::task_profile::read("lead-2").unwrap().task_type, TaskType::Research);
+        let p = crate::task_profile::read("lead-2").unwrap();
+        assert_eq!(p.task_type, TaskType::Research);
+        assert_eq!(p.goal.as_deref(), Some("选定并落地最省钱的缓存策略"));
         assert!(on_parked_answer("req-b", &json!({})).is_none(), "consumed");
         assert!(on_parked_answer("not-a-kickoff", &json!({})).is_none());
     }

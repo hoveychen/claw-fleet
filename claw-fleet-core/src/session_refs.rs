@@ -257,7 +257,7 @@ fn render_one(r: &RefSummary) -> String {
             ids.join(" → ")
         ));
         if let Some(goal) = &chain.goal {
-            out.push_str(&format!("- 链目标：{goal}\n"));
+            out.push_str(&format!("- 本阶段目标：{goal}\n"));
         }
         if let Some(link) = chain.links.last() {
             out.push_str(&format!(
@@ -529,7 +529,7 @@ mod tests {
         assert!(out.starts_with(BLOCK_OPEN) && out.ends_with(BLOCK_CLOSE));
         assert!(out.contains("## 修 CPU"));
         assert!(out.contains("a → b → c"));
-        assert!(out.contains("链目标：把 CPU 压下来"));
+        assert!(out.contains("本阶段目标：把 CPU 压下来"));
         assert!(out.contains("note 1"), "latest note wins: {out}");
         assert!(!out.contains("note 0"));
         assert!(out.contains("搞定了"));

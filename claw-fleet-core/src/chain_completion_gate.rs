@@ -24,13 +24,17 @@
 //! that has looked and still believes it is done is exactly the case we want to
 //! allow.
 //!
-//! "The finish line" is [`crate::handoff::HandoffChain::goal`] when the chain
-//! has one — a sentence somebody wrote *as* the objective. Chains recorded
-//! before goals existed, and exploratory chains that legitimately have none,
-//! fall back to the opening of hop 1's note, which is where the objective used
-//! to live as prose.
+//! "The finish line" is the task's, never the relay chain's: the task goal
+//! from its profile when one is written, else the words that opened the task
+//! (see [`crate::task_profile::FinishLine`]). The chain's own goal is only the
+//! current *stage* and is shown alongside as context — on 2026-12-06 a stage
+//! goal standing in for the task let three hops on esp-os treat one stage as
+//! the whole job. With neither, the opening of hop 1's note is quoted, which
+//! is where the objective used to live as prose.
 
 use std::path::PathBuf;
+
+use crate::task_profile::FinishLine;
 
 /// How much of hop 1's note to quote back. Long enough to carry the "what the
 /// boss originally asked" paragraph these notes open with, short enough not to
@@ -82,38 +86,57 @@ fn excerpt(note: &str, limit: usize) -> String {
 
 /// Build the refusal text for a session at `hop` of `chain_len`.
 ///
-/// Quotes the chain's stated `goal` when it has one — that is a sentence
-/// somebody wrote *as* the finish line, so it is worth far more than a guess at
-/// one. Chains recorded before goals existed, and exploratory chains that
-/// legitimately have none, fall back to the opening of hop 1's note.
+/// Quotes the task's finish line — its goal, or the boss's opening words when
+/// none is written — and, when the chain has one, the current stage goal as
+/// context. With no finish line at all it falls back to the opening of hop 1's
+/// note.
 ///
 /// Split out from [`refusal_for`] so the wording can be tested without a
 /// `~/.fleet` on disk.
-pub fn refusal_text(hop: u32, chain_len: u32, goal: Option<&str>, first_note: &str) -> String {
-    let (label, body, how_to_check) = match goal {
-        Some(g) => (
-            "本链的目标是",
+pub fn refusal_text(
+    hop: u32,
+    chain_len: u32,
+    finish: Option<&FinishLine>,
+    stage: Option<&str>,
+    first_note: &str,
+) -> String {
+    let (label, body, how_to_check) = match finish {
+        Some(FinishLine::Goal(g)) => (
+            "本任务的目标是",
             g.trim().to_string(),
-            "现在做一件事：确认这个目标真的达成了。\n".to_string(),
+            "现在做一件事：确认这个任务目标真的达成了——不是本阶段、也不是手上的 plan。\n".to_string(),
+        ),
+        Some(FinishLine::OpeningWords(w)) => (
+            "本任务还没写下目标，老板在这个任务里的第一句原话是",
+            w.trim().to_string(),
+            "现在做一件事：确认老板这句话要的那件事真的完成了；顺手用 `fleet__task action=set` \
+             把任务目标写下来。\n"
+                .to_string(),
         ),
         None => (
-            "这条链没有写明目标，第 1 棒的 note 是这么开头的",
+            "本任务没有写明目标，第 1 棒的 note 是这么开头的",
             excerpt(first_note, ORIGIN_EXCERPT_CHARS),
             "现在做一件事：确认老板最初要的那件事真的完成了。不确定就 `fleet__handoff` 传 \
              `action=\"show\"` 把整条链读一遍。\n"
                 .to_string(),
         ),
     };
+    let stage_line = stage
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("（本阶段目标是「{s}」——那只是手上这一段，不是收工判据。）\n\n"))
+        .unwrap_or_default();
     format!(
         "你在接力链的第 {hop}/{chain_len} 棒，却把这张卡标成了 `taskComplete: true`，\
          卡底的按钮会渲染成「结束任务」，老板一按本会话就记为成功收工。\n\n\
-         收工的判据是**链的目标**达成，不是你手上这个 plan 做完 —— \
+         收工的判据是**任务目标**达成，不是本阶段目标、也不是你手上这个 plan 做完 —— \
          计划树全勾不等于老板要的那件事做完了。\n\n\
          {label}：\n\n> {body}\n\n\
+         {stage_line}\
          {how_to_check}\
          - **确认已完成** → 把这张卡原样再发一次，`taskComplete` 保持 true，本会话不会再拦第二次。\n\
          - **没完成** → 把 `taskComplete` 改成 false，并在卡里点名还剩什么、下一步该干哪件。\n\
-         - **目标本身已经不成立**（老板改了路线）→ 用 `fleet__task` 的 `goal` + `goalReason` \
+         - **任务目标本身已经不成立**（老板改了路线）→ 用 `fleet__task` 的 `goal` + `goalReason` \
          显式改掉它，别拿一张成功卡把旧目标糊过去。",
         hop = hop,
         chain_len = chain_len,
@@ -145,11 +168,12 @@ pub fn refusal_for(session_id: &str, task_complete: bool) -> Option<String> {
         .map(|l| l.note.as_str())
         .unwrap_or_default();
     mark_nudged(session_id);
-    let goal = crate::task_profile::effective_chain_goal(session_id, chain.goal.as_deref());
+    let finish = crate::task_profile::finish_line_for_session(session_id);
     Some(refusal_text(
         hop,
         chain.session_ids().len() as u32,
-        goal.as_deref(),
+        finish.as_ref(),
+        chain.goal.as_deref(),
         first_note,
     ))
 }
@@ -172,7 +196,7 @@ mod tests {
 
     #[test]
     fn refusal_names_the_hop_and_quotes_the_origin() {
-        let text = refusal_text(26, 26, None, "# 接力简报\n\n老板要把 27 页前端一次性全重写");
+        let text = refusal_text(26, 26, None, None, "# 接力简报\n\n老板要把 27 页前端一次性全重写");
         assert!(
             text.contains("第 26/26 棒"),
             "hop position is named: {text}"
@@ -192,15 +216,18 @@ mod tests {
     }
 
     #[test]
-    fn a_stated_goal_is_quoted_instead_of_the_note() {
+    fn a_task_goal_is_quoted_instead_of_the_note_and_the_stage_rides_along() {
         let text = refusal_text(
             26,
             26,
-            Some("整个二期上线"),
+            Some(&FinishLine::Goal("整个二期上线".into())),
+            Some("理掉 alembic 双 head"),
             "# 接力简报\n\n某段无关的开场白",
         );
-        assert!(text.contains("本链的目标是"), "{text}");
+        assert!(text.contains("本任务的目标是"), "{text}");
         assert!(text.contains("整个二期上线"), "{text}");
+        assert!(text.contains("本阶段目标是「理掉 alembic 双 head」"), "{text}");
+        assert!(text.contains("不是收工判据"), "{text}");
         assert!(
             !text.contains("某段无关的开场白"),
             "the note is not quoted too: {text}"
@@ -209,6 +236,23 @@ mod tests {
             text.contains("goalReason"),
             "offers the revise-it escape hatch: {text}"
         );
+    }
+
+    /// A task with no written goal is judged by the boss's opening words, not
+    /// by the stage goal some hop handed on.
+    #[test]
+    fn opening_words_stand_in_for_a_missing_task_goal() {
+        let text = refusal_text(
+            4,
+            4,
+            Some(&FinishLine::OpeningWords("四档设备的系统架构统一".into())),
+            Some("Passport 运行中不再写 Flash"),
+            "note",
+        );
+        assert!(text.contains("老板在这个任务里的第一句原话是"), "{text}");
+        assert!(text.contains("> 四档设备的系统架构统一"), "{text}");
+        assert!(text.contains("fleet__task action=set"), "{text}");
+        assert!(!text.contains("> Passport"), "the stage is not quoted as the finish line: {text}");
     }
 
     #[test]

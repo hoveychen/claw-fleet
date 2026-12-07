@@ -8,9 +8,16 @@
 //! full of the reasons each step seemed right at the time.
 //!
 //! So the check is done by an outsider: a fresh LLM call that sees only the
-//! chain's goal (with its recorded revisions), its plan checklist and the last
-//! few handoff notes — never the transcripts — and answers one question. Only
-//! a verdict other than "on track" is surfaced to the user.
+//! task's finish line, the chain's current stage goal (with its recorded
+//! revisions), its plan checklist and the last few handoff notes — never the
+//! transcripts — and answers one question. Only a verdict other than "on
+//! track" is surfaced to the user.
+//!
+//! The finish line is the *task's* ([`FinishLine`]: its written goal, else the
+//! boss's opening words), never the chain's own goal, which is only the stage
+//! in hand. Judging a chain against its stage goal is how three hops on esp-os
+//! (2026-12-06) optimised one stage of a whole-architecture task with every
+//! check reading "on track".
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -22,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use crate::handoff::HandoffChain;
 use crate::llm_provider::LlmProvider;
 use crate::log_debug;
+use crate::task_profile::FinishLine;
 
 pub const SCENARIO_DRIFT_CHECK: &str = "drift_check";
 
@@ -70,6 +78,8 @@ pub struct DriftCheck {
     pub workspace_path: String,
     pub workspace_name: String,
     pub plan_id: Option<String>,
+    /// The finish line the chain was judged against: the task's goal, or the
+    /// boss's opening words when none was written.
     pub goal: String,
     /// Sessions on the chain when it was checked.
     pub session_count: u32,
@@ -193,17 +203,26 @@ fn last_handed_at(chain: &HandoffChain) -> u64 {
     chain.links.iter().map(|l| l.handed_at).max().unwrap_or(0)
 }
 
-/// Chains worth an outsider look right now, newest activity first: they have a
-/// goal, enough hops to have drifted, a handoff in the last few days, at least
-/// one hop since their last check, and no check in the last ~day.
+/// The finish line a chain is judged against: that of the task its first hop
+/// opened (see [`crate::task_profile::finish_line_for_session`]).
+pub fn chain_finish_line(chain: &HandoffChain) -> Option<FinishLine> {
+    let head = chain.session_ids().into_iter().next()?;
+    crate::task_profile::finish_line_for_session(&head)
+}
+
+/// Chains worth an outsider look right now, newest activity first, each with
+/// the finish line it is judged against: they have one (`finish_line`, which
+/// is only asked of chains passing the cheap filters), enough hops to have
+/// drifted, a handoff in the last few days, at least one hop since their last
+/// check, and no check in the last ~day.
 pub fn chains_due<'a>(
     chains: &'a [HandoffChain],
     latest: &HashMap<String, DriftCheck>,
     now_ms: u64,
-) -> Vec<&'a HandoffChain> {
-    let mut due: Vec<&HandoffChain> = chains
+    finish_line: &dyn Fn(&HandoffChain) -> Option<FinishLine>,
+) -> Vec<(&'a HandoffChain, FinishLine)> {
+    let mut due: Vec<(&HandoffChain, FinishLine)> = chains
         .iter()
-        .filter(|c| c.goal.as_deref().is_some_and(|g| !g.trim().is_empty()))
         .filter(|c| c.session_ids().len() >= MIN_SESSIONS)
         .filter(|c| now_ms.saturating_sub(last_handed_at(c)) < ACTIVE_WITHIN_MS)
         .filter(|c| match latest.get(&c.chain_id) {
@@ -213,8 +232,9 @@ pub fn chains_due<'a>(
                     && now_ms.saturating_sub(prev.checked_at) >= RECHECK_AFTER_MS
             }
         })
+        .filter_map(|c| finish_line(c).map(|f| (c, f)))
         .collect();
-    due.sort_by_key(|c| std::cmp::Reverse(last_handed_at(c)));
+    due.sort_by_key(|(c, _)| std::cmp::Reverse(last_handed_at(c)));
     due.truncate(MAX_PER_PASS);
     due
 }
@@ -255,15 +275,26 @@ fn plan_checklist(chain: &HandoffChain) -> Option<String> {
     Some(out)
 }
 
-pub(crate) fn build_prompt(chain: &HandoffChain, checklist: Option<&str>, locale: &str) -> String {
-    let goal = chain.goal.as_deref().unwrap_or_default();
+pub(crate) fn build_prompt(
+    chain: &HandoffChain,
+    finish: &FinishLine,
+    checklist: Option<&str>,
+    locale: &str,
+) -> String {
+    let goal = match finish {
+        FinishLine::Goal(g) => format!("GOAL (the task's written goal):\n{g}"),
+        FinishLine::OpeningWords(w) => format!(
+            "GOAL (no goal has been written for this task yet; this is the owner's opening \
+             request, verbatim and possibly clipped — judge against what it asks for):\n{w}"
+        ),
+    };
     let lang = match locale {
         "zh" => "evidence 和 question 用中文写。",
         _ => "Write evidence and question in English.",
     };
 
     let mut history = String::new();
-    for rev in chain.goal_history.iter().skip(1) {
+    for rev in chain.goal_history.iter().filter(|r| r.from.is_some()) {
         history.push_str(&format!(
             "- hop {}: changed from \"{}\" to \"{}\" — reason: {}\n",
             rev.hop,
@@ -272,10 +303,19 @@ pub(crate) fn build_prompt(chain: &HandoffChain, checklist: Option<&str>, locale
             rev.reason.as_deref().unwrap_or("(none recorded)")
         ));
     }
-    let history = if history.is_empty() {
-        "The goal has not been revised since it was set.\n".to_string()
-    } else {
-        format!("Goal revisions:\n{history}")
+    let stage = match chain.goal.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
+        None => "CURRENT STAGE GOAL: none stated.\n".to_string(),
+        Some(g) => {
+            let history = if history.is_empty() {
+                String::new()
+            } else {
+                format!("Earlier stage goals:\n{history}")
+            };
+            format!(
+                "CURRENT STAGE GOAL (stated by a hop when handing off; a stage is one step toward \
+                 the GOAL and is expected to be narrower than it):\n{g}\n{history}"
+            )
+        }
     };
 
     let checklist = checklist
@@ -310,19 +350,21 @@ pub(crate) fn build_prompt(chain: &HandoffChain, checklist: Option<&str>, locale
          its owner would on opening it cold.\n\n\
          Answer one question: is the most recent work still heading toward the GOAL?\n\n\
          Verdicts:\n\
-         - on_track: the latest hops make visible progress toward what the goal says \
-           done looks like.\n\
+         - on_track: the latest hops make visible progress toward what the GOAL says \
+           done looks like (finishing a stage that serves it counts).\n\
          - polishing: the latest hops refine details, tooling, rules or process — tuning \
            thresholds, hardening edge cases, writing docs or harnesses — while the core of \
            the goal gets no closer.\n\
-         - goal_shifted: what the hops actually pursue differs from the stated goal, or \
-           the goal was rewritten narrower without a convincing reason.\n\
+         - goal_shifted: what the hops actually pursue differs from the GOAL — including \
+           treating a narrower stage as if it were the whole GOAL (declaring the work done, \
+           or stage after stage polishing one part while the rest of the GOAL is never \
+           taken up), or a stage that does not serve the GOAL at all.\n\
          - unclear: the notes do not say enough to tell.\n\n\
          Be skeptical of a chain that reports every box ticked: a green checklist is not \
          evidence of progress toward the goal. But do not invent problems — a chain doing \
-         exactly what the goal asks is on_track.\n\n\
-         GOAL:\n{goal}\n\n\
-         {history}\n\
+         exactly what the GOAL asks is on_track.\n\n\
+         {goal}\n\n\
+         {stage}\n\
          {checklist}\
          {notes}\
          Reply with ONLY a JSON object, no prose around it:\n\
@@ -360,6 +402,7 @@ fn check_chain(
     provider: &dyn LlmProvider,
     model: &str,
     chain: &HandoffChain,
+    finish: &FinishLine,
     locale: &str,
     now_ms: u64,
 ) -> Option<DriftCheck> {
@@ -367,7 +410,7 @@ fn check_chain(
         return None;
     }
     let checklist = plan_checklist(chain);
-    let prompt = build_prompt(chain, checklist.as_deref(), locale);
+    let prompt = build_prompt(chain, finish, checklist.as_deref(), locale);
     let raw = crate::llm_usage::complete_accounted(
         provider,
         &prompt,
@@ -388,7 +431,7 @@ fn check_chain(
         workspace_path: chain.workspace_path.clone(),
         workspace_name: crate::session::workspace_name(&chain.workspace_path),
         plan_id: chain.plan_id.clone(),
-        goal: chain.goal.clone().unwrap_or_default(),
+        goal: finish.text().to_string(),
         session_count: ids.len() as u32,
         latest_session_id: ids.last().cloned().unwrap_or_default(),
         verdict,
@@ -405,11 +448,13 @@ fn check_chain(
 fn check_chain_routed(
     config: &crate::llm_provider::LlmConfig,
     chain: &HandoffChain,
+    finish: &FinishLine,
     locale: &str,
     now_ms: u64,
 ) -> Option<DriftCheck> {
     for route in crate::llm_provider::daily_report_routes(config) {
-        if let Some(c) = check_chain(route.provider.as_ref(), &route.model, chain, locale, now_ms) {
+        let provider = route.provider.as_ref();
+        if let Some(c) = check_chain(provider, &route.model, chain, finish, locale, now_ms) {
             return Some(c);
         }
     }
@@ -434,8 +479,8 @@ pub fn run_due_checks(config: &crate::llm_provider::LlmConfig, locale: &str) -> 
         .as_millis() as u64;
 
     let mut flagged = Vec::new();
-    for chain in chains_due(&chains, &latest, now_ms) {
-        let Some(check) = check_chain_routed(config, chain, locale, now_ms) else {
+    for (chain, finish) in chains_due(&chains, &latest, now_ms, &chain_finish_line) {
+        let Some(check) = check_chain_routed(config, chain, &finish, locale, now_ms) else {
             continue;
         };
         log_debug(&format!(
@@ -470,14 +515,18 @@ pub fn check_chain_now(
         [] => return Err(format!("no relay chain matches {chain_id}")),
         _ => return Err(format!("{} relay chains match {chain_id}", matches.len())),
     };
-    if chain.goal.as_deref().map_or(true, |g| g.trim().is_empty()) {
-        return Err(format!("chain {} has no goal to check against", chain.chain_id));
-    }
+    let finish = chain_finish_line(chain).ok_or_else(|| {
+        format!(
+            "chain {} has nothing to check against: its task has no goal and its opening \
+             message could not be read",
+            chain.chain_id
+        )
+    })?;
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64;
-    let check = check_chain_routed(config, chain, locale, now_ms)
+    let check = check_chain_routed(config, chain, &finish, locale, now_ms)
         .ok_or_else(|| "drift check failed (no LLM route answered)".to_string())?;
     DriftStore::open()
         .and_then(|s| s.save(&check))
@@ -541,17 +590,23 @@ mod tests {
         }
     }
 
+    /// Test stand-in for [`chain_finish_line`]: the fixture's goal string plays
+    /// the task goal, so a chain built without one has no finish line.
+    fn goal_as_finish(c: &HandoffChain) -> Option<FinishLine> {
+        c.goal.clone().map(FinishLine::Goal)
+    }
+
     #[test]
-    fn due_requires_goal_length_and_recent_activity() {
+    fn due_requires_a_finish_line_length_and_recent_activity() {
         let chains = vec![
             chain("ok", Some("ship it"), 2, NOW - HOUR),       // 3 sessions
             chain("nogoal", None, 5, NOW - HOUR),
             chain("short", Some("ship it"), 1, NOW - HOUR),   // 2 sessions
             chain("stale", Some("ship it"), 5, NOW - 4 * 24 * HOUR),
         ];
-        let due: Vec<_> = chains_due(&chains, &HashMap::new(), NOW)
+        let due: Vec<_> = chains_due(&chains, &HashMap::new(), NOW, &goal_as_finish)
             .into_iter()
-            .map(|c| c.chain_id.as_str())
+            .map(|(c, _)| c.chain_id.as_str())
             .collect();
         assert_eq!(due, vec!["ok"]);
     }
@@ -562,13 +617,13 @@ mod tests {
         let mut latest = HashMap::new();
 
         latest.insert("c".to_string(), check("c", 5, NOW - 30 * HOUR));
-        assert!(chains_due(&chains, &latest, NOW).is_empty(), "no hop since the check");
+        assert!(chains_due(&chains, &latest, NOW, &goal_as_finish).is_empty(), "no hop since the check");
 
         latest.insert("c".to_string(), check("c", 4, NOW - 2 * HOUR));
-        assert!(chains_due(&chains, &latest, NOW).is_empty(), "checked too recently");
+        assert!(chains_due(&chains, &latest, NOW, &goal_as_finish).is_empty(), "checked too recently");
 
         latest.insert("c".to_string(), check("c", 4, NOW - 30 * HOUR));
-        assert_eq!(chains_due(&chains, &latest, NOW).len(), 1);
+        assert_eq!(chains_due(&chains, &latest, NOW, &goal_as_finish).len(), 1);
     }
 
     #[test]
@@ -576,13 +631,13 @@ mod tests {
         let chains: Vec<_> = (0..12)
             .map(|i| chain(&format!("c{i}"), Some("g"), 3, NOW - (i as u64 + 1) * HOUR))
             .collect();
-        let due = chains_due(&chains, &HashMap::new(), NOW);
+        let due = chains_due(&chains, &HashMap::new(), NOW, &goal_as_finish);
         assert_eq!(due.len(), MAX_PER_PASS);
-        assert_eq!(due[0].chain_id, "c0");
+        assert_eq!(due[0].0.chain_id, "c0");
     }
 
     #[test]
-    fn prompt_shows_goal_revisions_and_only_the_latest_notes() {
+    fn prompt_judges_by_the_task_goal_and_shows_stage_revisions_and_latest_notes() {
         let mut c = chain("c", Some("make paper trading run"), 5, NOW);
         c.goal_history = vec![
             GoalRevision {
@@ -602,12 +657,20 @@ mod tests {
                 at: 0,
             },
         ];
-        let p = build_prompt(&c, Some("- [x] **P1** — a\n"), "en");
+        let task = FinishLine::Goal("trading bot live on two exchanges".into());
+        let p = build_prompt(&c, &task, Some("- [x] **P1** — a\n"), "en");
+        assert!(p.contains("GOAL (the task's written goal):\ntrading bot live on two exchanges"), "{p}");
+        assert!(p.contains("CURRENT STAGE GOAL"), "{p}");
         assert!(p.contains("make paper trading run"));
         assert!(p.contains("exchange keys not ready"));
         assert!(p.contains("- [x] **P1** — a"));
         assert!(p.contains("note 4") && p.contains("note 2"));
         assert!(!p.contains("note 1"), "only the last {NOTES_SHOWN} notes are shown");
+
+        let words = FinishLine::OpeningWords("统一四档设备的系统架构".into());
+        let p = build_prompt(&c, &words, None, "zh");
+        assert!(p.contains("owner's opening request"), "{p}");
+        assert!(p.contains("统一四档设备的系统架构"), "{p}");
     }
 
     #[test]

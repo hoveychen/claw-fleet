@@ -61,22 +61,20 @@ pub struct PendingHandoff {
     /// `model`.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub effort: Option<String>,
-    /// The chain's objective as this hop states it — one sentence of "the work
-    /// is done when …", carried forward for every later hop to be judged
-    /// against. `None` leaves whatever the chain already has untouched.
+    /// The goal of the stage this hop hands on — one sentence of "this stage is
+    /// done when …". `None` leaves whatever the chain already has untouched.
     ///
-    /// Written at *registration*, i.e. at the END of a hop, which is what makes
-    /// it usable even when the objective was only settled mid-conversation:
-    /// hop 1 writes it knowing everything hop 1 learned. Auto-extracting the
-    /// session's first user message would instead capture whatever question
-    /// opened the conversation.
+    /// A stage is a step toward the task, never the task: the task's own goal
+    /// lives in its profile ([`crate::task_profile`]) and a relay never writes
+    /// it. Before 2026-12-07 this was mirrored into a goal-less task's profile,
+    /// and on esp-os the first stage the boss picked became the whole task's
+    /// finish line for three hops.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub goal: Option<String>,
-    /// Why this hop is changing an objective the chain already had. Required by
-    /// [`register`] for a change, refused for the first time a goal is set (it
-    /// revises nothing). A changed objective is legitimate — the boss changes
-    /// course — so the rule is not immutability but that the change is
-    /// explicit, attributable and visible in [`HandoffChain::goal_history`].
+    /// Optional note on why the stage goal changed, kept in
+    /// [`HandoffChain::goal_history`]. Not required: a stage goal is expected
+    /// to move from stage to stage, and the guard against narrowing the work
+    /// sits on the task goal, which a relay cannot touch.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub goal_reason: Option<String>,
     /// Chain this handoff extends; a fresh uuid when the session starts one.
@@ -115,13 +113,9 @@ pub struct HandoffLink {
     pub handed_at: u64,
 }
 
-/// One recorded change to a chain's objective.
-///
-/// The first entry (the objective being set at all) carries `from: None` and no
-/// `reason`; every later one carries both. That difference is the whole point:
-/// a chain whose objective narrowed with no reason on record is an agent
-/// quietly redefining the work as the plan in front of it, which is exactly the
-/// failure [`crate::chain_completion_gate`] exists to catch.
+/// One recorded change to a chain's stage goal. The first entry (a stage goal
+/// being set at all) carries `from: None`; later ones carry the goal they
+/// replaced and, when the hop gave one, its reason.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
@@ -152,13 +146,15 @@ pub struct HandoffChain {
     /// Plan of the most recent plan-bound link, for grouping in the UI.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub plan_id: Option<String>,
-    /// What this chain is for, as of its latest revision. The plan a hop holds
-    /// is a step; this is the finish line. `None` for a chain nobody has stated
-    /// one for — a purely exploratory chain legitimately has no finish line, and
-    /// chains recorded before this field existed have none either.
+    /// The current stage's goal, as of the latest hop that stated one. It is
+    /// **not** the finish line: that is the task's goal (or, without one, the
+    /// words that opened the task) — see [`crate::task_profile::FinishLine`].
+    /// Chains recorded before 2026-12-07 used this field as the chain's whole
+    /// objective; they now read as a stage goal too. `None` when no hop stated
+    /// one.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub goal: Option<String>,
-    /// Every change to `goal`, oldest first.
+    /// Every change to the stage goal, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub goal_history: Vec<GoalRevision>,
     pub links: Vec<HandoffLink>,
@@ -279,7 +275,7 @@ fn render_profile_block(head: &str, p: &crate::task_profile::TaskProfile) -> Str
         return format!("\n任务画像（{whose}）：未设置（类型按 general 处理）\n");
     }
     format!(
-        "\n任务画像（{whose}）：类型 {}，目标：{}\n",
+        "\n任务画像（{whose}）：类型 {}，任务目标：{}\n",
         p.task_type.as_str(),
         p.goal.as_deref().unwrap_or("（未设置）")
     )
@@ -302,10 +298,10 @@ fn render_chain_inner(
     if let Some((head, p)) = profile {
         out.push_str(&render_profile_block(head, p));
     }
-    // The finish line goes above the hops: a reader who came here to answer
-    // "is this chain done?" should not have to reconstruct it from 26 notes.
+    // The stage goal goes above the hops, next to the task profile, so a
+    // reader sees which step the chain is on without reading every note.
     if let Some(goal) = chain.goal.as_deref() {
-        out.push_str(&format!("\n本链目标：{goal}\n"));
+        out.push_str(&format!("\n本阶段目标（交接时写，不是任务的收工判据）：{goal}\n"));
         // Only revisions — the initial setting is the goal itself, already above.
         for rev in chain.goal_history.iter().filter(|r| r.from.is_some()) {
             out.push_str(&format!(
@@ -411,7 +407,6 @@ pub const HANDOFF_DISABLED_ERR: &str = "handoff successors are switched off in F
 /// registration by the same session. Fails when the chain the session sits on
 /// has already reached `MAX_CHAIN_HOPS`.
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 pub fn register(
     session_id: &str,
     workspace_path: &str,
@@ -432,12 +427,10 @@ pub fn register(
     }
     let pdir = pending_dir().ok_or("cannot determine home dir")?;
     let cdir = chain_dir().ok_or("cannot determine home dir")?;
-    // A task's goal lives in its profile (`task_profile`); the relay's goal is
-    // checked against it too, then mirrored into it once registration holds.
-    if let Some(g) = goal {
-        crate::task_profile::sync_handoff_goal(session_id, g, goal_reason, true)?;
-    }
-    let rec = register_in(
+    // `goal` is the stage goal and stays on the chain. The task's goal lives in
+    // its profile and a relay never writes it — not even to fill one that is
+    // missing, which is how a single stage once became a whole task's goal.
+    register_in(
         &pdir,
         &cdir,
         session_id,
@@ -452,42 +445,7 @@ pub fn register(
         goal_reason,
         agent_source,
         now_ms(),
-    )?;
-    if let Some(g) = goal {
-        if let Err(e) = crate::task_profile::sync_handoff_goal(session_id, g, goal_reason, false) {
-            crate::log_debug(&format!("handoff: mirror goal into task profile: {e}"));
-        }
-    }
-    Ok(rec)
-}
-
-/// Refuse a goal change that arrives without a reason.
-///
-/// `current` is what the chain (or task profile, see [`crate::task_profile`])
-/// already carries. Setting one for the first time
-/// needs no reason (nothing is being revised) and neither does restating the
-/// same one; replacing a different, non-empty objective does.
-pub(crate) fn check_goal_change(
-    current: Option<&str>,
-    goal: &str,
-    reason: Option<&str>,
-) -> Result<(), String> {
-    let current = current.map(str::trim).filter(|c| !c.is_empty());
-    let Some(current) = current else {
-        return Ok(());
-    };
-    if current == goal {
-        return Ok(());
-    }
-    if reason.map(str::trim).is_some_and(|r| !r.is_empty()) {
-        return Ok(());
-    }
-    Err(format!(
-        "the goal is already \"{current}\" and you are changing it to \"{goal}\" \
-         without saying why. Changing course is allowed — silently narrowing the task's \
-         objective down to the plan in front of you is what this refuses. Pass a reason \
-         alongside the new goal, and tell the boss you changed it."
-    ))
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -531,9 +489,6 @@ fn register_in(
                      finish or surface the work instead",
                     chain.chain_id, hop, MAX_CHAIN_HOPS
                 ));
-            }
-            if let Some(g) = goal {
-                check_goal_change(chain.goal.as_deref(), g, goal_reason)?;
             }
             (chain.chain_id, hop)
         }
@@ -1392,10 +1347,10 @@ mod tests {
         let _ = fs::remove_dir_all(&ws);
     }
 
-    /// Hop 1 states the chain's objective; hop 2 inherits it and is recorded
-    /// as revision 1 with no reason (nothing was revised).
+    /// Hop 1 states the stage goal; it lands on the chain as revision 1 with
+    /// no reason (nothing was revised).
     #[test]
-    fn the_first_goal_needs_no_reason_and_carries_to_the_chain() {
+    fn the_first_stage_goal_carries_to_the_chain() {
         let (_root, pdir, cdir) = fresh_dirs("goal-first");
         register_in(
             &pdir,
@@ -1429,11 +1384,13 @@ mod tests {
         assert_eq!(rev.reason, None, "setting the first goal revises nothing");
     }
 
-    /// The failure mode the goal exists to catch: a later hop silently swapping
-    /// the chain's objective for the corner task it happens to hold.
+    /// A stage goal is meant to move from stage to stage: a later hop states
+    /// the next one without owing a reason, and the change is still on record.
+    /// (Narrowing the *task* is what the task goal's reason rule guards, and a
+    /// relay cannot touch the task goal at all.)
     #[test]
-    fn a_later_hop_cannot_change_the_goal_without_saying_why() {
-        let (_root, pdir, cdir) = fresh_dirs("goal-silent");
+    fn a_later_hop_moves_to_the_next_stage_without_a_reason() {
+        let (_root, pdir, cdir) = fresh_dirs("goal-stage");
         register_in(
             &pdir,
             &cdir,
@@ -1445,7 +1402,7 @@ mod tests {
             None,
             None,
             None,
-            Some("整个二期上线"),
+            Some("Passport 运行中不再写 Flash"),
             None,
             "claude-code",
             1000,
@@ -1454,29 +1411,6 @@ mod tests {
         let taken = take_pending_in(&pdir, "s1", 1001).unwrap();
         record_link_in(&cdir, &taken, "s2", 1002).unwrap();
 
-        let err = register_in(
-            &pdir,
-            &cdir,
-            "s2",
-            "/ws",
-            None,
-            "note",
-            None,
-            None,
-            None,
-            None,
-            Some("理掉 alembic 双 head"),
-            None,
-            "claude-code",
-            2000,
-        )
-        .expect_err("a silent narrowing must be refused");
-        assert!(
-            err.contains("整个二期上线") && err.contains("alembic"),
-            "{err}"
-        );
-
-        // Restating the same goal is not a change, so it needs no reason.
         register_in(
             &pdir,
             &cdir,
@@ -1488,18 +1422,120 @@ mod tests {
             None,
             None,
             None,
-            Some("整个二期上线"),
+            Some("muu 的 SD 卡虚拟 Flash 落地"),
             None,
             "claude-code",
             2000,
         )
-        .expect("restating the same goal is allowed");
+        .expect("a new stage goal needs no reason");
+        let taken = take_pending_in(&pdir, "s2", 2001).unwrap();
+        record_link_in(&cdir, &taken, "s3", 2002).unwrap();
+
+        let chain = chain_containing_in(&cdir, "s3").unwrap();
+        assert_eq!(chain.goal.as_deref(), Some("muu 的 SD 卡虚拟 Flash 落地"));
+        let rev = chain.goal_history.last().unwrap();
+        assert_eq!(rev.from.as_deref(), Some("Passport 运行中不再写 Flash"));
+        assert_eq!(rev.reason, None);
     }
 
-    /// The boss changing course mid-chain is legitimate; it just has to leave a
-    /// record. Chain 1f783a5d did exactly this at hop 22.
+    /// Relay one hop of the main line `from` -> `to` through the real
+    /// registration path, stating `stage` as the stage goal.
+    fn relay_with_stage_goal(from: &str, to: &str, stage: &str) {
+        register(
+            from, "/ws", None, "note", None, None, None, None, Some(stage), None, "claude-code",
+        )
+        .expect("register");
+        let taken = take_pending_in(&pending_dir().unwrap(), from, now_ms()).unwrap();
+        record_link_in(&chain_dir().unwrap(), &taken, to, now_ms()).unwrap();
+    }
+
+    /// Replay of esp-os 2026-12-06 (chain 9bdcf716): the boss opened the task
+    /// with a whole-architecture brief and no task goal was ever written; hop 1
+    /// handed off with a `--goal` naming only the first stage the boss picked.
+    /// The task goal must stay unwritten, the stage goal must land on the
+    /// chain, and hop 2's injection must anchor on the boss's opening words
+    /// with the stage as a separate line — judging "done" by the former.
     #[test]
-    fn a_reasoned_change_is_allowed_and_recorded() {
+    fn replay_a_narrow_relay_goal_never_becomes_the_task_goal() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::paths::fleet_home_guard(home.path());
+        let transcript = home.path().join("lead.jsonl");
+        fs::write(
+            &transcript,
+            concat!(
+                r#"{"type":"summary","summary":"s"}"#,
+                "\n",
+                r#"{"type":"user","uuid":"u1","message":{"role":"user","content":"四档设备 + 四条架构原则：把系统架构统一起来"}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        crate::launch_spec::record("lead", None, None);
+        crate::launch_spec::note_transcript("lead", transcript.to_str().unwrap());
+
+        relay_with_stage_goal("lead", "hop2", "Passport（C3）运行中不再写 Flash");
+
+        let profile_goal = crate::task_profile::read("lead").and_then(|p| p.goal);
+        assert_eq!(profile_goal, None, "a relay never writes the task goal");
+        let chain = chain_containing("hop2").unwrap();
+        assert_eq!(chain.goal.as_deref(), Some("Passport（C3）运行中不再写 Flash"));
+
+        let ws = home.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let out = crate::prd_tasks::render_active_plans_reminder(&ws, Some("hop2"))
+            .expect("the goal block injects on its own");
+        assert!(
+            out.contains("老板在这个任务里的第一句原话：「四档设备 + 四条架构原则：把系统架构统一起来」"),
+            "{out}"
+        );
+        assert!(out.contains("fleet__task action=set"), "asks for the task goal: {out}");
+        assert!(
+            out.contains("本阶段目标（你是第 2/2 棒）：Passport（C3）运行中不再写 Flash"),
+            "{out}"
+        );
+        assert!(out.contains("收工的判据是**老板原话所说的那件事**达成"), "{out}");
+        assert!(!out.contains("本任务目标："), "the stage is not presented as the task goal: {out}");
+
+        assert_eq!(
+            crate::task_profile::finish_line_for_session("hop2"),
+            Some(crate::task_profile::FinishLine::OpeningWords(
+                "四档设备 + 四条架构原则：把系统架构统一起来".into()
+            ))
+        );
+        let gate = crate::chain_completion_gate::refusal_for("hop2", true).expect("hop 2 is gated");
+        assert!(gate.contains("把系统架构统一起来"), "the gate quotes the boss: {gate}");
+        assert!(gate.contains("Passport"), "the stage rides along as context: {gate}");
+    }
+
+    /// A task that already has a goal: a hop handing off with a different
+    /// `--goal` is not refused (it is a stage, not a rewrite of the task), and
+    /// the task goal stays exactly as it was.
+    #[test]
+    fn a_stage_goal_neither_conflicts_with_nor_rewrites_the_task_goal() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::paths::fleet_home_guard(home.path());
+        let by = crate::task_profile::ProfileSetter::Agent;
+        crate::task_profile::set("lead", None, Some("四档设备的系统架构统一"), None, by).unwrap();
+
+        relay_with_stage_goal("lead", "hop2", "Passport 运行中不再写 Flash");
+        relay_with_stage_goal("hop2", "hop3", "muu 的 SD 卡虚拟 Flash");
+
+        let p = crate::task_profile::read("lead").unwrap();
+        assert_eq!(p.goal.as_deref(), Some("四档设备的系统架构统一"));
+        assert_eq!(p.goal_history.len(), 1, "no relay touched the task goal");
+        assert_eq!(chain_containing("hop3").unwrap().goal.as_deref(), Some("muu 的 SD 卡虚拟 Flash"));
+
+        let ws = home.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let out = crate::prd_tasks::render_active_plans_reminder(&ws, Some("hop3")).unwrap();
+        assert!(out.contains("本任务目标：四档设备的系统架构统一"), "{out}");
+        assert!(out.contains("本阶段目标（你是第 3/3 棒）：muu 的 SD 卡虚拟 Flash"), "{out}");
+        assert!(out.contains("收工的判据是**任务目标**达成"), "{out}");
+    }
+
+    /// A reason, when a hop gives one, is kept with the revision.
+    #[test]
+    fn a_reasoned_change_is_recorded() {
         let (_root, pdir, cdir) = fresh_dirs("goal-revise");
         register_in(
             &pdir,
@@ -1554,8 +1590,7 @@ mod tests {
         assert_eq!(rev.reason.as_deref(), Some("老板本回合改了路线"));
     }
 
-    /// A chain nobody stated an objective for keeps working exactly as before —
-    /// a purely exploratory chain legitimately has no finish line.
+    /// A chain nobody stated a stage goal for keeps working exactly as before.
     #[test]
     fn a_chain_with_no_goal_stays_untouched() {
         let (_root, pdir, cdir) = fresh_dirs("goal-absent");
@@ -1610,7 +1645,7 @@ mod tests {
             ..Default::default()
         };
         let out = render_chain_inner(&chain, None, NoteView::Full, Some(("s1", &set)));
-        let line = "任务画像（任务 s1）：类型 dev，目标：合入 main";
+        let line = "任务画像（任务 s1）：类型 dev，任务目标：合入 main";
         assert!(out.contains(line), "{out}");
         assert!(out.find(line) < out.find("第 1 棒"), "profile goes above the hops: {out}");
 
@@ -1626,7 +1661,7 @@ mod tests {
     }
 
     #[test]
-    fn render_chain_leads_with_the_goal_and_its_revisions() {
+    fn render_chain_leads_with_the_stage_goal_and_its_revisions() {
         let chain = HandoffChain {
             chain_id: "c1".into(),
             workspace_path: "/ws".into(),
@@ -1660,7 +1695,7 @@ mod tests {
             }],
         };
         let out = render_chain(&chain, None, NoteView::Full);
-        assert!(out.contains("本链目标：新目标"), "{out}");
+        assert!(out.contains("本阶段目标（交接时写，不是任务的收工判据）：新目标"), "{out}");
         assert!(
             out.contains("改于第 2 棒"),
             "the revision is visible: {out}"
