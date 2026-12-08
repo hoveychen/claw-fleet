@@ -223,6 +223,22 @@ fn wedge_restart_due(last_restart: Option<std::time::Instant>) -> bool {
     last_restart.is_none_or(|at| at.elapsed() >= WEDGE_RESTART_INTERVAL)
 }
 
+/// Set while a wedge restart runs on its own thread (see
+/// [`DshSource::handle_roster_stall`]).
+///
+/// The restart used to run inline in the scan that saw the stall. Measured on
+/// 2026-12-08 it took 64s, on top of the 30s `session/list` timeout, and that
+/// scan was the desktop's initial whole-list scan: the task list waited 94s
+/// on dsh alone. Roster scans now answer at once while this is set, so the
+/// caller keeps the last good rows and the next poll picks up the new server.
+static WEDGE_RESTART_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The error a roster scan reports while a wedge restart is in flight.
+fn restart_in_flight_message(in_flight: bool) -> Option<String> {
+    in_flight.then(|| "dsh web is restarting after a stalled session/list".to_string())
+}
+
 fn server_slot() -> &'static Mutex<Option<DshServer>> {
     SERVER.get_or_init(|| Mutex::new(None))
 }
@@ -523,6 +539,11 @@ impl DshSource {
         if let Some(e) = Self::backed_off_start_failure() {
             return Err(e);
         }
+        if let Some(e) = restart_in_flight_message(
+            WEDGE_RESTART_IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst),
+        ) {
+            return Err(e);
+        }
         if let Some(e) = stall_backoff_message(lock(roster_stall_slot()).as_ref()) {
             return Err(e);
         }
@@ -576,6 +597,27 @@ impl DshSource {
         *last_restart = Some(std::time::Instant::now());
         drop(last_restart);
 
+        // Restart off this thread: the caller is a scan, and a restart takes
+        // tens of seconds (see `WEDGE_RESTART_IN_FLIGHT`).
+        use std::sync::atomic::Ordering;
+        if WEDGE_RESTART_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let error = error.to_string();
+        let spawned = std::thread::Builder::new()
+            .name("dsh-wedge-restart".into())
+            .spawn(move || {
+                Self::restart_wedged_server(&error);
+                WEDGE_RESTART_IN_FLIGHT.store(false, Ordering::SeqCst);
+            });
+        if let Err(e) = spawned {
+            crate::log_debug(&format!("dsh source: could not spawn the wedge restart thread: {e}"));
+            WEDGE_RESTART_IN_FLIGHT.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// Restart the `dsh web` whose `session/list` stalled with `error`.
+    fn restart_wedged_server(error: &str) {
         let mut guard = lock(server_slot());
         let Some(server) = guard.as_mut() else {
             return;
@@ -3346,6 +3388,13 @@ mod tests {
             stall_backoff_message(Some(&(old_at, "x".to_string()))),
             None
         );
+    }
+
+    #[test]
+    fn roster_answers_at_once_while_a_wedge_restart_is_in_flight() {
+        assert_eq!(restart_in_flight_message(false), None);
+        let msg = restart_in_flight_message(true).expect("an in-flight restart fails the roster fast");
+        assert!(msg.contains("restarting"), "{msg}");
     }
 
     #[test]
