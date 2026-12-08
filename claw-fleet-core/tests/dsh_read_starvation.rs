@@ -117,6 +117,9 @@ fn arrange(list_delay_ms: u64, log: Option<&std::path::Path>) -> Option<tempfile
     claw_fleet_core::process_util::which("node")?;
     let fleet_home = tempfile::tempdir().expect("temp fleet home");
     std::env::set_var("FLEET_HOME", fleet_home.path());
+    // The roster cache also watches dsh's session store; keep the real one's
+    // churn from turning a cache hit into an extra counted `session/list`.
+    std::env::set_var("DSH_HOME", fleet_home.path().join("dsh"));
     // The roster lists only sessions Fleet started: note the fixture's one.
     claw_fleet_core::launch_spec::record("session-fake-slow", None, None);
     std::env::set_var("FLEET_DSH_BIN", fixture());
