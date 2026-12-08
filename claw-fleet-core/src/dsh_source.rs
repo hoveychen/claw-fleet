@@ -109,8 +109,18 @@ pub const ROSTER_TTL: Duration = Duration::from_secs(30);
 ///
 /// Called by the `$events` follower when the host announces a list change.
 pub fn invalidate_roster() {
+    ROSTER_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     *lock(roster_slot()) = None;
 }
+
+/// Bumped by every [`invalidate_roster`].
+///
+/// A `session/list` that was already in flight when the cache was dropped
+/// answers with the list as it stood before the change, so it must not be
+/// cached as fresh: under load one call takes 2–4s against a 3s poll, so a new
+/// session's `added`/`status`/`activity` burst nearly always lands inside some
+/// flight, and caching that answer hid the session for the whole TTL.
+static ROSTER_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Fleet's single `dsh web` instance, shared by every [`DshSource`] in the
 /// process rather than owned by one.
@@ -550,9 +560,10 @@ impl DshSource {
     ///
     /// So a scan either reuses an answer younger than [`ROSTER_TTL`], or — when
     /// another scan is already fetching — waits for that flight and reuses its
-    /// answer. N simultaneous scans cost one call, and because the TTL is shorter
-    /// than [`POLL_INTERVAL`] the registry's own cadence still reaches dsh, so the
-    /// roster cannot freeze.
+    /// answer. N simultaneous scans cost one call. The roster cannot freeze:
+    /// every `$events` list change drops the cache ([`invalidate_roster`]), and
+    /// an answer that was in flight across such a drop is returned but not
+    /// cached.
     ///
     /// Only the roster takes this path. Interactive reads (`session.history`,
     /// `dsh_token_breakdown`) go straight to [`with_client`] as before: making
@@ -583,6 +594,7 @@ impl DshSource {
         }
 
         let started = std::time::Instant::now();
+        let generation = ROSTER_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
         let value = self
             .with_client(|client| {
                 client
@@ -596,7 +608,13 @@ impl DshSource {
             })?;
         *lock(roster_stall_slot()) = None;
         ROSTER_STALL_STREAK.store(0, std::sync::atomic::Ordering::SeqCst);
-        *lock(roster_slot()) = Some((std::time::Instant::now(), value.clone()));
+        // Checked under the slot lock, so an invalidation either lands before
+        // this check (and the answer is not cached) or after the store (and
+        // clears it).
+        let mut slot = lock(roster_slot());
+        if ROSTER_GENERATION.load(std::sync::atomic::Ordering::SeqCst) == generation {
+            *slot = Some((std::time::Instant::now(), value.clone()));
+        }
         Ok(value)
     }
 
