@@ -159,6 +159,7 @@ fn load_snapshots_result_from(path: &std::path::Path) -> SnapshotLoad {
     }
 }
 
+#[cfg(test)]
 fn load_snapshots_from(path: &std::path::Path) -> Vec<SnapshotEntry> {
     match load_snapshots_result_from(path) {
         SnapshotLoad::Loaded(v) => v,
@@ -166,10 +167,83 @@ fn load_snapshots_from(path: &std::path::Path) -> Vec<SnapshotEntry> {
     }
 }
 
-fn load_snapshots() -> Vec<SnapshotEntry> {
+/// What a cached parse of the history file was read at. `mtime` keeps full
+/// (nanosecond on APFS/ext4) precision, and `len` plus the inode back it up:
+/// `save_snapshots_to` writes via temp-file + rename, so every save lands on a
+/// new inode even when two saves share an mtime tick and a length.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct FileStamp {
+    mtime: Option<std::time::SystemTime>,
+    len: u64,
+    ino: u64,
+}
+
+fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let ino = std::os::unix::fs::MetadataExt::ino(&meta);
+    #[cfg(not(unix))]
+    let ino = 0;
+    Some(FileStamp {
+        mtime: meta.modified().ok(),
+        len: meta.len(),
+        ino,
+    })
+}
+
+/// The parsed snapshot history, kept while the file's [`FileStamp`] is
+/// unchanged. The auto-resume ticker reads the newest snapshot every ~30s and
+/// a full parse of the history was 8.7% of a quiet desktop's CPU (2026-12-08)
+/// for a file that changes at most once per `MIN_APPEND_INTERVAL_MS`. Writers
+/// live in other processes too (the `fleet` CLI samples on demand), so
+/// invalidation comes from the filesystem stamp, never from calls.
+struct SnapshotCache {
+    slot: std::sync::Mutex<Option<(std::path::PathBuf, FileStamp, std::sync::Arc<Vec<SnapshotEntry>>)>>,
+}
+
+impl SnapshotCache {
+    const fn new() -> Self {
+        Self {
+            slot: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// The history at `path`, and whether it came from the cache. A missing
+    /// or unreadable file is not cached (an unreadable one may come back).
+    fn load(&self, path: &std::path::Path) -> (std::sync::Arc<Vec<SnapshotEntry>>, bool) {
+        // Stat before reading: a write racing the read leaves the old stamp
+        // cached against newer bytes, which the next stat simply re-reads.
+        let Some(stamp) = file_stamp(path) else {
+            return (Default::default(), false);
+        };
+        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((p, s, v)) = slot.as_ref() {
+            if p == path && *s == stamp {
+                return (v.clone(), true);
+            }
+        }
+        match load_snapshots_result_from(path) {
+            SnapshotLoad::Loaded(v) => {
+                let v = std::sync::Arc::new(v);
+                *slot = Some((path.to_path_buf(), stamp, v.clone()));
+                (v, false)
+            }
+            SnapshotLoad::Unreadable => {
+                *slot = None;
+                (Default::default(), false)
+            }
+        }
+    }
+}
+
+static SNAPSHOT_CACHE: SnapshotCache = SnapshotCache::new();
+
+/// The on-disk history for readers. The write path (`append_sample`) reads
+/// the file itself instead: it must see the bytes it is about to replace.
+fn load_snapshots() -> std::sync::Arc<Vec<SnapshotEntry>> {
     match snapshot_path() {
-        Some(p) => load_snapshots_from(&p),
-        None => vec![],
+        Some(p) => SNAPSHOT_CACHE.load(&p).0,
+        None => Default::default(),
     }
 }
 
@@ -805,13 +879,13 @@ pub fn fetch_account_info_blocking() -> Result<AccountInfo, String> {
 /// 24h occupancy chart via the `usage_history` Backend method.
 pub fn load_usage_history(from_ms: i64, to_ms: i64) -> Vec<UsageHistoryPoint> {
     let mut points: Vec<UsageHistoryPoint> = load_snapshots()
-        .into_iter()
+        .iter()
         .filter(|e| e.ts >= from_ms && e.ts <= to_ms)
         .map(|e| UsageHistoryPoint {
             ts: e.ts,
-            five_hour: e.five_hour.map(|m| m.utilization),
-            seven_day: e.seven_day.map(|m| m.utilization),
-            seven_day_sonnet: e.seven_day_sonnet.map(|m| m.utilization),
+            five_hour: e.five_hour.as_ref().map(|m| m.utilization),
+            seven_day: e.seven_day.as_ref().map(|m| m.utilization),
+            seven_day_sonnet: e.seven_day_sonnet.as_ref().map(|m| m.utilization),
         })
         .collect();
     points.sort_by_key(|p| p.ts);
@@ -911,6 +985,65 @@ mod tests {
             seven_day: None,
             seven_day_sonnet: None,
             seven_day_scoped: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn snapshot_cache_reuses_an_unchanged_file_and_sees_every_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usage-history.json");
+        let cache = SnapshotCache::new();
+
+        // Missing file: empty, nothing cached.
+        let (v, hit) = cache.load(&path);
+        assert!(v.is_empty() && !hit);
+
+        let t0 = 1_700_000_000_000;
+        save_snapshots_to(&path, &[snap_at(t0), snap_at(t0 + 1)]);
+        let (first, hit) = cache.load(&path);
+        assert!(!hit);
+        assert_eq!(first.len(), 2);
+        // Unchanged file: served from the cache, no re-parse.
+        let (again, hit) = cache.load(&path);
+        assert!(hit, "an unchanged file must not be parsed again");
+        assert!(std::sync::Arc::ptr_eq(&first, &again));
+
+        // The append path invalidates it.
+        let t1 = t0 + 10 * MIN_APPEND_INTERVAL_MS;
+        append_sample(&path, snap_at(t1), t1);
+        let (after, hit) = cache.load(&path);
+        assert!(!hit);
+        assert_eq!(after.len(), 3);
+        assert_eq!(latest_of(&after).unwrap().ts, t1);
+
+        // A same-length rewrite right away (same mtime second, same len) is
+        // still seen.
+        let len_before = std::fs::metadata(&path).unwrap().len();
+        save_snapshots_to(&path, &[snap_at(t0 + 2), snap_at(t0 + 3), snap_at(t1 + 1)]);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), len_before, "fixture must keep the length");
+        let (rewritten, hit) = cache.load(&path);
+        assert!(!hit, "a same-length rewrite must invalidate");
+        assert_eq!(latest_of(&rewritten).unwrap().ts, t1 + 1);
+        assert!(cache.load(&path).1);
+
+        // An unreadable file is neither served from nor stored in the cache.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+            if std::fs::read(&path).is_err() {
+                // chmod changes ctime only, so the stamp still matches: the
+                // cached copy is served, which is fine — the bytes did not
+                // change. Force a real change to reach the unreadable branch.
+                let p2 = dir.path().join("other.json");
+                std::fs::write(&p2, "[]").unwrap();
+                std::fs::set_permissions(&p2, std::fs::Permissions::from_mode(0o000)).unwrap();
+                let (v, hit) = cache.load(&p2);
+                assert!(v.is_empty() && !hit);
+                assert!(cache.slot.lock().unwrap().is_none(), "unreadable must clear the cache");
+                std::fs::set_permissions(&p2, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         }
     }
 

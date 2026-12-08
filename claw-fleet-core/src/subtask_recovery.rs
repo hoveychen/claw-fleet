@@ -257,24 +257,63 @@ pub struct Descendant {
 /// session on that line appearing in one) — a hop that spawned nothing has
 /// no children to contribute. Each line is listed once, so a cycle in the
 /// edges (only corrupt notes could produce one) ends the walk.
+///
+/// The edges are indexed by parent once and `line_root` is asked once per
+/// distinct id, so each level costs only the edges of its own hops — the
+/// earlier per-node [`children_from_edges`] pass re-filtered every edge (and
+/// re-resolved every line root) for every node dequeued, ~6.6% of a quiet
+/// desktop's CPU with task pages open (2026-12-08). Output is identical:
+/// each level is the same filter / sort / one-per-line as
+/// [`children_from_edges`], just over the hops' own edges.
 pub fn descendants_from_edges(
     root_chain: &[String],
     edges: &[(String, String)],
     line_root: impl Fn(&str) -> String,
 ) -> Vec<Descendant> {
-    let mut hops_of: std::collections::HashMap<String, Vec<String>> = Default::default();
-    for id in edges.iter().flat_map(|(c, p)| [c, p]) {
-        let hops = hops_of.entry(line_root(id)).or_default();
-        if !hops.contains(id) {
-            hops.push(id.clone());
+    use std::collections::HashMap;
+    let mut roots: HashMap<&str, String> = HashMap::new();
+    let mut by_parent: HashMap<&str, Vec<&(String, String)>> = HashMap::new();
+    let mut hops_of: HashMap<String, Vec<String>> = Default::default();
+    for edge in edges {
+        by_parent.entry(edge.1.as_str()).or_default().push(edge);
+        for id in [&edge.0, &edge.1] {
+            let root = roots
+                .entry(id.as_str())
+                .or_insert_with(|| line_root(id))
+                .clone();
+            let hops = hops_of.entry(root).or_default();
+            if !hops.contains(id) {
+                hops.push(id.clone());
+            }
         }
     }
-    let mut seen: HashSet<String> = root_chain.iter().map(|id| line_root(id)).collect();
+    let root_of = |id: &str| roots.get(id).cloned().unwrap_or_else(|| line_root(id));
+    // `children_from_edges` over just the edges whose parent is a hop.
+    let children_of = |chain: &[String]| -> Vec<(String, String)> {
+        let hops: HashSet<&str> = chain.iter().map(String::as_str).collect();
+        let mut out: Vec<(String, String)> = Vec::new();
+        let mut parents_done: HashSet<&str> = HashSet::new();
+        for parent in chain {
+            if !parents_done.insert(parent.as_str()) {
+                continue;
+            }
+            for (child, parent) in by_parent.get(parent.as_str()).into_iter().flatten() {
+                if !hops.contains(child.as_str()) {
+                    out.push((child.clone(), parent.clone()));
+                }
+            }
+        }
+        out.sort();
+        let mut seen_lines: HashSet<String> = HashSet::new();
+        out.retain(|(child, _)| seen_lines.insert(root_of(child)));
+        out
+    };
+    let mut seen: HashSet<String> = root_chain.iter().map(|id| root_of(id)).collect();
     let mut out = Vec::new();
     let mut queue = std::collections::VecDeque::from([(root_chain.to_vec(), None::<String>)]);
     while let Some((chain, via)) = queue.pop_front() {
-        for (child, spawner) in children_from_edges(&chain, edges.iter().cloned(), &line_root) {
-            let line = line_root(&child);
+        for (child, spawner) in children_of(&chain) {
+            let line = root_of(&child);
             if !seen.insert(line.clone()) {
                 continue;
             }
@@ -942,6 +981,142 @@ mod tests {
             spawner: s(spawner),
             via: via.map(s),
         }
+    }
+
+    /// The pre-index `descendants_from_edges`, verbatim: one full
+    /// `children_from_edges` pass per dequeued node. The indexed walk must
+    /// produce exactly what this does.
+    fn descendants_reference(
+        root_chain: &[String],
+        edges: &[(String, String)],
+        line_root: impl Fn(&str) -> String,
+    ) -> Vec<Descendant> {
+        let mut hops_of: std::collections::HashMap<String, Vec<String>> = Default::default();
+        for id in edges.iter().flat_map(|(c, p)| [c, p]) {
+            let hops = hops_of.entry(line_root(id)).or_default();
+            if !hops.contains(id) {
+                hops.push(id.clone());
+            }
+        }
+        let mut seen: HashSet<String> = root_chain.iter().map(|id| line_root(id)).collect();
+        let mut out = Vec::new();
+        let mut queue = std::collections::VecDeque::from([(root_chain.to_vec(), None::<String>)]);
+        while let Some((chain, via)) = queue.pop_front() {
+            for (child, spawner) in children_from_edges(&chain, edges.iter().cloned(), &line_root) {
+                let line = line_root(&child);
+                if !seen.insert(line.clone()) {
+                    continue;
+                }
+                let mut child_chain = vec![child.clone()];
+                child_chain.extend(
+                    hops_of
+                        .get(&line)
+                        .into_iter()
+                        .flatten()
+                        .filter(|h| **h != child)
+                        .cloned(),
+                );
+                queue.push_back((child_chain, Some(child.clone())));
+                out.push(Descendant {
+                    child,
+                    spawner,
+                    via: via.clone(),
+                });
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn indexed_descendants_match_the_reference_walk() {
+        // Three levels; relay lines on the coordinator (c1->c2->c3), on a
+        // child (a->a2->a3) and on a grandchild (g->g2); two hops of one line
+        // both spawning (a and a3 -> g / h), the same child spawned by two hops
+        // (dup line), a duplicate edge, a child spawned by two different lines,
+        // a cycle back to the coordinator, and unrelated noise.
+        let edges = vec![
+            (s("a"), s("c2")),
+            (s("b"), s("c1")),
+            (s("b"), s("c3")),
+            (s("a2"), s("c3")),
+            (s("g"), s("a")),
+            (s("h"), s("a3")),
+            (s("g2"), s("a2")),
+            (s("gg"), s("g2")),
+            (s("h"), s("b")),
+            (s("gg"), s("g2")),
+            (s("c1"), s("gg")),
+            (s("z"), s("h")),
+            (s("x"), s("y")),
+        ];
+        let root = |id: &str| match id {
+            "c2" | "c3" => s("c1"),
+            "a2" | "a3" => s("a"),
+            "g2" => s("g"),
+            other => other.to_string(),
+        };
+        let chain = [s("c1"), s("c2"), s("c3")];
+        let want = descendants_reference(&chain, &edges, root);
+        assert!(want.len() >= 5, "fixture should reach several levels: {want:?}");
+        assert_eq!(descendants_from_edges(&chain, &edges, root), want);
+        // Walk from a mid-tree line too, and from a chain listed out of order.
+        for chain in [vec![s("a")], vec![s("a3"), s("a")], vec![s("c3"), s("c1")]] {
+            assert_eq!(
+                descendants_from_edges(&chain, &edges, root),
+                descendants_reference(&chain, &edges, root),
+                "chain {chain:?}"
+            );
+        }
+
+        // A deterministic pseudo-random sweep over denser graphs.
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for _ in 0..200 {
+            let n = 3 + next(14);
+            let edges: Vec<(String, String)> = (0..next(40))
+                .map(|_| (format!("n{}", next(n)), format!("n{}", next(n))))
+                .collect();
+            // Fold ids onto fewer lines so relay chains and dup lines appear.
+            let lines = 1 + next(n);
+            let root = move |id: &str| {
+                let k: u64 = id[1..].parse().unwrap();
+                format!("n{}", k % lines)
+            };
+            let chain = vec![format!("n{}", next(n))];
+            assert_eq!(
+                descendants_from_edges(&chain, &edges, root),
+                descendants_reference(&chain, &edges, root),
+                "edges {edges:?} chain {chain:?} lines {lines}"
+            );
+        }
+    }
+
+    #[test]
+    fn indexed_descendants_resolve_each_line_root_once() {
+        // A 4-level fan-out: the reference walk asks line_root for every edge
+        // on every dequeued node; the indexed walk once per distinct id.
+        let mut edges = vec![];
+        for i in 0..5 {
+            edges.push((format!("a{i}"), s("c")));
+            for j in 0..5 {
+                edges.push((format!("a{i}b{j}"), format!("a{i}")));
+                edges.push((format!("a{i}b{j}c"), format!("a{i}b{j}")));
+            }
+        }
+        let calls = std::cell::Cell::new(0usize);
+        let root = |id: &str| {
+            calls.set(calls.get() + 1);
+            id.to_string()
+        };
+        let got = descendants_from_edges(&[s("c")], &edges, root);
+        assert_eq!(got.len(), edges.len());
+        let distinct: HashSet<&str> = edges.iter().flat_map(|(c, p)| [c.as_str(), p.as_str()]).collect();
+        assert_eq!(calls.get(), distinct.len());
     }
 
     #[test]
