@@ -284,6 +284,40 @@ fn concurrent_roster_scans_collapse_into_one_dsh_call() {
     claw_fleet_core::dsh_source::shutdown();
 }
 
+/// A list change announced while a `session/list` is in flight must not be
+/// masked by that flight's (pre-change) answer: the next scan has to ask dsh
+/// again rather than reuse it for the whole TTL.
+#[test]
+fn an_invalidation_during_a_flight_is_not_lost() {
+    let _serial = serial();
+    let log = request_log("inflight");
+    let _ = std::fs::remove_file(&log);
+    let Some(_fleet_home) = arrange(LIST_DELAY_MS, Some(&log)) else {
+        eprintln!("skipped: node not on PATH, the dsh fixture cannot run");
+        return;
+    };
+    within(BOOT_BUDGET, "the warm-up read", || {
+        let _ = DshSource::new().get_messages_tail("dsh://session-probe", 50);
+    });
+    claw_fleet_core::dsh_source::invalidate_roster();
+
+    let scan = std::thread::spawn(|| DshSource::new().scan_sessions());
+    // Land the invalidation inside the flight.
+    std::thread::sleep(Duration::from_millis(LIST_DELAY_MS / 2));
+    claw_fleet_core::dsh_source::invalidate_roster();
+    let _ = scan.join().expect("scan thread");
+    assert_eq!(list_calls(&log), 1, "the first scan asks dsh once");
+
+    let _ = DshSource::new().scan_sessions();
+    assert_eq!(
+        list_calls(&log),
+        2,
+        "an answer that was in flight across an invalidation must not be cached"
+    );
+
+    claw_fleet_core::dsh_source::shutdown();
+}
+
 fn summarize(label: &str, samples: &[Duration]) {
     let ms: Vec<u128> = samples.iter().map(Duration::as_millis).collect();
     let max = ms.iter().copied().max().unwrap_or(0);
