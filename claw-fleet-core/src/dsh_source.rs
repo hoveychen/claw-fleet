@@ -108,7 +108,7 @@ pub const ROSTER_TTL: Duration = Duration::from_secs(30);
 /// Drop the cached roster so the next scan asks dsh again.
 ///
 /// Called by the `$events` follower when the host announces a list change.
-pub(crate) fn invalidate_roster() {
+pub fn invalidate_roster() {
     *lock(roster_slot()) = None;
 }
 
@@ -249,6 +249,12 @@ fn stall_backoff_message(stall: Option<&(std::time::Instant, String)>) -> Option
 /// Should a stall restart the server, given when the last wedge restart was?
 fn wedge_restart_due(last_restart: Option<std::time::Instant>) -> bool {
     last_restart.is_none_or(|at| at.elapsed() >= WEDGE_RESTART_INTERVAL)
+}
+
+/// Whether the `streak`-th stall in a row (counting from 1) is a wedge rather
+/// than a busy machine. See [`WEDGE_STALL_STREAK`].
+fn stall_streak_warrants_restart(streak: u32) -> bool {
+    streak >= WEDGE_STALL_STREAK
 }
 
 /// Set while a wedge restart runs on its own thread (see
@@ -617,7 +623,7 @@ impl DshSource {
             return;
         }
         let streak = ROSTER_STALL_STREAK.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-        if streak < WEDGE_STALL_STREAK {
+        if !stall_streak_warrants_restart(streak) {
             crate::log_debug(&format!(
                 "dsh source: session/list stalled ({streak}/{WEDGE_STALL_STREAK} before a restart), backing roster scans off: {error}"
             ));
@@ -3375,6 +3381,14 @@ mod spend_refresh_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_stall_streak_restarts_dsh() {
+        assert!(!stall_streak_warrants_restart(1), "one stall is a busy machine");
+        assert!(!stall_streak_warrants_restart(2));
+        assert!(stall_streak_warrants_restart(3));
+        assert!(stall_streak_warrants_restart(7));
+    }
+
     use super::*;
 
     /// The refusal string as `DshRpcError` renders it, verbatim from a live

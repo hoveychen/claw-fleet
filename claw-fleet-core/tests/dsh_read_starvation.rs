@@ -270,10 +270,11 @@ fn concurrent_roster_scans_collapse_into_one_dsh_call() {
     let _ = source.scan_sessions();
     assert_eq!(list_calls(&log), 1, "a scan within the TTL must reuse it");
 
-    // …and one past it goes back to dsh, so the roster cannot freeze.
-    std::thread::sleep(claw_fleet_core::dsh_source::ROSTER_TTL + Duration::from_millis(300));
+    // …and one after the cache is dropped (what a `$events` list-change push
+    // does) goes back to dsh, so the roster cannot freeze.
+    claw_fleet_core::dsh_source::invalidate_roster();
     let refreshed = source.scan_sessions();
-    assert_eq!(list_calls(&log), 2, "a scan past the TTL must refresh");
+    assert_eq!(list_calls(&log), 2, "a scan after invalidation must refresh");
     assert_eq!(
         refreshed.len(),
         1,
