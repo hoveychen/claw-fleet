@@ -653,6 +653,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("a.json"), r#"{"v":1}"#).unwrap();
         gate_dir(dir.path());
+        // Backdate the dir so the write below lands on a different mtime even
+        // where the kernel's coarse timestamp clock would otherwise give the
+        // listing's stat and the write the same tick (seen on Linux CI).
+        let backdate = |d: &Path| {
+            fs::File::open(d)
+                .unwrap()
+                .set_modified(SystemTime::now() - Duration::from_secs(60))
+                .unwrap();
+        };
+        backdate(dir.path());
         let t0 = Instant::now();
         begin_full_listing_at(dir.path(), t0);
         // Nobody calls `note_changed`: the event was lost.
@@ -666,6 +676,7 @@ mod tests {
             "an atomic rewrite moves the dir mtime"
         );
 
+        backdate(dir.path());
         begin_full_listing_at(dir.path(), t0);
         fs::write(dir.path().join("b.json"), r#"{"v":3}"#).unwrap();
         assert!(!listing_fresh_at(dir.path(), t0 + GATE_CHECK_EVERY), "a new file");
