@@ -48,11 +48,27 @@ struct IndexRequest {
 /// machines with massive session history a single scan can pull large JSON
 /// blobs into memory; two concurrent scans push the process into pagefile
 /// thrashing and freeze the webview that lives in the same process.
-pub(crate) struct ScanGate(AtomicBool);
+///
+/// It also records whether the initial whole-list scan has been committed.
+/// Until then the shared list is empty, and a rescan round only refills the
+/// sources it scans: the watcher's first round (always a full one, see
+/// `take_calibration`) rescans the Claude source alone, so committing it
+/// before the initial scan published a Claude-only list. On a slow startup
+/// (202s on 2026-12-08) that list stood for minutes — sub-tasks of agy tasks
+/// were listed as tasks of their own, and the agent-source glyph vanished
+/// because every row came from one agent. Rounds therefore wait for
+/// [`ScanGate::is_seeded`].
+pub(crate) struct ScanGate {
+    busy: AtomicBool,
+    seeded: AtomicBool,
+}
 
 impl ScanGate {
     pub(crate) fn new() -> Self {
-        Self(AtomicBool::new(false))
+        Self {
+            busy: AtomicBool::new(false),
+            seeded: AtomicBool::new(false),
+        }
     }
 
     /// Returns `Some(guard)` if this caller now owns the scan slot.
@@ -61,14 +77,45 @@ impl ScanGate {
     /// (including on panic).
     pub(crate) fn try_enter(&self) -> Option<ScanGuard<'_>> {
         if self
-            .0
+            .busy
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
         {
-            Some(ScanGuard(&self.0))
+            Some(ScanGuard(&self.busy))
         } else {
             None
         }
+    }
+
+    /// Like [`ScanGate::try_enter`], but waits for the slot instead of
+    /// giving up. For the initial scan: every later round waits for it to
+    /// seed the list, so it must not be the one that skips.
+    pub(crate) fn enter(&self) -> ScanGuard<'_> {
+        loop {
+            if let Some(g) = self.try_enter() {
+                return g;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// Record that the shared list now holds a scan of every source.
+    pub(crate) fn mark_seeded(&self) {
+        self.seeded.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the shared list holds a scan of every source yet.
+    pub(crate) fn is_seeded(&self) -> bool {
+        self.seeded.load(Ordering::SeqCst)
+    }
+
+    /// The slot for a rescan round, or `None` when the round must wait: the
+    /// initial scan has not seeded the list yet, or another scan is in flight.
+    pub(crate) fn try_enter_round(&self) -> Option<ScanGuard<'_>> {
+        if !self.is_seeded() {
+            return None;
+        }
+        self.try_enter()
     }
 }
 
@@ -330,15 +377,9 @@ impl LocalBackend {
             let idx_tx = index_tx.clone();
             let gate_bg = scan_gate.clone();
             std::thread::spawn(move || {
-                let _slot = match gate_bg.try_enter() {
-                    Some(g) => g,
-                    None => {
-                        log_debug(
-                            "[BACKEND-INIT] initial scan skipped (another scan already in flight)",
-                        );
-                        return;
-                    }
-                };
+                // Wait rather than skip: rescan rounds hold off until this
+                // scan seeds the list (see `ScanGate`).
+                let _slot = gate_bg.enter();
                 let started = Instant::now();
                 let initial = crate::session::scan_all_sources(&sources_bg);
                 let elapsed = started.elapsed();
@@ -349,6 +390,7 @@ impl LocalBackend {
                     ));
                 }
                 *sess_bg.lock().unwrap() = initial.clone();
+                gate_bg.mark_seeded();
                 emit_sessions(&app_bg, &initial);
                 let _ = app_bg.emit("scan-ready", true);
                 crate::update_tray(&app_bg, &initial);
@@ -471,6 +513,7 @@ impl LocalBackend {
         // Clone Arcs for the watcher thread.
         let app2 = app.clone();
         let sess2 = sessions.clone();
+        let gate_fs = scan_gate.clone();
         let sources2 = sources.clone();
         let wa2 = waiting_alerts.clone();
         let so2 = session_outcomes.clone();
@@ -690,10 +733,18 @@ impl LocalBackend {
                     last_codex_mtime_probe = Instant::now();
                 }
 
-                // Flush the batched session rescan once the coalescing window has elapsed.
-                if (!dirty_sources.is_empty() || !dirty_paths.is_empty())
+                // Flush the batched session rescan once the coalescing window
+                // has elapsed and the scan slot is ours. Without the slot (the
+                // initial scan has not seeded the list, or a poll round is in
+                // flight) the dirty sets are kept for a later iteration.
+                let flush_slot = if (!dirty_sources.is_empty() || !dirty_paths.is_empty())
                     && last_rescan.elapsed() >= rescan_interval
                 {
+                    gate_fs.try_enter_round()
+                } else {
+                    None
+                };
+                if let Some(_slot) = flush_slot {
                     if codex_source_idx.is_some_and(|i| dirty_sources.contains(&i)) {
                         codex_probe_flushes += 1;
                     }
@@ -878,7 +929,7 @@ impl LocalBackend {
                     // history a single scan can take tens of seconds and a
                     // second concurrent scan pushes the process into pagefile
                     // thrashing.
-                    let _slot = match gate_poll.try_enter() {
+                    let _slot = match gate_poll.try_enter_round() {
                         Some(g) => g,
                         None => {
                             log_debug("[POLL] skip tick: previous scan still in flight");
@@ -6130,6 +6181,43 @@ mod tests {
             gate.try_enter().is_some(),
             "gate must be free after all contenders exit"
         );
+    }
+
+    /// A rescan round before the initial scan commits would publish a list
+    /// holding only the sources it scanned (Claude alone on the watcher's
+    /// first round) — sub-tasks of agy tasks then showed as tasks of their own.
+    #[test]
+    fn rescan_rounds_wait_for_the_initial_scan_to_seed_the_list() {
+        let gate = ScanGate::new();
+        assert!(
+            gate.try_enter_round().is_none(),
+            "a round must not run before the list is seeded, even with the slot free"
+        );
+        {
+            let _initial = gate.enter();
+            gate.mark_seeded();
+            assert!(
+                gate.try_enter_round().is_none(),
+                "a round must not run while the initial scan holds the slot"
+            );
+        }
+        assert!(gate.try_enter_round().is_some(), "a seeded, free gate admits a round");
+    }
+
+    #[test]
+    fn initial_scan_waits_for_the_slot_instead_of_skipping() {
+        let gate = Arc::new(ScanGate::new());
+        let held = gate.try_enter().expect("slot starts free");
+        let g = gate.clone();
+        let waiter = std::thread::spawn(move || {
+            let _slot = g.enter();
+            g.mark_seeded();
+        });
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(!gate.is_seeded(), "enter must block while the slot is held");
+        drop(held);
+        waiter.join().unwrap();
+        assert!(gate.is_seeded(), "enter must take the slot once it is released");
     }
 
     #[test]
