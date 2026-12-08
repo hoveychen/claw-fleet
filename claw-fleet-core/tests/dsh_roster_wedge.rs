@@ -39,6 +39,10 @@ fn a_stalled_session_list_restarts_the_server() {
     // Longer than the client's 30s timeout: the call can only end by stalling.
     std::env::set_var("FAKE_DSH_LIST_DELAY_MS", "120000");
 
+    // Production restarts only after three stalls in a row; one is enough to
+    // exercise the restart here.
+    claw_fleet_core::dsh_source::set_wedge_stall_streak_for_tests(1);
+
     let source = DshSource::new();
     // Boot the fixture without touching the roster.
     let _ = source.get_messages_tail("dsh://session-probe", 1);
@@ -56,7 +60,17 @@ fn a_stalled_session_list_restarts_the_server() {
     assert!(stalled.is_empty(), "a stalled roster yields no rows");
     assert!(
         stall_took < Duration::from_secs(90),
-        "the stalled scan should end at the client timeout plus a restart, took {stall_took:?}"
+        "the stalled scan should end at the client timeout, took {stall_took:?}"
+    );
+
+    // The restart runs on its own thread; wait for it to land.
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while claw_fleet_core::dsh_source::wedge_restart_in_flight() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(
+        !claw_fleet_core::dsh_source::wedge_restart_in_flight(),
+        "the wedge restart did not finish within 120s"
     );
 
     let fresh_token = source

@@ -302,7 +302,26 @@ fn wedge_restart_due(last_restart: Option<std::time::Instant>) -> bool {
 /// Whether the `streak`-th stall in a row (counting from 1) is a wedge rather
 /// than a busy machine. See [`WEDGE_STALL_STREAK`].
 fn stall_streak_warrants_restart(streak: u32) -> bool {
-    streak >= WEDGE_STALL_STREAK
+    let over = WEDGE_STALL_STREAK_OVERRIDE.load(std::sync::atomic::Ordering::SeqCst);
+    streak >= if over == 0 { WEDGE_STALL_STREAK } else { over }
+}
+
+/// Test-only override of [`WEDGE_STALL_STREAK`]; 0 means the default.
+static WEDGE_STALL_STREAK_OVERRIDE: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
+/// Lower the stall streak that triggers a wedge restart, so an integration
+/// test can reach the restart with one stalled `session/list` instead of
+/// three (each 30s, separated by [`ROSTER_STALL_BACKOFF`]).
+#[doc(hidden)]
+pub fn set_wedge_stall_streak_for_tests(streak: u32) {
+    WEDGE_STALL_STREAK_OVERRIDE.store(streak, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Whether a wedge restart is running on its background thread.
+#[doc(hidden)]
+pub fn wedge_restart_in_flight() -> bool {
+    WEDGE_RESTART_IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// Set while a wedge restart runs on its own thread (see
