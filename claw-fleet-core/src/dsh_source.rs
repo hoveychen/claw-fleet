@@ -101,8 +101,10 @@ const SPEND_CURSOR_TIMEOUT: Duration = Duration::from_millis(750);
 /// Freshness comes from the `$events` socket instead: every status push and
 /// every `api-session/added|removed|activity` emit drops the cache
 /// ([`invalidate_roster`]), so a change reaches the next scan at once and only
-/// an idle roster waits out the TTL. What the TTL still bounds is a change dsh
-/// does not announce (a session written by another dsh process).
+/// an idle roster waits out the TTL. A session another dsh process creates is
+/// not announced here; the session-store stamp ([`ROSTER_DIR_STAMP`]) catches
+/// those. What the TTL still bounds is a change neither sees, such as a title
+/// or token count moving mid-turn.
 pub const ROSTER_TTL: Duration = Duration::from_secs(30);
 
 /// Drop the cached roster so the next scan asks dsh again.
@@ -121,6 +123,42 @@ pub fn invalidate_roster() {
 /// session's `added`/`status`/`activity` burst nearly always lands inside some
 /// flight, and caching that answer hid the session for the whole TTL.
 static ROSTER_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The [`sessions_tree_stamp`] the cached roster was fetched under.
+///
+/// `$events` only announces sessions created through the `dsh web` this
+/// process follows. A session made by another dsh process — a second `dsh web`
+/// a different Fleet process started, or a terminal `dsh` — never reaches it,
+/// and used to wait out the whole TTL. dsh stores each session as a directory
+/// under `<dsh home>/sessions/<cwd>/`, so creating one moves the mtime of that
+/// cwd directory (or of `sessions/` itself, for a new cwd); a changed stamp
+/// drops the cache like an invalidation does.
+static ROSTER_DIR_STAMP: Mutex<Option<std::time::SystemTime>> = Mutex::new(None);
+
+/// The newest mtime among `root` and its immediate subdirectories, or `None`
+/// when `root` cannot be read.
+///
+/// One `stat` per cwd directory (about 200 on a busy host, well under a
+/// millisecond); session files inside them are not looked at, so a running
+/// turn's writes do not count as a roster change.
+fn tree_stamp(root: &std::path::Path) -> Option<std::time::SystemTime> {
+    let mut newest = std::fs::metadata(root).ok()?.modified().ok()?;
+    for entry in std::fs::read_dir(root).ok()?.flatten() {
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_dir() {
+            continue;
+        }
+        if let Ok(modified) = meta.modified() {
+            newest = newest.max(modified);
+        }
+    }
+    Some(newest)
+}
+
+/// [`tree_stamp`] of dsh's session store.
+fn sessions_tree_stamp() -> Option<std::time::SystemTime> {
+    tree_stamp(&crate::session::get_dsh_dir()?.join("sessions"))
+}
 
 /// Fleet's single `dsh web` instance, shared by every [`DshSource`] in the
 /// process rather than owned by one.
@@ -595,6 +633,9 @@ impl DshSource {
 
         let started = std::time::Instant::now();
         let generation = ROSTER_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
+        // Taken before the call, so a session created mid-flight leaves the
+        // stored stamp behind the tree and the next scan refetches.
+        let stamp = sessions_tree_stamp();
         let value = self
             .with_client(|client| {
                 client
@@ -614,6 +655,7 @@ impl DshSource {
         let mut slot = lock(roster_slot());
         if ROSTER_GENERATION.load(std::sync::atomic::Ordering::SeqCst) == generation {
             *slot = Some((std::time::Instant::now(), value.clone()));
+            *lock(&ROSTER_DIR_STAMP) = stamp;
         }
         Ok(value)
     }
@@ -709,10 +751,15 @@ impl DshSource {
 
     /// The cached roster, if it is younger than [`ROSTER_TTL`].
     fn fresh_roster() -> Option<Value> {
-        lock(roster_slot())
+        let cached = lock(roster_slot())
             .as_ref()
             .filter(|(at, _)| at.elapsed() < ROSTER_TTL)
-            .map(|(_, value)| value.clone())
+            .map(|(_, value)| value.clone())?;
+        // Checked only on a hit: a miss is about to ask dsh anyway.
+        if *lock(&ROSTER_DIR_STAMP) != sessions_tree_stamp() {
+            return None;
+        }
+        Some(cached)
     }
 
     /// Point the downlink follower at the server on `port` with `launch_token`,
@@ -3399,6 +3446,28 @@ mod spend_refresh_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_new_session_dir_moves_the_tree_stamp() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("--Users-me-proj--");
+        std::fs::create_dir(&cwd).unwrap();
+        let before = tree_stamp(root.path()).expect("readable root");
+        // Filesystem mtimes can be coarse; make the change observable.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        std::fs::create_dir(cwd.join("session-new")).unwrap();
+        let after = tree_stamp(root.path()).expect("readable root");
+        assert!(after > before, "a session dir in an existing cwd must count");
+
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        std::fs::write(cwd.join("session-new").join("log.jsonl"), b"x").unwrap();
+        assert_eq!(
+            tree_stamp(root.path()),
+            Some(after),
+            "writes inside a session must not count as a roster change"
+        );
+        assert_eq!(tree_stamp(&root.path().join("missing")), None);
+    }
+
     #[test]
     fn only_a_stall_streak_restarts_dsh() {
         assert!(!stall_streak_warrants_restart(1), "one stall is a busy machine");
