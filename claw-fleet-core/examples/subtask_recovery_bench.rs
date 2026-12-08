@@ -25,7 +25,7 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let coordinator = args.next().expect("usage: subtask_recovery_bench <coordinator-id> [rounds]");
     let rounds: usize = args.next().map(|r| r.parse().unwrap()).unwrap_or(10);
-    let ids: Vec<String> = claw_fleet_core::launch_spec::registry().into_keys().collect();
+    let ids: Vec<String> = claw_fleet_core::launch_spec::registry().keys().cloned().collect();
     println!(
         "profile {}, {} launch notes, {rounds} rounds",
         if cfg!(debug_assertions) { "debug" } else { "release" },
