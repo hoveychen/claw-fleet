@@ -195,6 +195,11 @@ pub enum DshFrame {
     },
     /// `api-session/status` — the coarse running bit, pushed on `$events`.
     Status { session_id: String, running: bool },
+    /// `api-session/added`, `api-session/removed` or `api-session/activity`:
+    /// the host's session list changed (a session was created, an agent came
+    /// or went, a session was disposed, or a user prompt landed). Carries
+    /// nothing Fleet folds in; it only tells the roster cache to refetch.
+    RosterChanged,
     /// A follow stream's opening `snapshot`, reduced to its `cursor`.
     ///
     /// That cursor is the only legitimate source of `session/page`'s required
@@ -228,7 +233,7 @@ pub enum DshFrame {
     /// One shape for both kinds — a cancellation names only the event id, and
     /// the bridge knows which card that id belongs to.
     Withdrawn { event_id: String },
-    /// Everything Fleet does not act on: `api-session/activity`, settings and
+    /// Everything Fleet does not act on: `api-session/error`, settings and
     /// adapter notices, follow snapshots (their projections already reach Fleet
     /// through `session/list`).
     Ignored,
@@ -320,6 +325,9 @@ fn decode_emit(value: &Value) -> DshFrame {
                 session_id: session_id.to_string(),
                 running: arg(1).and_then(Value::as_bool).unwrap_or(false),
             }
+        }
+        "api-session/added" | "api-session/removed" | "api-session/activity" => {
+            DshFrame::RosterChanged
         }
         _ => DshFrame::Ignored,
     }
@@ -630,7 +638,12 @@ impl LiveView {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 guard.entry(session_id).or_default().running = running;
+                drop(guard);
+                // A turn starting or ending changes the row's tokens, title
+                // and clock, which only `session/list` carries.
+                crate::dsh_source::invalidate_roster();
             }
+            DshFrame::RosterChanged => crate::dsh_source::invalidate_roster(),
             DshFrame::Cursor { session_id, seq } => {
                 let mut guard = self
                     .sessions
@@ -1589,10 +1602,29 @@ mod tests {
     fn ignores_emits_fleet_does_not_act_on() {
         let value = json!({
             "type": "emit",
-            "event": "api-session/activity",
-            "args": ["session-a", 1788723263490u64]
+            "event": "api-session/error",
+            "args": ["session-a", "boom"]
         });
         assert_eq!(decode(&StreamKind::Events, value), DshFrame::Ignored);
+    }
+
+    /// The emits dsh 0.2.1's session controller sends when its list changes
+    /// (`dsh-api-session-controller`, `ctx.emit("api-session/added" | "removed"
+    /// | "activity", …)`) are what lets the roster cache live long.
+    #[test]
+    fn decodes_roster_change_emits() {
+        for (event, args) in [
+            ("api-session/added", json!([{ "sessionId": "session-a" }])),
+            ("api-session/removed", json!(["session-a"])),
+            ("api-session/activity", json!(["session-a", 1788723263490u64])),
+        ] {
+            let value = json!({ "type": "emit", "event": event, "args": args });
+            assert_eq!(
+                decode(&StreamKind::Events, value),
+                DshFrame::RosterChanged,
+                "{event}"
+            );
+        }
     }
 
     /// Verbatim `approval/request` waterfall, captured while a

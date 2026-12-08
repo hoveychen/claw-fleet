@@ -91,12 +91,26 @@ const SPEND_CURSOR_TIMEOUT: Duration = Duration::from_millis(750);
 
 /// How long one `session/list` answer may be reused for a later roster scan.
 ///
-/// Deliberately shorter than [`POLL_INTERVAL`], so the registry's own cadence
-/// always reaches dsh and the roster cannot freeze behind the cache; what it
-/// absorbs is the *extra* scans — the desktop rescan and, in `fleet serve`, one
-/// per scan-bearing HTTP route — that pile up while a slow dsh call is in
-/// flight.
-pub const ROSTER_TTL: Duration = Duration::from_secs(2);
+/// Long on purpose. One `session/list` costs dsh 0.2.1 about 0.6 CPU-seconds
+/// (it re-reads the first line of every session file, ~1000 thread-pool round
+/// trips for 208 sessions, and answers ~890KB); measured 2026-12-08, a 2s TTL
+/// had Fleet calling it every ~3s and kept an otherwise idle `dsh web` at ~23%
+/// of a core. On an overloaded machine those round trips queue for CPU and the
+/// call ran into the 30s client timeout (6–9s at load 60).
+///
+/// Freshness comes from the `$events` socket instead: every status push and
+/// every `api-session/added|removed|activity` emit drops the cache
+/// ([`invalidate_roster`]), so a change reaches the next scan at once and only
+/// an idle roster waits out the TTL. What the TTL still bounds is a change dsh
+/// does not announce (a session written by another dsh process).
+pub const ROSTER_TTL: Duration = Duration::from_secs(30);
+
+/// Drop the cached roster so the next scan asks dsh again.
+///
+/// Called by the `$events` follower when the host announces a list change.
+pub(crate) fn invalidate_roster() {
+    *lock(roster_slot()) = None;
+}
 
 /// Fleet's single `dsh web` instance, shared by every [`DshSource`] in the
 /// process rather than owned by one.
@@ -175,6 +189,20 @@ const ROSTER_STALL_BACKOFF: Duration = Duration::from_secs(120);
 /// turn the server is running, so a dsh that is merely slow at listing must
 /// not be killed on every scan; past the first restart it is backed off.
 const WEDGE_RESTART_INTERVAL: Duration = Duration::from_secs(600);
+
+/// Consecutive stalls (no successful `session/list` in between) before a stall
+/// is treated as a wedge worth a restart.
+///
+/// A single stall is almost always an overloaded machine, not a wedged dsh:
+/// measured 2026-12-08, 17 of 23 stalls followed desktop heartbeat starvation,
+/// the stalled server's main thread was runnable but getting ~12% CPU, and the
+/// restarted server was slower still (6–9s per list in its first two minutes).
+/// The October wedge that restarts exist for lasted hours, so it still crosses
+/// this bar within a few backoff windows.
+const WEDGE_STALL_STREAK: u32 = 3;
+
+/// Stalls since the last successful `session/list`.
+static ROSTER_STALL_STREAK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// The last stalled `session/list` that put scans into backoff, and why.
 static ROSTER_STALL: OnceLock<Mutex<Option<(std::time::Instant, String)>>> = OnceLock::new();
@@ -561,12 +589,14 @@ impl DshSource {
                 }
             })?;
         *lock(roster_stall_slot()) = None;
+        ROSTER_STALL_STREAK.store(0, std::sync::atomic::Ordering::SeqCst);
         *lock(roster_slot()) = Some((std::time::Instant::now(), value.clone()));
         Ok(value)
     }
 
-    /// A `session/list` stalled on a live server: restart it once per
-    /// [`WEDGE_RESTART_INTERVAL`], otherwise back roster scans off.
+    /// A `session/list` stalled on a live server: back roster scans off, and
+    /// restart it only after [`WEDGE_STALL_STREAK`] stalls in a row, at most
+    /// once per [`WEDGE_RESTART_INTERVAL`].
     ///
     /// Never while a dsh session is mid-turn: every turn runs inside that one
     /// process, so a restart kills them all. On 2026-10-30 one landed 13s after
@@ -582,6 +612,14 @@ impl DshSource {
                 "dsh source: session/list stalled but {} session(s) mid-turn ({}), backing roster scans off instead of restarting: {error}",
                 in_turn.len(),
                 in_turn.join(", ")
+            ));
+            *lock(roster_stall_slot()) = Some((std::time::Instant::now(), error.to_string()));
+            return;
+        }
+        let streak = ROSTER_STALL_STREAK.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        if streak < WEDGE_STALL_STREAK {
+            crate::log_debug(&format!(
+                "dsh source: session/list stalled ({streak}/{WEDGE_STALL_STREAK} before a restart), backing roster scans off: {error}"
             ));
             *lock(roster_stall_slot()) = Some((std::time::Instant::now(), error.to_string()));
             return;
@@ -634,6 +672,7 @@ impl DshSource {
                     server.port()
                 ));
                 *lock(roster_stall_slot()) = None;
+                ROSTER_STALL_STREAK.store(0, std::sync::atomic::Ordering::SeqCst);
                 // The old server's roster described a process that is gone.
                 *lock(roster_slot()) = None;
             }
