@@ -4,8 +4,8 @@
 //! fast as the slowest one — a dsh answering `session/list` in seconds makes the
 //! whole scan take seconds. A route that scans on the request therefore pays
 //! that cost on nearly every frontend poll: dsh's own single-flight bounds it to
-//! one call per `ROSTER_TTL` (2s), but the frontend polls slower than that, so
-//! almost every poll lands outside the window and waits for the RPC.
+//! one call per `ROSTER_TTL`, but any `$events` list change drops that cache, so
+//! a poll can still land on a fresh miss and wait for the RPC.
 //!
 //! This is the same shape the desktop already uses: `LocalBackend::list_sessions`
 //! clones an `Arc<Mutex<Vec<SessionInfo>>>` that its watcher and poll threads
