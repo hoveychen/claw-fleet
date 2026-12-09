@@ -1136,7 +1136,7 @@ fn fold_agy_session_cells(s: &SessionInfo) -> SessionCells {
     else {
         return SessionCells::new();
     };
-    agy_cells(&crate::agy_source::conversation(&db, key).generations.rows)
+    agy_cells(&crate::agy_source::conversation_summary(&db, key).generations.rows)
 }
 
 /// Pure core of [`fold_agy_session_cells`]. Per generation, like dsh: a

@@ -654,23 +654,80 @@ fn db_fingerprint(db: &Path) -> [(u64, u64); 2] {
     [stat_pair(db), stat_pair(&wal_path(db))]
 }
 
-/// Decoded conversations keyed by database path, reused while the database's
-/// fingerprint is unchanged — the scan polls every 5s and must not re-decode
-/// every conversation on each beat.
-type ConvCache = HashMap<PathBuf, ([(u64, u64); 2], std::sync::Arc<crate::agy_conv::Conversation>)>;
-static CONV_CACHE: Mutex<Option<ConvCache>> = Mutex::new(None);
+type DbFingerprint = [(u64, u64); 2];
 
-/// Read (or reuse) one conversation's decoded steps and usage. A decode error
-/// is logged and reads as an empty conversation.
-pub fn conversation(db: &Path, conv: &str) -> std::sync::Arc<crate::agy_conv::Conversation> {
-    let fp = db_fingerprint(db);
-    if let Ok(guard) = CONV_CACHE.lock() {
-        if let Some((cached_fp, c)) = guard.as_ref().and_then(|m| m.get(db)) {
-            if *cached_fp == fp {
-                return c.clone();
-            }
+/// What the 5s scan, the stuck-turn probe and the usage fold read from a
+/// conversation: everything except the decoded message bodies, which hold
+/// base64 images and whole tool outputs and are only needed by the detail view.
+#[derive(Clone, Debug, Default)]
+pub struct ConvSummary {
+    pub generations: crate::agy_conv::Generations,
+    pub tail_turn_ended_ms: Option<u64>,
+    /// [`message_preview`] of the newest message that has one.
+    pub last_preview: Option<String>,
+}
+
+impl ConvSummary {
+    fn of(conv: &crate::agy_conv::Conversation) -> Self {
+        Self {
+            generations: conv.generations.clone(),
+            tail_turn_ended_ms: conv.tail_turn_ended_ms,
+            last_preview: conv.messages.iter().rev().find_map(message_preview),
         }
     }
+}
+
+/// Full decoded conversations kept for this many databases (most recently
+/// read first). Only the detail view and its follow read message bodies, so a
+/// handful covers every open pane; everything else is decoded on demand.
+const FULL_CONV_CACHE_CAP: usize = 8;
+
+/// Decode caches keyed by database path and reused while the database's
+/// fingerprint is unchanged — the scan polls every 5s and must not re-decode
+/// every conversation on each beat. Summaries are kept for every database
+/// (small: usage rows plus one preview); full conversations only in a short
+/// LRU, so resident memory no longer grows with the number of agy sessions.
+#[derive(Default)]
+struct ConvCaches {
+    summaries: HashMap<PathBuf, (DbFingerprint, std::sync::Arc<ConvSummary>)>,
+    /// Front = most recently used.
+    full: std::collections::VecDeque<(PathBuf, DbFingerprint, std::sync::Arc<crate::agy_conv::Conversation>)>,
+}
+
+impl ConvCaches {
+    fn full_hit(&mut self, db: &Path, fp: DbFingerprint) -> Option<std::sync::Arc<crate::agy_conv::Conversation>> {
+        let pos = self.full.iter().position(|(p, f, _)| p == db && *f == fp)?;
+        let entry = self.full.remove(pos)?;
+        let conv = entry.2.clone();
+        self.full.push_front(entry);
+        Some(conv)
+    }
+
+    fn put_full(&mut self, db: &Path, fp: DbFingerprint, conv: std::sync::Arc<crate::agy_conv::Conversation>) {
+        self.full.retain(|(p, _, _)| p != db);
+        self.full.push_front((db.to_path_buf(), fp, conv));
+        self.full.truncate(FULL_CONV_CACHE_CAP);
+    }
+
+    /// Replace a stale full entry in place (no LRU promotion); false when the
+    /// database is not in the full cache.
+    fn refresh_full(&mut self, db: &Path, fp: DbFingerprint, conv: &std::sync::Arc<crate::agy_conv::Conversation>) -> bool {
+        match self.full.iter_mut().find(|(p, _, _)| p == db) {
+            Some(entry) => {
+                entry.1 = fp;
+                entry.2 = conv.clone();
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+static CONV_CACHES: Mutex<Option<ConvCaches>> = Mutex::new(None);
+
+/// Decode one database. A decode error is logged and reads as an empty
+/// conversation.
+fn decode_conversation(db: &Path, conv: &str) -> crate::agy_conv::Conversation {
     let decoded = crate::agy_conv::read_conversation(db, conv).unwrap_or_else(|e| {
         crate::log_debug(&format!("agy: decode {}: {e}", db.display()));
         crate::agy_conv::Conversation::default()
@@ -681,13 +738,50 @@ pub fn conversation(db: &Path, conv: &str) -> std::sync::Arc<crate::agy_conv::Co
             decoded.steps_skipped, decoded.generations.drifted
         ));
     }
-    let arc = std::sync::Arc::new(decoded);
-    if let Ok(mut guard) = CONV_CACHE.lock() {
-        guard
-            .get_or_insert_with(HashMap::new)
-            .insert(db.to_path_buf(), (fp, arc.clone()));
+    decoded
+}
+
+/// Read (or reuse) one conversation's summary — usage, settled-turn time and
+/// list preview — without keeping its message bodies resident. A change is
+/// decoded once; if the full conversation is cached (an open detail pane), it
+/// is refreshed from the same decode so the follow does not decode it again.
+pub fn conversation_summary(db: &Path, conv: &str) -> std::sync::Arc<ConvSummary> {
+    let fp = db_fingerprint(db);
+    if let Ok(guard) = CONV_CACHES.lock() {
+        if let Some((cached_fp, s)) = guard.as_ref().and_then(|c| c.summaries.get(db)) {
+            if *cached_fp == fp {
+                return s.clone();
+            }
+        }
     }
-    arc
+    let full = std::sync::Arc::new(decode_conversation(db, conv));
+    let summary = std::sync::Arc::new(ConvSummary::of(&full));
+    if let Ok(mut guard) = CONV_CACHES.lock() {
+        let caches = guard.get_or_insert_with(ConvCaches::default);
+        caches.summaries.insert(db.to_path_buf(), (fp, summary.clone()));
+        caches.refresh_full(db, fp, &full);
+    }
+    summary
+}
+
+/// Read (or reuse) one conversation's decoded messages and usage, for the
+/// detail view. Kept only in a short LRU; also refreshes the summary.
+pub fn conversation(db: &Path, conv: &str) -> std::sync::Arc<crate::agy_conv::Conversation> {
+    let fp = db_fingerprint(db);
+    if let Ok(mut guard) = CONV_CACHES.lock() {
+        if let Some(c) = guard.as_mut().and_then(|c| c.full_hit(db, fp)) {
+            return c;
+        }
+    }
+    let full = std::sync::Arc::new(decode_conversation(db, conv));
+    if let Ok(mut guard) = CONV_CACHES.lock() {
+        let caches = guard.get_or_insert_with(ConvCaches::default);
+        caches
+            .summaries
+            .insert(db.to_path_buf(), (fp, std::sync::Arc::new(ConvSummary::of(&full))));
+        caches.put_full(db, fp, full.clone());
+    }
+    full
 }
 
 /// `conversations/<id>.db` under agy's home.
@@ -1147,7 +1241,7 @@ fn build_sessions_at(
             ..Default::default()
         };
         if let Some(db) = db.as_deref() {
-            overlay_conversation(&mut s, &conversation(db, &row.conversation_id), now_secs);
+            overlay_conversation(&mut s, &conversation_summary(db, &row.conversation_id), now_secs);
         }
         if let Some(rs) = by_key.remove(&row.conversation_id) {
             overlay_runs(&mut s, &rs, &is_alive, (now_secs * 1000.0) as u64);
@@ -1206,7 +1300,7 @@ fn build_sessions_at(
 /// the preview.
 fn overlay_conversation(
     s: &mut SessionInfo,
-    conv: &crate::agy_conv::Conversation,
+    conv: &ConvSummary,
     now_secs: f64,
 ) {
     let (input, output) = conv.generations.totals();
@@ -1231,7 +1325,7 @@ fn overlay_conversation(
     if let Some(ms) = conv.generations.rows.iter().map(|g| g.timestamp_ms).max() {
         s.last_activity_ms = s.last_activity_ms.max(ms);
     }
-    if let Some(preview) = conv.messages.iter().rev().find_map(message_preview) {
+    if let Some(preview) = conv.last_preview.clone() {
         s.last_message_preview = Some(preview);
     }
 }
@@ -2272,7 +2366,7 @@ fn probe_session_at(
             if !has_pending_decision {
                 let conv_tail_end_ms = db_path
                     .as_deref()
-                    .and_then(|p| conversation(p, session_id).tail_turn_ended_ms);
+                    .and_then(|p| conversation_summary(p, session_id).tail_turn_ended_ms);
                 if let Some(turn_end_ms) =
                     stuck_finished_turn_ms(last, conv_tail_end_ms, db_mtime, *out_mtime, now)
                 {
@@ -2443,7 +2537,7 @@ fn settle_stuck_runs(
         }
         let db_mtime = mtime_ms(&db).max(mtime_ms(&wal_path(&db)));
         let out_mtime = mtime_ms(&dir.join(format!("{}.out", r.meta.run_id)));
-        let conv = conversation(&db, &conv_id);
+        let conv = conversation_summary(&db, &conv_id);
         let Some(turn_end_ms) =
             stuck_finished_turn_ms(r, conv.tail_turn_ended_ms, db_mtime, out_mtime, now)
         else {
@@ -3006,6 +3100,48 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("Eligibility"));
+    }
+
+    #[test]
+    fn summary_matches_full_and_is_reused_while_unchanged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = conv_fixture(tmp.path(), "c-sum");
+        // The first read-only open creates the WAL sidecar, which moves the
+        // fingerprint once; the reuse contract starts from there.
+        let _ = conversation_summary(&db, "c-sum");
+        let a = conversation_summary(&db, "c-sum");
+        let b = conversation_summary(&db, "c-sum");
+        assert!(std::sync::Arc::ptr_eq(&a, &b), "unchanged database must not be re-decoded");
+        let full = conversation(&db, "c-sum");
+        assert_eq!(a.last_preview.as_deref(), Some("Done, it builds."));
+        assert_eq!(a.tail_turn_ended_ms, full.tail_turn_ended_ms);
+        assert_eq!(a.generations.rows, full.generations.rows);
+        let again = conversation(&db, "c-sum");
+        assert!(std::sync::Arc::ptr_eq(&full, &again));
+    }
+
+    #[test]
+    fn full_conversation_cache_is_bounded_lru() {
+        let mut caches = ConvCaches::default();
+        let fp = [(1, 1), (0, 0)];
+        let conv = std::sync::Arc::new(crate::agy_conv::Conversation::default());
+        for i in 0..FULL_CONV_CACHE_CAP + 3 {
+            caches.put_full(Path::new(&format!("/x/{i}.db")), fp, conv.clone());
+        }
+        assert_eq!(caches.full.len(), FULL_CONV_CACHE_CAP);
+        assert!(caches.full_hit(Path::new("/x/0.db"), fp).is_none(), "oldest evicted");
+        let newest = format!("/x/{}.db", FULL_CONV_CACHE_CAP + 2);
+        assert!(caches.full_hit(Path::new(&newest), fp).is_some());
+        assert!(caches.full_hit(Path::new(&newest), [(2, 2), (0, 0)]).is_none(), "fingerprint gates hits");
+        // A hit promotes: the oldest survivor becomes newest and survives the next insert.
+        let oldest = format!("/x/{}.db", 3);
+        assert!(caches.full_hit(Path::new(&oldest), fp).is_some());
+        caches.put_full(Path::new("/x/new.db"), fp, conv.clone());
+        assert!(caches.full_hit(Path::new(&oldest), fp).is_some());
+        // Refresh replaces in place and only for cached databases.
+        assert!(caches.refresh_full(Path::new(&oldest), [(9, 9), (0, 0)], &conv));
+        assert!(caches.full_hit(Path::new(&oldest), [(9, 9), (0, 0)]).is_some());
+        assert!(!caches.refresh_full(Path::new("/x/absent.db"), fp, &conv));
     }
 
     #[test]
