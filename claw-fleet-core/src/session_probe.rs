@@ -35,9 +35,9 @@ pub const FAIL_GRACE_MS: u64 = 3 * 60 * 1000;
 /// and an interactive TUI sitting at its prompt after that.
 pub const ALIVE_IDLE_DONE_MS: u64 = 60 * 1000;
 
-/// Tail window read from a transcript. Status only needs the last turn's
-/// boundary; a Codex turn that scrolls its start out of the window is handled
-/// by the caller (see [`codex_tail_verdict`]).
+/// Tail window read from a Claude transcript. Status only needs the last
+/// turn's boundary. Codex rollouts are walked back to their newest boundary
+/// instead (see [`codex_file_verdict`]).
 const TAIL_LINES: usize = 400;
 
 /// Coarse state of one waited-on session.
@@ -351,38 +351,82 @@ fn read_tail_verdict(path: &Path, source: Option<&str>) -> TailVerdict {
 
 /// How the last turn of the Codex rollout at `path` ended.
 ///
-/// Reads the tail window first; only when no turn boundary is in it and the
-/// window may have been cut short does it fall back to the whole file, so a
-/// long turn whose `task_started` scrolled out still reads as in flight. That
-/// makes the answer identical to [`codex_tail_verdict`] over the full parse,
-/// which the scan computes for rollouts it has already read in full.
+/// The answer is identical to [`codex_tail_verdict`] over the whole parsed
+/// rollout (which the scan computes for rollouts it has already read in full),
+/// but reads only back to the newest turn-boundary event. The previous version
+/// asked for a fixed window of 400 `event_msg` lines; those are sparse among
+/// the large `response_item` lines, so the window was rarely filled before the
+/// start of the file and a 134 MB rollout was read nearly whole on every probe
+/// (2.3 s of a 30 s desktop sample, 2026-12), plus a second whole read when
+/// the window held no boundary.
+///
+/// Memoized on (mtime, len): the verdict is a pure function of the file's
+/// contents, and the sub-task rail re-probes unsettled children (Failed,
+/// Blocked) every poll while their rollout sits unchanged.
 pub(crate) fn codex_file_verdict(path: &Path) -> TailVerdict {
-    let read_all = || -> Vec<Value> {
-        crate::codex_source::read_session_content(path)
+    let stamp = std::fs::metadata(path)
+        .ok()
+        .and_then(|m| Some((m.modified().ok()?, m.len())));
+    if let Some(stamp) = stamp {
+        if let Some((s, v)) = CODEX_VERDICTS.lock().ok().and_then(|c| c.get(path).cloned()) {
+            if s == stamp {
+                return v;
+            }
+        }
+    }
+    let verdict = codex_file_verdict_uncached(path);
+    if let (Some(stamp), Ok(mut cache)) = (stamp, CODEX_VERDICTS.lock()) {
+        if cache.len() >= CODEX_VERDICT_CACHE_CAP && !cache.contains_key(path) {
+            cache.clear();
+        }
+        cache.insert(path.to_path_buf(), (stamp, verdict.clone()));
+    }
+    verdict
+}
+
+type CodexVerdictCache =
+    std::collections::HashMap<PathBuf, ((SystemTime, u64), TailVerdict)>;
+
+static CODEX_VERDICTS: std::sync::LazyLock<std::sync::Mutex<CodexVerdictCache>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Entries kept before the memo is reset. Far above the rollouts the rail
+/// probes at once; it only bounds a long-lived process.
+const CODEX_VERDICT_CACHE_CAP: usize = 1024;
+
+fn codex_file_verdict_uncached(path: &Path) -> TailVerdict {
+    let is_plain = path.extension().and_then(|e| e.to_str()) == Some("jsonl");
+    if !is_plain {
+        // Compressed (archived rollout): no seeking, read it whole.
+        let lines: Vec<Value> = crate::codex_source::read_session_content(path)
             .map(|c| {
                 c.lines()
                     .filter(|l| is_codex_event_line(l))
                     .filter_map(|l| serde_json::from_str(l).ok())
                     .collect()
             })
-            .unwrap_or_default()
-    };
-    let is_plain = path.extension().and_then(|e| e.to_str()) == Some("jsonl");
-    if !is_plain {
-        // Compressed (archived rollout): no seeking, read it whole.
-        return codex_tail_verdict(&read_all());
-    }
-    let (tail, seen) =
-        crate::jsonl_tail::read_tail_lines_filtered(path, TAIL_LINES, is_codex_event_line)
             .unwrap_or_default();
-    if let Some(v) = codex_boundary_verdict(&tail) {
-        return v;
+        return codex_tail_verdict(&lines);
     }
-    // Fewer lines than asked for: the tail already was the whole file.
-    if seen < TAIL_LINES {
-        return codex_tail_verdict(&tail);
+    // Newest first, stopping at the first boundary event. With no boundary
+    // anywhere the walk reaches the start of the file, and the fallback is
+    // the one `codex_tail_verdict` applies to the whole rollout.
+    let mut saw_event = false;
+    let found = crate::jsonl_tail::find_map_tail_line(path, usize::MAX, |line| {
+        if !is_codex_event_line(line) {
+            return None;
+        }
+        let v: Value = serde_json::from_str(line).ok()?;
+        if v["type"].as_str() == Some("event_msg") {
+            saw_event = true;
+        }
+        codex_boundary_verdict(std::slice::from_ref(&v))
+    });
+    match found {
+        Ok(Some(v)) => v,
+        Ok(None) if saw_event => TailVerdict::Ended,
+        _ => TailVerdict::Empty,
     }
-    codex_tail_verdict(&read_all())
 }
 
 /// Whether a raw rollout line is an `event_msg` record — the only kind
@@ -1011,6 +1055,63 @@ mod tests {
         writeln!(short, "{}", cx_line(&cx_started())).unwrap();
         writeln!(short, "{}", cx_line(&cx_complete(Value::Null))).unwrap();
         assert_eq!(codex_file_verdict(short.path()), TailVerdict::Ended);
+    }
+
+    #[test]
+    fn codex_file_verdict_matches_the_whole_rollout_parse() {
+        use std::io::Write as _;
+        let item = json!({"type":"response_item","payload":{"text":"x".repeat(200_000)}});
+        let ev = |t: &str| json!({"type":"event_msg","payload":{"type":t}});
+        let aborted = ev("turn_aborted");
+        let err = json!({"type":"event_msg","payload":{"type":"error","message":"usage limit"}});
+        let fatal = cx_complete(json!({"message":"bad request"}));
+        let busy = cx_complete(json!({"codex_error_info":"server_overloaded"}));
+        // A JSON-looking `event_msg` head that is not one: must not count as an event.
+        let fake = json!({"type":"response_item","payload":{"type":"event_msg"}});
+        let cases: Vec<Vec<Value>> = vec![
+            vec![],
+            vec![item.clone()],
+            vec![item.clone(), fake.clone()],
+            vec![ev("token_count"), item.clone()],
+            vec![cx_started(), item.clone(), cx_complete(Value::Null), item.clone()],
+            vec![cx_complete(Value::Null), cx_started(), item.clone(), item.clone()],
+            vec![cx_started(), aborted, item.clone()],
+            vec![cx_started(), err, ev("token_count")],
+            vec![cx_started(), fatal],
+            vec![cx_started(), busy, item.clone()],
+            // The boundary far behind a run of sparse events.
+            std::iter::once(cx_started())
+                .chain((0..TAIL_LINES * 2).map(|i| if i % 7 == 0 { ev("token_count") } else { item.clone() }))
+                .collect(),
+        ];
+        for lines in cases {
+            let mut f = tempfile::Builder::new().suffix(".jsonl").tempfile().unwrap();
+            let mut whole = Vec::new();
+            for v in &lines {
+                let raw = cx_line(v);
+                writeln!(f, "{raw}").unwrap();
+                whole.push(serde_json::from_str::<Value>(&raw).unwrap());
+            }
+            f.flush().unwrap();
+            let expected = codex_tail_verdict(
+                &whole.into_iter().filter(|v| is_codex_event_line(&v.to_string())).collect::<Vec<_>>(),
+            );
+            assert_eq!(codex_file_verdict(f.path()), expected, "{} lines", lines.len());
+        }
+    }
+
+    #[test]
+    fn codex_file_verdict_memo_follows_the_file() {
+        use std::io::Write as _;
+        let mut f = tempfile::Builder::new().suffix(".jsonl").tempfile().unwrap();
+        writeln!(f, "{}", cx_line(&cx_started())).unwrap();
+        f.flush().unwrap();
+        assert_eq!(codex_file_verdict(f.path()), TailVerdict::InFlight);
+        // Same answer from the memo while the file is untouched.
+        assert_eq!(codex_file_verdict(f.path()), TailVerdict::InFlight);
+        writeln!(f, "{}", cx_line(&cx_complete(Value::Null))).unwrap();
+        f.flush().unwrap();
+        assert_eq!(codex_file_verdict(f.path()), TailVerdict::Ended);
     }
 
     #[test]
