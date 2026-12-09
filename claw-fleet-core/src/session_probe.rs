@@ -412,10 +412,7 @@ fn codex_file_verdict_uncached(path: &Path) -> TailVerdict {
     // anywhere the walk reaches the start of the file, and the fallback is
     // the one `codex_tail_verdict` applies to the whole rollout.
     let mut saw_event = false;
-    let found = crate::jsonl_tail::find_map_tail_line(path, usize::MAX, |line| {
-        if !is_codex_event_line(line) {
-            return None;
-        }
+    let found = crate::jsonl_tail::find_map_tail_line_by_head(path, EVENT_HEAD_LEN, is_codex_event_head, |line| {
         let v: Value = serde_json::from_str(line).ok()?;
         if v["type"].as_str() == Some("event_msg") {
             saw_event = true;
@@ -434,7 +431,13 @@ fn codex_file_verdict_uncached(path: &Path) -> TailVerdict {
 /// writes `timestamp` / `ordinal` / `type`, so the large `response_item`
 /// lines are never JSON-parsed. A false positive only costs a parse.
 fn is_codex_event_line(line: &str) -> bool {
-    let head = &line.as_bytes()[..line.len().min(160)];
+    is_codex_event_head(&line.as_bytes()[..line.len().min(EVENT_HEAD_LEN)])
+}
+
+/// How much of a rollout line's head [`is_codex_event_head`] looks at.
+const EVENT_HEAD_LEN: usize = 160;
+
+fn is_codex_event_head(head: &[u8]) -> bool {
     head.windows(18).any(|w| w == br#""type":"event_msg""#)
 }
 
@@ -1090,12 +1093,13 @@ mod tests {
             for v in &lines {
                 let raw = cx_line(v);
                 writeln!(f, "{raw}").unwrap();
-                whole.push(serde_json::from_str::<Value>(&raw).unwrap());
+                // The same filter-then-parse the scan applies to a full read.
+                if is_codex_event_line(&raw) {
+                    whole.push(serde_json::from_str::<Value>(&raw).unwrap());
+                }
             }
             f.flush().unwrap();
-            let expected = codex_tail_verdict(
-                &whole.into_iter().filter(|v| is_codex_event_line(&v.to_string())).collect::<Vec<_>>(),
-            );
+            let expected = codex_tail_verdict(&whole);
             assert_eq!(codex_file_verdict(f.path()), expected, "{} lines", lines.len());
         }
     }
@@ -1166,3 +1170,4 @@ mod tests {
         assert_eq!(dsh_tail_verdict(&[json!({"type":"session/end-seed","seq":51,"data":{}})]), TailVerdict::Empty);
     }
 }
+
