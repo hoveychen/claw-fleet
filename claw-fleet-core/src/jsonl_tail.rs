@@ -50,7 +50,7 @@ pub fn read_tail_lines_filtered(
     let mut seen = 0usize;
     // Newest first while walking; reversed into file order at the end.
     let mut values: Vec<Value> = Vec::new();
-    walk_lines_rev(path, |bytes| {
+    walk_lines_rev(path, None, |bytes| {
         let line = String::from_utf8_lossy(bytes);
         if line.trim().is_empty() {
             return false;
@@ -83,7 +83,7 @@ pub fn find_map_tail_line<R>(
 ) -> std::io::Result<Option<R>> {
     let mut seen = 0usize;
     let mut answer: Option<R> = None;
-    walk_lines_rev(path, |bytes| {
+    walk_lines_rev(path, None, |bytes| {
         let line = String::from_utf8_lossy(bytes);
         if line.trim().is_empty() {
             return false;
@@ -92,6 +92,31 @@ pub fn find_map_tail_line<R>(
             return true;
         }
         seen += 1;
+        answer = f(&line);
+        answer.is_some()
+    })?;
+    Ok(answer)
+}
+
+/// [`find_map_tail_line`] over every line of `path` whose first `head_len`
+/// bytes `accept` takes; the other lines are skipped unseen by `f`.
+///
+/// For callers after rare small records among large ones (Codex `event_msg`
+/// lines between multi-megabyte `response_item` lines): a rejected line that
+/// spans chunks costs a read of its head only, where the plain walk would read
+/// it again whole — which doubled the bytes read on such rollouts.
+pub fn find_map_tail_line_by_head<R>(
+    path: &Path,
+    head_len: usize,
+    accept: impl Fn(&[u8]) -> bool,
+    mut f: impl FnMut(&str) -> Option<R>,
+) -> std::io::Result<Option<R>> {
+    let mut answer: Option<R> = None;
+    walk_lines_rev(path, Some((head_len, &accept)), |bytes| {
+        let line = String::from_utf8_lossy(bytes);
+        if line.trim().is_empty() {
+            return false;
+        }
         answer = f(&line);
         answer.is_some()
     })?;
@@ -108,7 +133,15 @@ pub fn find_map_tail_line<R>(
 /// line *and* their join, which on a rollout with 8 MB lines kept ~44 MB
 /// resident against ~10 MB this way (measured, 2026-12-09). Spanning lines are
 /// read twice, from the page cache.
-fn walk_lines_rev(path: &Path, mut visit: impl FnMut(&[u8]) -> bool) -> std::io::Result<()> {
+///
+/// With a `head` filter `(len, accept)`, a line whose first `len` bytes
+/// `accept` rejects is skipped without being visited, and a spanning one
+/// without being read whole.
+fn walk_lines_rev(
+    path: &Path,
+    head: Option<(usize, &dyn Fn(&[u8]) -> bool)>,
+    mut visit: impl FnMut(&[u8]) -> bool,
+) -> std::io::Result<()> {
     let mut file = File::open(path)?;
     let mut pos = file.metadata()?.len();
     let mut chunk = vec![0u8; CHUNK_SIZE.min(pos as usize)];
@@ -123,7 +156,22 @@ fn walk_lines_rev(path: &Path, mut visit: impl FnMut(&[u8]) -> bool) -> std::io:
                     end: u64|
      -> std::io::Result<bool> {
         if end <= pos + chunk.len() as u64 {
-            return Ok(visit(&chunk[(start - pos) as usize..(end - pos) as usize]));
+            let line = &chunk[(start - pos) as usize..(end - pos) as usize];
+            if let Some((len, accept)) = head {
+                if !accept(&line[..line.len().min(len)]) {
+                    return Ok(false);
+                }
+            }
+            return Ok(visit(line));
+        }
+        if let Some((len, accept)) = head {
+            long.clear();
+            long.resize(len.min((end - start) as usize), 0);
+            file.seek(SeekFrom::Start(start))?;
+            file.read_exact(&mut long)?;
+            if !accept(&long) {
+                return Ok(false);
+            }
         }
         long.clear();
         long.resize((end - start) as usize, 0);
@@ -239,6 +287,41 @@ mod tests {
 
         let p = write_tmp("walk_trailing_nl", b"one\ntwo\n\n");
         assert_eq!(walk(&p, 10), vec!["two", "one"]);
+        std::fs::remove_file(p).ok();
+    }
+
+    #[test]
+    fn head_filtered_walk_visits_only_accepted_lines_whole() {
+        // Kept lines start with "K", dropped ones with "D"; some of each span
+        // several chunks, so both the in-chunk and the head-read paths run.
+        let lines: Vec<String> = vec![
+            format!("K{}", "1".repeat(CHUNK_SIZE * 2 + 5)),
+            "D short".into(),
+            format!("D{}", "2".repeat(CHUNK_SIZE * 3)),
+            "K mid".into(),
+            String::new(),
+            format!("D{}", "3".repeat(CHUNK_SIZE - 1)),
+            "K last".into(),
+            format!("D{}", "4".repeat(CHUNK_SIZE + 9)),
+        ];
+        let p = write_tmp("walk_by_head", lines.join("\n").as_bytes());
+        let mut seen = Vec::new();
+        let none = find_map_tail_line_by_head(&p, 4, |h| h.starts_with(b"K"), |l| {
+            seen.push(l.to_string());
+            None::<()>
+        })
+        .unwrap();
+        assert!(none.is_none());
+        let want: Vec<String> =
+            lines.iter().rev().filter(|l| l.starts_with('K')).cloned().collect();
+        assert_eq!(seen, want);
+
+        // Stops at the first answer.
+        let first = find_map_tail_line_by_head(&p, 4, |h| h.starts_with(b"K"), |l| {
+            (l == "K mid").then_some(l.len())
+        })
+        .unwrap();
+        assert_eq!(first, Some(5));
         std::fs::remove_file(p).ok();
     }
 
