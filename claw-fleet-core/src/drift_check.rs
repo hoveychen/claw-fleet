@@ -472,15 +472,14 @@ pub fn run_due_checks(config: &crate::llm_provider::LlmConfig, locale: &str) -> 
         }
     };
     let latest = store.latest_per_chain().unwrap_or_default();
-    let chains = crate::handoff::list_chains();
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64;
 
     let mut flagged = Vec::new();
-    for (chain, finish) in chains_due(&chains, &latest, now_ms, &chain_finish_line) {
-        let Some(check) = check_chain_routed(config, chain, &finish, locale, now_ms) else {
+    for (chain, finish) in due_chains(&latest, now_ms) {
+        let Some(check) = check_chain_routed(config, &chain, &finish, locale, now_ms) else {
             continue;
         };
         log_debug(&format!(
@@ -498,6 +497,28 @@ pub fn run_due_checks(config: &crate::llm_provider::LlmConfig, locale: &str) -> 
     flagged
 }
 
+/// [`chains_due`] over the chain store, with each due chain read in full.
+///
+/// Selection only looks at hop counts, timestamps and the first session, so it
+/// runs on [`crate::handoff::list_chain_summaries`]; the notes the prompt
+/// needs are read for the (at most [`MAX_PER_PASS`]) chains that are due.
+/// Listing every chain with its notes here kept the whole store — 65 MB of
+/// JSON on 2026-12-09 — resident in the desktop's scheduler for a pass that
+/// reads a handful of them. A chain that vanishes between the two reads is
+/// skipped.
+pub fn due_chains(
+    latest: &HashMap<String, DriftCheck>,
+    now_ms: u64,
+) -> Vec<(HandoffChain, FinishLine)> {
+    let summaries = crate::handoff::list_chain_summaries();
+    chains_due(&summaries, latest, now_ms, &chain_finish_line)
+        .into_iter()
+        .filter_map(|(summary, finish)| {
+            Some((crate::handoff::read_chain(&summary.chain_id)?, finish))
+        })
+        .collect()
+}
+
 /// Check one chain right now, skipping the `chains_due` throttle, and store
 /// the verdict. `chain_id` may be a unique prefix. For manual runs (CLI).
 pub fn check_chain_now(
@@ -505,16 +526,18 @@ pub fn check_chain_now(
     chain_id: &str,
     locale: &str,
 ) -> Result<DriftCheck, String> {
-    let chains = crate::handoff::list_chains();
-    let matches: Vec<&HandoffChain> = chains
+    let summaries = crate::handoff::list_chain_summaries();
+    let matches: Vec<&HandoffChain> = summaries
         .iter()
         .filter(|c| c.chain_id.starts_with(chain_id))
         .collect();
-    let chain = match matches.as_slice() {
+    let summary = match matches.as_slice() {
         [one] => *one,
         [] => return Err(format!("no relay chain matches {chain_id}")),
         _ => return Err(format!("{} relay chains match {chain_id}", matches.len())),
     };
+    let chain = &crate::handoff::read_chain(&summary.chain_id)
+        .ok_or_else(|| format!("relay chain {} could not be read", summary.chain_id))?;
     let finish = chain_finish_line(chain).ok_or_else(|| {
         format!(
             "chain {} has nothing to check against: its task has no goal and its opening \

@@ -3163,10 +3163,7 @@ fn serve_plan_forest(params: &Value) -> Result<Value, String> {
         .ok_or("missing workspacePath")?;
     // Same chain scoping the `/plan_forest` HTTP route uses: only this
     // workspace's relays get folded onto its plans.
-    let chains = crate::handoff::list_chains()
-        .into_iter()
-        .filter(|c| c.workspace_path == workspace)
-        .collect();
+    let chains = crate::handoff::list_chains_for_workspace(workspace);
     let forest = crate::plan_forest::build(std::path::Path::new(workspace), chains);
     serde_json::to_value(forest).map_err(|e| e.to_string())
 }

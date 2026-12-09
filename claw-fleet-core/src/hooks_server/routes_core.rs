@@ -952,10 +952,7 @@ pub(crate) fn route_plan_forest(
 ) {
     let raw_path = query.get("path").map(|s| s.as_str()).unwrap_or("");
     let workspace_path = percent_decode_str(raw_path).decode_utf8_lossy().to_string();
-    let chains = crate::handoff::list_chains()
-        .into_iter()
-        .filter(|c| c.workspace_path == workspace_path)
-        .collect();
+    let chains = crate::handoff::list_chains_for_workspace(&workspace_path);
     let forest = crate::plan_forest::build(std::path::Path::new(&workspace_path), chains);
     let body = serde_json::to_string(&forest).unwrap_or_default();
     let _ = request.respond(tiny_http::Response::from_string(body).with_header(json_header));
