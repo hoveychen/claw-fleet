@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useStableCallback } from "./useStableCallback";
 import { invoke } from "@tauri-apps/api/core";
 import type { HandoffChain, RawMessage, SessionInfo } from "./types";
 import { INITIAL_TAIL, LOAD_EARLIER_STEP, useSessionsStore } from "./store";
@@ -89,7 +90,9 @@ export function usePrevLegs(current: CurrentLeg) {
     ? nextLeg({ links: chain?.links ?? null, topId, topHop, topFullyLoaded, sessions })
     : null;
 
-  const loadPrev = useCallback(async () => {
+  // Stable callbacks rather than useCallback(fn, deps): a memoised closure
+  // here would pin its render's scope, `current` (messages and all) included.
+  const loadPrev = useStableCallback(async () => {
     if (!next || loading) return;
     const { pred, hop: legHop } = next;
     const mine = epoch.current;
@@ -118,10 +121,10 @@ export function usePrevLegs(current: CurrentLeg) {
     } finally {
       if (epoch.current === mine) setLoading(false);
     }
-  }, [next?.link, next?.pred, next?.hop, loading]);
+  });
 
   /** Page the topmost prepended leg one step further back. */
-  const loadEarlierTop = useCallback(async () => {
+  const loadEarlierTop = useStableCallback(async () => {
     if (!top || top.fullyLoaded || loading) return;
     const mine = epoch.current;
     const nextTail = top.tail + LOAD_EARLIER_STEP;
@@ -142,7 +145,7 @@ export function usePrevLegs(current: CurrentLeg) {
     } finally {
       if (epoch.current === mine) setLoading(false);
     }
-  }, [top, loading]);
+  });
 
   const currentTitle = session ? legTitle(session) : "";
   const createdAtMs = session?.createdAtMs ?? 0;
