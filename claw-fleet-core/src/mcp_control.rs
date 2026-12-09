@@ -1454,7 +1454,7 @@ fn handle_handoff(args: &Value, sid: Option<&str>, cwd: &Path) -> Result<String,
         }
         // Index only. Dumping every chain's notes here used to serialise to
         // megabytes; `show` is the way to read one chain in full.
-        "list" => Ok(handoff::render_chain_list(&handoff::list_chains())),
+        "list" => Ok(handoff::render_chain_list(&handoff::list_chain_summaries())),
         other => Err(format!("unknown handoff action: {other}")),
     }
 }

@@ -33,7 +33,7 @@ pub(crate) fn cmd_handoff(
             print!(
                 "{}",
                 claw_fleet_core::handoff::render_chain_list(
-                    &claw_fleet_core::handoff::list_chains()
+                    &claw_fleet_core::handoff::list_chain_summaries()
                 )
             );
             return;

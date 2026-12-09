@@ -650,18 +650,55 @@ fn read_chain_file(path: &Path) -> Option<HandoffChain> {
     serde_json::from_str(&s).ok()
 }
 
-/// All recorded chains, unordered.
-pub fn list_chains() -> Vec<HandoffChain> {
+/// One chain read in full, notes included. `None` when it is not recorded (or
+/// does not parse). Reads the file on every call — nothing is cached.
+pub fn read_chain(chain_id: &str) -> Option<HandoffChain> {
+    let dir = chain_dir()?;
+    read_chain_in(&dir, chain_id)
+}
+
+fn read_chain_in(dir: &Path, chain_id: &str) -> Option<HandoffChain> {
+    // Chain ids name files; refuse anything that could step out of the dir.
+    if chain_id.is_empty() || chain_id.contains(['/', '\\']) || chain_id.starts_with('.') {
+        return None;
+    }
+    read_chain_file(&dir.join(format!("{chain_id}.json")))
+}
+
+/// Every recorded chain *without its notes*, unordered: each link's `note` is
+/// empty and `goal_history` is empty; everything else (ids, workspace, plan,
+/// stage goal, link order, `plan_id`/`next_task`/`handed_at`) is as on disk.
+///
+/// This is what listings and selection passes need. It comes from the
+/// members-only cache, so it never parses or keeps the notes — which are
+/// nearly all of the store's bytes (65 MB over 2,265 chains on 2026-12-09).
+/// Callers that need the notes of a few chains fetch them with [`read_chain`].
+pub fn list_chain_summaries() -> Vec<HandoffChain> {
     let Some(dir) = chain_dir() else {
         return Vec::new();
     };
-    list_chains_in(&dir)
+    list_chain_summaries_in(&dir)
 }
 
-fn list_chains_in(dir: &Path) -> Vec<HandoffChain> {
-    static CACHE: crate::json_dir_cache::JsonDirCache<HandoffChain> =
-        crate::json_dir_cache::JsonDirCache::new();
-    CACHE.load(dir).into_iter().map(|(_, chain)| chain).collect()
+fn list_chain_summaries_in(dir: &Path) -> Vec<HandoffChain> {
+    list_members_in(dir)
+        .iter()
+        .map(|(_, m)| m.to_summary())
+        .collect()
+}
+
+/// Every chain recorded for `workspace_path`, in full (notes included). Only
+/// that workspace's chain files are read; the rest are matched from the
+/// members-only cache.
+pub fn list_chains_for_workspace(workspace_path: &str) -> Vec<HandoffChain> {
+    let Some(dir) = chain_dir() else {
+        return Vec::new();
+    };
+    list_members_in(&dir)
+        .iter()
+        .filter(|(_, m)| m.workspace_path == workspace_path)
+        .filter_map(|(stem, _)| read_chain_file(&dir.join(format!("{stem}.json"))))
+        .collect()
 }
 
 /// A chain file read for membership only: who is on it, without the notes.
@@ -672,11 +709,17 @@ fn list_chains_in(dir: &Path) -> Vec<HandoffChain> {
 /// kept the entire store resident (31 MB of JSON on 2026-10-30) in each of
 /// those processes, held twice by [`crate::json_dir_cache::JsonDirCache`] and
 /// cloned a third time per call: one `fleet mcp` went from 6 MB to ~110 MB
-/// after its first `tools/list`.
+/// after its first `tools/list`. The same whole-chain cache behind the old
+/// `list_chains` cost the desktop +126 MB resident (+189 MB peak) on its first
+/// drift-check pass on 2026-12-09, so it is gone: this is the only chain cache.
 #[derive(Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 struct ChainMembers {
     chain_id: String,
+    #[serde(default)]
+    workspace_path: String,
+    #[serde(default)]
+    plan_id: Option<String>,
     /// The stage goal — a sentence, so it rides along without pulling in notes.
     #[serde(default)]
     goal: Option<String>,
@@ -688,9 +731,38 @@ struct ChainMembers {
 struct MemberLink {
     from_session_id: String,
     to_session_id: String,
+    #[serde(default)]
+    plan_id: Option<String>,
+    #[serde(default)]
+    next_task: Option<String>,
+    #[serde(default)]
+    handed_at: u64,
 }
 
 impl ChainMembers {
+    /// The chain as a [`HandoffChain`] with empty notes and goal history.
+    fn to_summary(&self) -> HandoffChain {
+        HandoffChain {
+            chain_id: self.chain_id.clone(),
+            workspace_path: self.workspace_path.clone(),
+            plan_id: self.plan_id.clone(),
+            goal: self.goal.clone(),
+            goal_history: Vec::new(),
+            links: self
+                .links
+                .iter()
+                .map(|l| HandoffLink {
+                    from_session_id: l.from_session_id.clone(),
+                    to_session_id: l.to_session_id.clone(),
+                    note: String::new(),
+                    plan_id: l.plan_id.clone(),
+                    next_task: l.next_task.clone(),
+                    handed_at: l.handed_at,
+                })
+                .collect(),
+        }
+    }
+
     /// Same order and dedup as [`HandoffChain::session_ids`].
     fn session_ids(&self) -> Vec<String> {
         let mut ids: Vec<String> = Vec::with_capacity(self.links.len() + 1);
@@ -711,7 +783,7 @@ fn list_members_in(dir: &Path) -> Vec<(String, ChainMembers)> {
     CACHE.load(dir)
 }
 
-/// Ordered session ids of every recorded chain — [`list_chains`] mapped
+/// Ordered session ids of every recorded chain — [`list_chain_summaries`] mapped
 /// through [`HandoffChain::session_ids`], without loading any notes.
 pub fn chain_session_ids() -> Vec<Vec<String>> {
     let Some(dir) = chain_dir() else {
@@ -2685,7 +2757,7 @@ mod tests {
         let taken = take_pending_in(&pdir, "new1", 5001).unwrap();
         record_link_in(&cdir, &taken, "new2", 5002).unwrap();
 
-        let out = render_chain_list(&list_chains_in(&cdir));
+        let out = render_chain_list(&list_chain_summaries_in(&cdir));
         assert!(
             !out.contains("秘密便条"),
             "notes must not be listed:\n{out}"
@@ -2697,6 +2769,37 @@ mod tests {
             "newest chain must sort first:\n{out}"
         );
         assert_eq!(render_chain_list(&[]), "no handoff chains recorded\n");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A summary is the chain on disk minus its notes and goal history — the
+    /// drift check selects on summaries and must see the same chains, links,
+    /// timestamps and goals the full read would give it.
+    #[test]
+    fn summaries_match_full_chains_without_notes() {
+        let (root, pdir, cdir) = fresh_dirs("summary");
+        register_simple(&pdir, &cdir, "s1", "long note one", 1000).unwrap();
+        let taken = take_pending_in(&pdir, "s1", 1001).unwrap();
+        record_link_in(&cdir, &taken, "s2", 1002).unwrap();
+        register_simple(&pdir, &cdir, "s2", "long note two", 2000).unwrap();
+        let taken = take_pending_in(&pdir, "s2", 2001).unwrap();
+        record_link_in(&cdir, &taken, "s3", 2002).unwrap();
+
+        let summaries = list_chain_summaries_in(&cdir);
+        assert_eq!(summaries.len(), 1);
+        let summary = &summaries[0];
+        let mut full = read_chain_in(&cdir, &summary.chain_id).expect("full chain");
+        assert!(full.links.iter().any(|l| !l.note.is_empty()));
+        assert!(summary.links.iter().all(|l| l.note.is_empty()));
+        for l in &mut full.links {
+            l.note.clear();
+        }
+        full.goal_history.clear();
+        assert_eq!(*summary, full);
+
+        assert!(read_chain_in(&cdir, "../chain").is_none());
+        assert!(read_chain_in(&cdir, "").is_none());
+        assert!(read_chain_in(&cdir, "no-such-chain").is_none());
         let _ = fs::remove_dir_all(&root);
     }
 
