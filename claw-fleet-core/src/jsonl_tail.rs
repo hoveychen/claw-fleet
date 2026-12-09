@@ -26,6 +26,19 @@ pub fn read_tail_lines_as_json(path: &Path, n: usize) -> std::io::Result<Vec<Val
 /// parsing dominates the cost when the caller wants a few small records out of
 /// a tail of large ones. Also returns how many non-empty lines the tail held
 /// before filtering, so a caller can tell a short file from a full window.
+///
+/// Lines are walked newest first and each one is filtered and parsed the
+/// moment it is complete, so no byte buffer of the window is ever held: peak
+/// memory is the values kept plus about twice the longest line (its pieces and
+/// their join). The previous version kept every 64 KB chunk *and* their
+/// concatenation (and possibly a lossy-UTF-8 copy) alive together — a Codex
+/// rollout of 235 lines in 134 MB, whose 400-line window is the whole file,
+/// cost ~2-3x the file size per read, which made this reader 256 MB of the
+/// desktop's 307 MB cold-scan peak (2026-12 memory diagnosis). With a `keep`
+/// that rejects the large lines, those lines are now dropped as soon as read.
+///
+/// The window counts non-empty lines, as documented; the old version counted
+/// blank lines too and so could return fewer than `n` from a longer file.
 pub fn read_tail_lines_filtered(
     path: &Path,
     n: usize,
@@ -34,66 +47,24 @@ pub fn read_tail_lines_filtered(
     if n == 0 {
         return Ok((Vec::new(), 0));
     }
-    let mut file = File::open(path)?;
-    let file_size = file.metadata()?.len();
-    if file_size == 0 {
-        return Ok((Vec::new(), 0));
-    }
-
-    // Read backward until we have collected at least n+1 newlines (so we can
-    // safely discard the partial leading line) or until we reach BOF.
-    //
-    // Chunks are kept apart and joined once at the end, and each chunk's
-    // newlines are counted once, when it is read. Both used to happen per
-    // iteration against the whole accumulated buffer — `chunk.extend(&buf)`
-    // copied everything read so far, and the newline count re-scanned it — so
-    // a wide tail cost O(bytes²). Measured on this machine before the change:
-    // an 11 MB / 4513-line transcript took 3ms at n=150, 54ms at n=1150 and
-    // 422ms at n=4513, and reading a 67 MB transcript whole took **24.2s**.
-    let mut chunks: Vec<Vec<u8>> = Vec::new();
-    let mut newline_count = 0usize;
-    let mut pos = file_size;
-    let target_newlines = n + 1;
-
-    while pos > 0 {
-        let read_len = std::cmp::min(CHUNK_SIZE as u64, pos);
-        pos -= read_len;
-        file.seek(SeekFrom::Start(pos))?;
-        let mut chunk = vec![0u8; read_len as usize];
-        file.read_exact(&mut chunk)?;
-        newline_count += chunk.iter().filter(|&&b| b == b'\n').count();
-        chunks.push(chunk);
-        if newline_count >= target_newlines {
-            break;
+    let mut seen = 0usize;
+    // Newest first while walking; reversed into file order at the end.
+    let mut values: Vec<Value> = Vec::new();
+    walk_lines_rev(path, |bytes| {
+        let line = String::from_utf8_lossy(bytes);
+        if line.trim().is_empty() {
+            return false;
         }
-    }
-
-    // `chunks` holds them newest-first (we walked backward); stitch in file
-    // order, sized exactly so the join is one allocation and one pass.
-    let total: usize = chunks.iter().map(Vec::len).sum();
-    let mut buf: Vec<u8> = Vec::with_capacity(total);
-    for chunk in chunks.iter().rev() {
-        buf.extend_from_slice(chunk);
-    }
-
-    // `from_utf8_lossy` turns any mid-codepoint head bytes into U+FFFD; the
-    // partial leading line is discarded below regardless.
-    let s = String::from_utf8_lossy(&buf);
-    let mut lines: Vec<&str> = s.lines().collect();
-    if lines.len() > n {
-        let drop = lines.len() - n;
-        lines.drain(..drop);
-    }
-    lines.retain(|l| !l.trim().is_empty());
-    let seen = lines.len();
-    Ok((
-        lines
-            .into_iter()
-            .filter(|l| keep(l))
-            .filter_map(|l| serde_json::from_str(l).ok())
-            .collect(),
-        seen,
-    ))
+        seen += 1;
+        if keep(&line) {
+            if let Ok(v) = serde_json::from_str(&line) {
+                values.push(v);
+            }
+        }
+        seen == n
+    })?;
+    values.reverse();
+    Ok((values, seen))
 }
 
 /// Walk the last `max_lines` non-empty lines of `path` newest first, handing
@@ -110,63 +81,76 @@ pub fn find_map_tail_line<R>(
     max_lines: usize,
     mut f: impl FnMut(&str) -> Option<R>,
 ) -> std::io::Result<Option<R>> {
-    let mut file = File::open(path)?;
-    let mut pos = file.metadata()?.len();
     let mut seen = 0usize;
-    // `None` = keep walking, `Some(answer)` = stop (the answer may be `None`
-    // when the window ran out).
-    let mut visit = |bytes: &[u8]| -> Option<Option<R>> {
+    let mut answer: Option<R> = None;
+    walk_lines_rev(path, |bytes| {
         let line = String::from_utf8_lossy(bytes);
         if line.trim().is_empty() {
-            return None;
+            return false;
         }
         if seen == max_lines {
-            return Some(None);
+            return true;
         }
         seen += 1;
-        f(&line).map(Some)
+        answer = f(&line);
+        answer.is_some()
+    })?;
+    Ok(answer)
+}
+
+/// Hand every line of `path` (blank ones included, without the `\n`) to
+/// `visit`, newest first, until it returns `true` or the file runs out.
+///
+/// One chunk buffer is reused for the whole walk. A line inside the current
+/// chunk is handed over as a slice of it; a line that spans chunks is read
+/// again, whole, from its now-known byte range into one reused buffer. So the
+/// walk holds at most the longest line plus a chunk — never the pieces of a
+/// line *and* their join, which on a rollout with 8 MB lines kept ~44 MB
+/// resident against ~10 MB this way (measured, 2026-12-09). Spanning lines are
+/// read twice, from the page cache.
+fn walk_lines_rev(path: &Path, mut visit: impl FnMut(&[u8]) -> bool) -> std::io::Result<()> {
+    let mut file = File::open(path)?;
+    let mut pos = file.metadata()?.len();
+    let mut chunk = vec![0u8; CHUNK_SIZE.min(pos as usize)];
+    let mut long: Vec<u8> = Vec::new();
+    // Exclusive end of the line still open towards the start of the file.
+    let mut line_end = pos;
+    // Visit the line `[start, end)`, the current chunk covering `[pos, pos + len)`.
+    let mut emit = |file: &mut File,
+                    chunk: &[u8],
+                    pos: u64,
+                    start: u64,
+                    end: u64|
+     -> std::io::Result<bool> {
+        if end <= pos + chunk.len() as u64 {
+            return Ok(visit(&chunk[(start - pos) as usize..(end - pos) as usize]));
+        }
+        long.clear();
+        long.resize((end - start) as usize, 0);
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut long)?;
+        Ok(visit(&long))
     };
-    // Pieces of the line that runs into chunks not read yet, in read order
-    // (later in the file first). Kept apart so one huge line costs one join,
-    // not a copy per chunk.
-    let mut open_line: Vec<Vec<u8>> = Vec::new();
     while pos > 0 {
-        let read_len = std::cmp::min(CHUNK_SIZE as u64, pos);
-        pos -= read_len;
+        let read_len = std::cmp::min(CHUNK_SIZE as u64, pos) as usize;
+        pos -= read_len as u64;
         file.seek(SeekFrom::Start(pos))?;
-        let mut chunk = vec![0u8; read_len as usize];
-        file.read_exact(&mut chunk)?;
-        let (Some(first_nl), Some(last_nl)) = (
-            chunk.iter().position(|&b| b == b'\n'),
-            chunk.iter().rposition(|&b| b == b'\n'),
-        ) else {
-            open_line.push(chunk);
-            continue;
-        };
-        // The open line starts right after this chunk's last newline.
-        let mut line = chunk[last_nl + 1..].to_vec();
-        for piece in open_line.drain(..).rev() {
-            line.extend_from_slice(&piece);
-        }
-        if let Some(answer) = visit(&line) {
-            return Ok(answer);
-        }
-        if last_nl > first_nl {
-            for seg in chunk[first_nl + 1..last_nl].split(|&b| b == b'\n').rev() {
-                if let Some(answer) = visit(seg) {
-                    return Ok(answer);
-                }
+        file.read_exact(&mut chunk[..read_len])?;
+        let mut upto = read_len;
+        while let Some(nl) = chunk[..upto].iter().rposition(|&b| b == b'\n') {
+            let nl_at = pos + nl as u64;
+            if emit(&mut file, &chunk[..read_len], pos, nl_at + 1, line_end)? {
+                return Ok(());
             }
+            line_end = nl_at;
+            upto = nl;
         }
-        chunk.truncate(first_nl);
-        open_line.push(chunk);
+        if pos == 0 {
+            // At the start of the file the open line is complete: it is the first.
+            emit(&mut file, &chunk[..read_len], 0, 0, line_end)?;
+        }
     }
-    // At the start of the file the open line is complete: it is the first.
-    let mut line = Vec::new();
-    for piece in open_line.drain(..).rev() {
-        line.extend_from_slice(&piece);
-    }
-    Ok(visit(&line).flatten())
+    Ok(())
 }
 
 /// Parse a *forward* incremental tail buffer read from a saved byte offset to
@@ -331,6 +315,35 @@ mod tests {
         assert_eq!(out[0]["i"], 1);
         assert_eq!(out[1]["i"], 3);
         assert_eq!(out[2]["i"], 5);
+        std::fs::remove_file(p).ok();
+    }
+
+    #[test]
+    fn window_counts_non_empty_lines_only() {
+        let p = write_tmp("blank_window", b"{\"i\":1}\n{\"i\":2}\n\n  \n{\"i\":3}\n\n");
+        let out = read_tail_lines_as_json(&p, 2).unwrap();
+        assert_eq!(out, vec![json!({"i":2}), json!({"i":3})]);
+        std::fs::remove_file(p).ok();
+    }
+
+    #[test]
+    fn filtered_counts_lines_before_the_filter_across_chunks() {
+        // Big unkept lines spanning chunks around small kept ones: only the
+        // kept ones come back, in file order, and `seen` counts all of them.
+        let big = format!("{{\"big\":\"{}\"}}", "b".repeat(CHUNK_SIZE * 2 + 5));
+        let mut content = String::new();
+        for i in 0..6 {
+            content.push_str(&big);
+            content.push('\n');
+            content.push_str(&format!("{{\"keep\":{i}}}\n"));
+        }
+        let p = write_tmp("filtered", content.as_bytes());
+        let (out, seen) = read_tail_lines_filtered(&p, 5, |l| l.contains("keep")).unwrap();
+        assert_eq!(seen, 5);
+        assert_eq!(out, vec![json!({"keep":3}), json!({"keep":4}), json!({"keep":5})]);
+        let (all, seen) = read_tail_lines_filtered(&p, 100, |l| l.contains("keep")).unwrap();
+        assert_eq!((all.len(), seen), (6, 12));
+        assert_eq!(all[0], json!({"keep":0}));
         std::fs::remove_file(p).ok();
     }
 
