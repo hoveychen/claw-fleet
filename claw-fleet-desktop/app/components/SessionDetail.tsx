@@ -36,7 +36,7 @@ import {
 import { nestedScrollerWillConsume } from "../nestedScroll";
 import { repoRootPath } from "../../../shared-ts/repoPath";
 import { currentViewMetrics, formatSnapshot, takeScrollSnapshot } from "../scrollSnapshot";
-import { AgentNavProvider } from "./AgentNavContext";
+import { AgentNavProvider, type AgentNav } from "./AgentNavContext";
 import { HandoffChainRow } from "./HandoffChainRow";
 import { TaskProfileBar } from "./TaskProfileBar";
 import { PlanProgressRow } from "./PlanProgressRow";
@@ -89,6 +89,7 @@ import {
   type AuxFacetItem,
 } from "../detailAux";
 import { useSessionAux } from "../useSessionAux";
+import { useStableCallback } from "../useStableCallback";
 import { rememberDoc, useDocHistory } from "../hooks/useDocHistory";
 import { useSessionExplains } from "../hooks/useSessionExplains";
 import {
@@ -168,6 +169,53 @@ function optimisticToMessage(o: OptimisticSend): RawMessage {
     timestamp: new Date().toISOString(),
     message: { role: "user", content: [{ type: "text", text: o.text }] },
     ...(o.injected ? { fleetPending: true } : {}),
+  };
+}
+
+// The context objects below are memoised in SessionDetail and handed to memo'd
+// rows, so they outlive the render that built them. Their closures are made
+// here, at module level, so each holds only its arguments — a closure written
+// inline in the component would pin that render's whole scope (messages and
+// all) and chain it to older ones. See useStableCallback.ts.
+
+/** Open a subagent's session — a workflow fan-out agent from the DAG, or a
+ *  Task subagent from its tool card. Claude's scan registers both as
+ *  `agent-<agentId>` (the jsonl file's stem, see session.rs); dsh delegates by
+ *  spawning a real session, so there the agent id IS the session id. Try the
+ *  prefixed form first so a Claude id can never be shadowed by a bare match. */
+function findAgentSession(sessions: SessionInfo[], agentId: string): SessionInfo | undefined {
+  return (
+    sessions.find((s) => s.id === `agent-${agentId}`) ??
+    sessions.find((s) => s.id === agentId && s.isSubagent)
+  );
+}
+
+function makeAgentNav(sessions: SessionInfo[], open: (agentId: string) => void): AgentNav {
+  return {
+    open,
+    has: (agentId) => findAgentSession(sessions, agentId) !== undefined,
+  };
+}
+
+function makeWikiLinks(
+  slugs: Map<string, string>,
+  loaded: boolean,
+  inFlight: boolean,
+  openAuxDoc: (kind: AuxDocKind, ref: string) => void,
+): WikiLinkContext {
+  return {
+    hasSlug: (slug) => {
+      if (slugs.has(slug)) return true;
+      // Not known yet (first read, or the re-read a miss asked for): `null`
+      // keeps the ref live instead of graying it out ahead of the answer.
+      if (!loaded || inFlight) return null;
+      // Off the render path: the re-read flips `inFlight` synchronously, and
+      // hasSlug runs while the markdown renderer is rendering.
+      queueMicrotask(() => refetchWikiDocsForMissingSlug(slug));
+      return false;
+    },
+    // Beside the prose, same as a clicked path.
+    openSlug: (slug) => openAuxDoc("wiki", slugs.get(slug) ?? slug),
   };
 }
 
@@ -436,7 +484,11 @@ export function SessionDetail({
     };
   }, [isStandalone, localSession?.jsonlPath, paused, reloadKey]);
 
-  const standaloneLoadEarlier = useCallback(async () => {
+  // Callbacks below that close over render state go through useStableCallback,
+  // not useCallback(fn, deps): a memoised closure pins its whole render scope,
+  // and two with different deps chain dead renders (and their `messages`)
+  // together without bound. See useStableCallback.ts.
+  const standaloneLoadEarlier = useStableCallback(async () => {
     if (!isStandalone || !localSession || localFullyLoaded) return;
     const nextTail = localTail + LOAD_EARLIER_STEP;
     setLocalLoading(true);
@@ -453,7 +505,7 @@ export function SessionDetail({
       setLocalLoading(false);
       setLocalLoadingEarlier(false);
     }
-  }, [isStandalone, localSession?.jsonlPath, localTail, localFullyLoaded]);
+  });
 
   // Resolved values — flip between local mirror and global store based on mode.
   const session = isStandalone ? localSession : global.session;
@@ -461,28 +513,25 @@ export function SessionDetail({
   const isLoading = isStandalone ? localLoading : global.isLoading;
   const loadStalled = isStandalone ? localStalled : global.loadStalled;
   const loadError = isStandalone ? localError : global.loadError;
-  const retryLoad = useCallback(() => {
+  const retryLoad = useStableCallback(() => {
     if (isStandalone) setReloadKey((k) => k + 1);
     else void global.retryLoad();
-  }, [isStandalone, global.retryLoad]);
+  });
   const fullyLoaded = isStandalone ? localFullyLoaded : global.fullyLoaded;
   const searchQuery = isStandalone ? standaloneSearchQuery : global.searchQuery;
   const close = global.close;
-  const open = useCallback(
-    (s: SessionInfo) => {
-      if (isStandalone) {
-        setLocalSession(s);
-        setLocalMessages([]);
-        prevLastIdRef.current = null;
-        tailOffsetRef.current = null;
-        setLocalTail(INITIAL_TAIL);
-        setLocalFullyLoaded(false);
-      } else {
-        global.open(s);
-      }
-    },
-    [isStandalone, global.open],
-  );
+  const open = useStableCallback((s: SessionInfo) => {
+    if (isStandalone) {
+      setLocalSession(s);
+      setLocalMessages([]);
+      prevLastIdRef.current = null;
+      tailOffsetRef.current = null;
+      setLocalTail(INITIAL_TAIL);
+      setLocalFullyLoaded(false);
+    } else {
+      global.open(s);
+    }
+  });
   const loadEarlier = isStandalone ? standaloneLoadEarlier : global.loadEarlier;
   const isLoadingEarlier = isStandalone
     ? localLoadingEarlier
@@ -586,12 +635,16 @@ export function SessionDetail({
   );
   // The leg this session handed off to, offered at the transcript's idle tail.
   const successor = useSuccessorLeg(liveSession);
+  const openSuccessor = useStableCallback(() => {
+    if (successor) onOpenSession?.(successor.sessionId);
+  });
+  const hasOpenSession = !!onOpenSession;
   const successorOffer = useMemo(
     () =>
-      successor && onOpenSession
-        ? { hop: successor.hop, title: successor.title, onOpen: () => onOpenSession(successor.sessionId) }
+      successor && hasOpenSession
+        ? { hop: successor.hop, title: successor.title, onOpen: openSuccessor }
         : null,
-    [successor, onOpenSession],
+    [successor, hasOpenSession, openSuccessor],
   );
   // Earlier relay legs the reader chose to prepend. Display-only: everything
   // above that acts on this session keeps reading `displayedMessages`.
@@ -886,33 +939,18 @@ export function SessionDetail({
     };
   }, [standaloneJsonlPath, liveActive, paused]);
 
-  // Open a subagent's session — a workflow fan-out agent from the DAG, or a
-  // Task subagent from its tool card. Claude's scan registers both as
-  // `agent-<agentId>` (the jsonl file's stem, see session.rs); dsh delegates by
-  // spawning a real session, so there the agent id IS the session id. Try the
-  // prefixed form first so a Claude id can never be shadowed by a bare match.
-  // No-op if a scan hasn't surfaced it yet.
-  const findAgentSession = useCallback(
-    (agentId: string) =>
-      sessions.find((s) => s.id === `agent-${agentId}`) ??
-      sessions.find((s) => s.id === agentId && s.isSubagent),
-    [sessions],
-  );
+  // Open a subagent's session (see findAgentSession). No-op if a scan hasn't
+  // surfaced it yet.
+  const openAgentSession = useStableCallback((agentId: string) => {
+    const target = findAgentSession(sessions, agentId);
+    if (target) open(target);
+  });
 
-  const openAgentSession = useCallback(
-    (agentId: string) => {
-      const target = findAgentSession(agentId);
-      if (target) open(target);
-    },
-    [findAgentSession, open],
-  );
-
+  // Rebuilt when `sessions` moves so memo'd rows re-ask `has`; the closures are
+  // made by a module-level factory so they hold `sessions`, not this render.
   const agentNav = useMemo(
-    () => ({
-      open: openAgentSession,
-      has: (agentId: string) => findAgentSession(agentId) !== undefined,
-    }),
-    [openAgentSession, findAgentSession],
+    () => makeAgentNav(sessions, openAgentSession),
+    [sessions, openAgentSession],
   );
 
   useEffect(() => {
@@ -992,15 +1030,13 @@ export function SessionDetail({
    *  the thing the transcript named opens beside the sentence that named it,
    *  instead of taking over the window (the Repo / Wiki pages) or landing in
    *  the window's tab strip, where reading it costs sight of the conversation. */
-  const openAuxDoc = useCallback(
-    (kind: AuxDocKind, ref: string, label?: string) => {
-      setAux((st) => openDoc(st, kind, ref, label));
-      // The rail keeps 8 and clears on a session switch; the reading list
-      // keeps every ref so the facet panel can offer this one back later.
-      if (sessionId) rememberDoc(sessionId, kind, ref, label || auxDocLabel(kind, ref));
-    },
-    [sessionId],
-  );
+  const openAuxDoc = useStableCallback((kind: AuxDocKind, ref: string, label?: string) => {
+    setAux((st) => openDoc(st, kind, ref, label));
+    // The rail keeps 8 and clears on a session switch; the reading list
+    // keeps every ref so the facet panel can offer this one back later.
+    if (sessionId) rememberDoc(sessionId, kind, ref, label || auxDocLabel(kind, ref));
+  });
+  const openFileInAux = useStableCallback((absPath: string) => openAuxDoc("file", absPath));
 
   /** What a transcript's ingest card (Artifacts / Wiki) does when clicked: open
    *  the thing in the rail, or—when it is already open there—hand it to its
@@ -1014,11 +1050,8 @@ export function SessionDetail({
   // MessageRow is memo'd — a fresh object each render would re-render every row.
   const pathLinks = useMemo<PathLinkContext | undefined>(() => {
     if (!workspacePath) return undefined;
-    return {
-      workspaceRoot: workspacePath,
-      openInFiles: (absPath) => openAuxDoc("file", absPath),
-    };
-  }, [workspacePath, openAuxDoc]);
+    return { workspaceRoot: workspacePath, openInFiles: openFileInAux };
+  }, [workspacePath, openFileInAux]);
 
   // What a failed-turn card needs to act: the same live-refreshed session the
   // rest of this pane reads, narrowed to the four fields the card uses.
@@ -1048,23 +1081,10 @@ export function SessionDetail({
   // published a minute ago is missing from it and its ref would gray out too —
   // a miss buys one re-read (once per slug) before we believe it.
   const { docs: wikiDocs, loaded: wikiLoaded, inFlight: wikiInFlight } = useWikiDocs();
-  const wikiLinks = useMemo<WikiLinkContext>(() => {
-    const slugs = wikiSlugIndex(wikiDocs);
-    return {
-      hasSlug: (slug) => {
-        if (slugs.has(slug)) return true;
-        // Not known yet (first read, or the re-read a miss asked for): `null`
-        // keeps the ref live instead of graying it out ahead of the answer.
-        if (!wikiLoaded || wikiInFlight) return null;
-        // Off the render path: the re-read flips `inFlight` synchronously, and
-        // hasSlug runs while the markdown renderer is rendering.
-        queueMicrotask(() => refetchWikiDocsForMissingSlug(slug));
-        return false;
-      },
-      // Beside the prose, same as a clicked path.
-      openSlug: (slug) => openAuxDoc("wiki", slugs.get(slug) ?? slug),
-    };
-  }, [wikiDocs, wikiLoaded, wikiInFlight, openAuxDoc]);
+  const wikiLinks = useMemo<WikiLinkContext>(
+    () => makeWikiLinks(wikiSlugIndex(wikiDocs), wikiLoaded, wikiInFlight, openAuxDoc),
+    [wikiDocs, wikiLoaded, wikiInFlight, openAuxDoc],
+  );
 
   const taskPlansKey = workspacePath && sessionId ? `${workspacePath}\0${sessionId}` : null;
   // The live plan summary rides every scan; when it moves (a step added or
@@ -1183,11 +1203,10 @@ export function SessionDetail({
   const closeAuxPanel = useCallback(() => {
     setAux((st) => closeAux(st));
   }, []);
-  const openWebInAux = useCallback(
+  const openWebInAux = useStableCallback(
     (url: string) => {
       openAuxDoc("web", url);
     },
-    [openAuxDoc],
   );
   const dropDoc = useCallback((id: string) => {
     setAux((st) => closeDoc(st, id));
@@ -1208,17 +1227,16 @@ export function SessionDetail({
   /** ✕ on a side-question card hides the whole chain it renders, not one turn
    *  of it — a card that dropped a turn and kept the rest would be a card the
    *  reader cannot get rid of. */
-  const dropExplain = useCallback(
+  const dropExplain = useStableCallback(
     (ids: string[]) => {
       for (const id of ids) dismissExplain(id);
       setAux((st) => (ids.some((id) => st.expanded === explainCardId(id)) ? { ...st, expanded: null } : st));
     },
-    [dismissExplain],
   );
   /** A library row for a side question: un-hide it if the rail had dropped it,
    *  then expand it there. Same destination either way — the panel's job is to
    *  hand things back to the rail, not to become a second reader. */
-  const reopenExplain = useCallback(
+  const reopenExplain = useStableCallback(
     (id: string) => {
       // A library row is one record, but the rail's card is its whole chain:
       // restore every turn of it, and expand the card by its root id.
@@ -1230,16 +1248,14 @@ export function SessionDetail({
       setAux((st) => ({ ...st, expanded: explainCardId(root) }));
       setRailOverride((v) => (v === false ? null : v));
     },
-    [allExplains, restoreExplain],
   );
   /** A library row for a doc: the same call the transcript link makes, so a
    *  doc recovered from the list is indistinguishable from one just opened. */
-  const reopenDoc = useCallback(
+  const reopenDoc = useStableCallback(
     (kind: AuxDocKind, ref: string, label: string) => {
       openAuxDoc(kind, ref, label);
       setRailOverride((v) => (v === false ? null : v));
     },
-    [openAuxDoc],
   );
   /** A library row for a subagent, live or long finished. Expanding pins it,
    *  which is what puts a retired agent back on the rail (see `railAgents`). */
@@ -1258,7 +1274,7 @@ export function SessionDetail({
   }, []);
   /** Submit a question about a selected passage: fork the session and put the
    *  answer's card in the rail, expanded, with the rail shown if it was hidden. */
-  const askExplain = useCallback(
+  const askExplain = useStableCallback(
     async (sel: AssistantSelection, preset: ExplainPreset, question?: string) => {
       const sid = liveSession?.id;
       const path = liveSession?.jsonlPath;
@@ -1281,11 +1297,10 @@ export function SessionDetail({
         setExplainBusy(false);
       }
     },
-    [liveSession?.id, liveSession?.jsonlPath, workspacePath, askExplainRecord],
   );
   /** Continue a settled side question: the same passage, the prior Q/A folded
    *  into a fresh fork of the session (the fork itself is never resumed). */
-  const followUpExplain = useCallback(
+  const followUpExplain = useStableCallback(
     async (prev: ExplainRecord, question: string) => {
       const sid = liveSession?.id;
       const path = liveSession?.jsonlPath;
@@ -1309,7 +1324,6 @@ export function SessionDetail({
         setExplainBusy(false);
       }
     },
-    [liveSession?.id, liveSession?.jsonlPath, workspacePath, askExplainRecord],
   );
 
   // `isFollowing` drives the footer, but the pin below runs from a
@@ -1744,7 +1758,7 @@ export function SessionDetail({
   }, [docExpanded, railYield, paneW, docCardW]);
   const railFolded = railOpen && railYield === "folded";
   const railShown = railOpen && !railFolded;
-  const toggleRail = useCallback(() => {
+  const toggleRail = useStableCallback(() => {
     if (railFolded) {
       setRailYield("declined");
       return;
@@ -1753,7 +1767,7 @@ export function SessionDetail({
     // folding the rail again right then would make the switch look dead.
     if (!railOpen && aux.expanded != null) setRailYield("declined");
     setRailOverride((prev) => !(prev ?? railHasContent));
-  }, [railHasContent, railFolded, railOpen, aux.expanded]);
+  });
   /* Can the drawer be seated *beside* the rail at this width? The design has it
      stop at the rail's left edge, so the card you clicked to open it stays
      readable — but that only works while the row is wide enough to hold both.
