@@ -439,19 +439,34 @@ pub fn enrich_sessions(sessions: &mut [crate::session::SessionInfo]) {
 /// The definitive signal is `proc_alive`: for a Fleet-spawned session it is true
 /// exactly while a `claude` process carries this session id in its argv (see
 /// [`crate::session::SessionInfo::proc_alive`]). `false` means "turn ended,
-/// process gone" — resumable. We additionally skip `RateLimited` (auto-resume
-/// owns those; a resume would just bounce off the limit). A parked decision
-/// card is handled by the caller, [`drain_if_idle`].
+/// process gone" — resumable. A rate-limited or server-errored session is
+/// skipped while its limit window is open or a retry has claimed it. A parked
+/// decision card is handled by the caller, [`drain_if_idle`].
 fn is_drainable(session: &crate::session::SessionInfo) -> bool {
     if session.proc_alive {
         return false;
     }
-    // Auto-resume owns both RateLimited and ServerErrored recovery; draining a
-    // pending message would race the retry path, so skip both.
-    !matches!(
-        session.status,
-        crate::session::SessionStatus::RateLimited | crate::session::SessionStatus::ServerErrored
-    )
+    use crate::session::SessionStatus;
+    if !matches!(session.status, SessionStatus::RateLimited | SessionStatus::ServerErrored) {
+        return true;
+    }
+    // A resume while the rate-limit window is still open would only bounce off
+    // the limit again.
+    if session.status == SessionStatus::RateLimited
+        && session
+            .rate_limit
+            .as_ref()
+            .is_some_and(|rl| chrono::Utc::now() < rl.resets_at)
+    {
+        return false;
+    }
+    // Stand aside only while something has actually claimed the session — the
+    // auto-resume / server-error retry registers a drive intent while it means
+    // to act, and folds the queue into its resume when it does. Once it will
+    // not (switched off, backed off after repeated failures, retry budget
+    // spent), nothing else ever moves the session out of this status, so
+    // waiting for it meant the queue was never delivered.
+    crate::session_driver::reservation(&session.id).is_none()
 }
 
 /// If `session` has queued follow-ups and its turn is over, combine them into one
@@ -608,6 +623,74 @@ where
     // lost the text (see doc). Leaving the file behind would only be dead
     // weight the next enqueue has to step around.
     release_claim(&session.id);
+}
+
+/// Queued follow-ups taken by a resume that is about to start for some other
+/// reason — the boss's own "continue", a rate-limit auto-resume, a server-error
+/// retry, a watch firing, a card answer. See [`fold_into_resume`].
+pub struct Folded {
+    session_id: String,
+    claimed: PendingQueue,
+}
+
+impl Folded {
+    /// The spawn started: the messages are part of its prompt now.
+    pub fn commit(self) {
+        crate::log_debug(&format!(
+            "pending_message: folded {} queued msg(s) into a resume of {}",
+            self.claimed.messages.len(),
+            self.session_id
+        ));
+        release_claim(&self.session_id);
+    }
+
+    /// The spawn never started: put the messages back at the head of the queue
+    /// so the next resume (or the idle drain) carries them.
+    pub fn restore(self) {
+        if let Err(e) = requeue_at_head(&self.session_id, &self.claimed) {
+            crate::log_debug(&format!(
+                "pending_message: could not restore {} folded msg(s) for {}: {e} (queued text lost)",
+                self.claimed.messages.len(),
+                self.session_id
+            ));
+        }
+        release_claim(&self.session_id);
+    }
+}
+
+/// Take `session_id`'s queued follow-ups into a resume that is about to start,
+/// returning the combined prompt and the claim to settle once the spawn result
+/// is known.
+///
+/// Without this, every resume other than the idle drain left the queue behind:
+/// the drain stands aside while a session is rate-limited or server-errored, the
+/// auto-resume that owns that state sends a bare `continue`, and a boss typing
+/// "继续" on the rate-limit card sent just that word — so a message another
+/// session had sent sat queued until some later turn happened to end idle, and
+/// forever when none did (ink-wuxia-demo 31250059, 2026-12-10).
+///
+/// The caller's own prompt comes first (it is what the resume is for); the
+/// queued messages follow in the order they were sent. An empty base prompt —
+/// "source default", i.e. `continue` — is replaced by the messages outright.
+pub fn fold_into_resume(session_id: &str, base_prompt: &str) -> Option<(String, Folded)> {
+    let q = claim_queue(session_id)?;
+    if q.messages.is_empty() {
+        release_claim(session_id);
+        return None;
+    }
+    let queued = q.messages.join("\n\n");
+    let prompt = if base_prompt.trim().is_empty() {
+        queued
+    } else {
+        format!("{base_prompt}\n\n{queued}")
+    };
+    Some((
+        prompt,
+        Folded {
+            session_id: session_id.to_string(),
+            claimed: q,
+        },
+    ))
 }
 
 /// Whether a resume error means "not now" rather than "cannot": the drive lease
@@ -795,13 +878,113 @@ mod tests {
             )
             .unwrap();
             let log = std::cell::RefCell::new(Vec::new());
-            let s = base_session("sess-rl", SessionStatus::RateLimited, false);
+            let mut s = base_session("sess-rl", SessionStatus::RateLimited, false);
+            s.rate_limit = Some(rate_limit_resetting_in(chrono::Duration::hours(3)));
             drain_if_idle(&s, recording_spawn(&log));
             assert!(
                 log.borrow().is_empty(),
-                "rate-limited => auto_resume owns it"
+                "rate-limit window still open => a resume would bounce"
             );
             assert!(get("sess-rl").is_some(), "queue must survive rate-limit");
+        });
+    }
+
+    fn rate_limit_resetting_in(d: chrono::Duration) -> crate::session::RateLimitState {
+        let now = chrono::Utc::now();
+        crate::session::RateLimitState {
+            resets_at: now + d,
+            limit_type: crate::rate_limit_parser::RateLimitType::SessionLimit,
+            parsed: true,
+            error_timestamp: now,
+        }
+    }
+
+    fn queue_one(id: &str, msg: &str) {
+        write_queue(
+            &queue_path(id).unwrap(),
+            &PendingQueue {
+                session_id: id.into(),
+                workspace_path: "/ws".into(),
+                messages: vec![msg.into()],
+            },
+        )
+        .unwrap();
+    }
+
+    fn hold_retry_intent(id: &str) -> String {
+        crate::session_driver::register_pending(
+            id,
+            crate::session_driver::Driver::continue_("server_error_retry"),
+            crate::session_driver::PendingSpec {
+                reason: "test".into(),
+                not_before_ms: None,
+                ttl_ms: 3_600_000,
+                yield_to_turn: false,
+            },
+        )
+        .expect("intent registered")
+    }
+
+    /// The stuck case from the field: the limit has reset but nothing is going
+    /// to auto-resume the session (switched off / backed off), so the status
+    /// stays RateLimited for good. The queue must not wait on it forever.
+    #[test]
+    fn drains_after_reset_when_no_auto_resume_claims_the_session() {
+        with_temp_home(|| {
+            queue_one("sess-rl-done", "hi");
+            let log = std::cell::RefCell::new(Vec::new());
+            let mut s = base_session("sess-rl-done", SessionStatus::RateLimited, false);
+            s.rate_limit = Some(rate_limit_resetting_in(chrono::Duration::minutes(-5)));
+            drain_if_idle(&s, recording_spawn(&log));
+            assert_eq!(log.borrow().len(), 1, "unclaimed, reset limit => deliver");
+            assert!(get("sess-rl-done").is_none());
+        });
+    }
+
+    #[test]
+    fn server_errored_waits_only_while_a_retry_holds_the_session() {
+        with_temp_home(|| {
+            queue_one("sess-se", "hi");
+            let token = hold_retry_intent("sess-se");
+            let log = std::cell::RefCell::new(Vec::new());
+            let s = base_session("sess-se", SessionStatus::ServerErrored, false);
+            drain_if_idle(&s, recording_spawn(&log));
+            assert!(log.borrow().is_empty(), "a retry intent owns the session");
+            assert!(get("sess-se").is_some());
+
+            // Retry budget spent: the scheduler withdraws its intent.
+            crate::session_driver::withdraw_pending("sess-se", &token);
+            drain_if_idle(&s, recording_spawn(&log));
+            assert_eq!(log.borrow().len(), 1, "no retry coming => deliver");
+            assert!(get("sess-se").is_none());
+        });
+    }
+
+    #[test]
+    fn fold_appends_queue_after_base_prompt_and_commit_clears_it() {
+        with_temp_home(|| {
+            queue_one("sess-fold", "agent says hi");
+            append_to_queue("sess-fold", "/ws", "and more").unwrap();
+            let (prompt, f) = fold_into_resume("sess-fold", "继续").expect("queue folded");
+            assert_eq!(prompt, "继续\n\nagent says hi\n\nand more");
+            f.commit();
+            assert!(get("sess-fold").is_none());
+            assert!(!claim_path("sess-fold").unwrap().exists());
+            assert!(fold_into_resume("sess-fold", "x").is_none(), "nothing left");
+        });
+    }
+
+    #[test]
+    fn fold_with_empty_base_uses_queue_alone_and_restore_keeps_order() {
+        with_temp_home(|| {
+            queue_one("sess-fold2", "first");
+            let (prompt, f) = fold_into_resume("sess-fold2", "  ").unwrap();
+            assert_eq!(prompt, "first");
+            // A message arriving while the claim is out lands behind it.
+            append_to_queue("sess-fold2", "/ws", "second").unwrap();
+            f.restore();
+            assert_eq!(get("sess-fold2").unwrap().messages, vec!["first", "second"]);
+            assert!(!claim_path("sess-fold2").unwrap().exists());
         });
     }
 

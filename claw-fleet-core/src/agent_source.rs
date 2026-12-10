@@ -747,13 +747,36 @@ pub fn resume_session_with_pending(
         }
         Err(refusal) => return Err(format!("drive lease: {refusal}")),
     };
-    source.resume(
+    // Whatever brings the session back delivers what was queued for it, so a
+    // message sent while the session sat rate-limited or errored rides the
+    // first resume instead of waiting for a turn to end idle. Taken only once
+    // the lease is ours, and put back if the spawn never starts.
+    let folded = crate::pending_message::fold_into_resume(&spec.session_id, &spec.prompt);
+    let folded_spec;
+    let spec = match &folded {
+        Some((prompt, _)) => {
+            folded_spec = ResumeSpec {
+                prompt: prompt.clone(),
+                ..spec.clone()
+            };
+            &folded_spec
+        }
+        None => spec,
+    };
+    let result = source.resume(
         spec,
         Box::new(move |success| {
             drop(lease);
             on_exit(success);
         }),
-    )
+    );
+    if let Some((_, f)) = folded {
+        match &result {
+            Ok(()) => f.commit(),
+            Err(_) => f.restore(),
+        }
+    }
+    result
 }
 
 /// How long a manual resume waits for an idle turn it ended to exit. The CLI
