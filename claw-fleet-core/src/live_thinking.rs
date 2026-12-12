@@ -317,8 +317,10 @@ fn sidecar_pid(path: &Path) -> Option<u32> {
 /// `stream_event` / `result` lines, and the session id it keys on is stamped on
 /// the `system` lines that open every stream.
 ///
-/// A prefix check, not a parse: the host copies every line, and stream-json
-/// always serialises `type` as the first key.
+/// A prefix check, not a parse: the host copies every line. The CLI writes
+/// `type` first on user lines (not on every line — `result` lines open with
+/// other keys); a user line that ever arrived in another order would only be
+/// kept, never lose a line the reader needs.
 pub fn keep_sidecar_line(line: &[u8]) -> bool {
     let start = line.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(line.len());
     !line[start..].starts_with(br#"{"type":"user""#)
