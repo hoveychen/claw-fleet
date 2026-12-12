@@ -637,6 +637,29 @@ pub fn decision_assets_dir() -> Option<PathBuf> {
     crate::session::real_home_dir().map(|h| h.join(".fleet").join("decision-assets"))
 }
 
+/// File in `<id>/` naming the session that raised the card. Incognito cards
+/// leave no decision-history record to map a request id back to its session,
+/// so this is what lets [`remove_session_decision_assets`] find them.
+const ASSET_SESSION_MARKER: &str = ".session";
+
+/// Delete every decision-asset dir whose card `session_id` raised. Called when
+/// an incognito session's traces are purged; regular sessions keep theirs for
+/// DecisionHistory. Dirs written before the marker existed are not found.
+pub fn remove_session_decision_assets(session_id: &str) {
+    if session_id.is_empty() {
+        return;
+    }
+    let Some(base) = decision_assets_dir() else { return };
+    let Ok(entries) = fs::read_dir(&base) else { return };
+    for e in entries.flatten() {
+        let dir = e.path();
+        let owner = fs::read_to_string(dir.join(ASSET_SESSION_MARKER)).unwrap_or_default();
+        if owner.trim() == session_id {
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+}
+
 fn question_asset_dir(id: &str, qidx: usize) -> Option<PathBuf> {
     decision_assets_dir().map(|d| d.join(id).join(format!("q{qidx}")))
 }
@@ -942,6 +965,9 @@ pub fn ingest_images(req: &mut FleetAskRequest) -> Result<(), String> {
         }
         let dir = question_asset_dir(&id, qidx).ok_or("cannot determine home dir")?;
         fs::create_dir_all(&dir).map_err(|e| format!("create decision-asset dir: {e}"))?;
+        if let Some(card_dir) = dir.parent() {
+            let _ = fs::write(card_dir.join(ASSET_SESSION_MARKER), &req.session_id);
+        }
 
         let mut kept: Vec<FleetAskImage> = Vec::with_capacity(q.images.len());
         for img in std::mem::take(&mut q.images) {
@@ -2269,7 +2295,16 @@ mod tests {
             path: src.to_string_lossy().to_string(),
             caption: Some("cap".into()),
         }];
+        req.session_id = "sess-img".into();
         ingest_images(&mut req).unwrap();
+        let card_dir = decision_assets_dir().unwrap().join("card-img");
+        assert_eq!(
+            std::fs::read_to_string(card_dir.join(ASSET_SESSION_MARKER)).unwrap(),
+            "sess-img",
+            "the card dir names the session that raised it"
+        );
+        remove_session_decision_assets("someone-else");
+        assert!(card_dir.exists(), "another session's purge leaves the card alone");
 
         // Local path is blanked; name/caption survive for rendering.
         assert_eq!(req.questions[0].images[0].name, "chart.png");

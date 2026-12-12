@@ -209,6 +209,10 @@ pub fn serve(opts: ServeOptions) {
         eprintln!("[fleet serve] remove_retired_state_dirs failed: {e}");
     }
 
+    // Reclaim finished turns' live-thinking sidecars. The desktop does the
+    // same; a headless-only install would otherwise never sweep them.
+    crate::live_thinking::spawn_prune_loop();
+
     // Remove only legacy token-less dsh servers. Current authenticated records
     // are retained for DshSource to adopt without interrupting an active turn.
     let reaped = crate::dsh_server::reap_orphans();

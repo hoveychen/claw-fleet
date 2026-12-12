@@ -1388,11 +1388,9 @@ pub fn run() {
             // mode that ate two buttons and a save dialog on 2026-09-08.
             crate::main_thread_probe::spawn(app.handle().clone());
 
-            // Drop live-thinking sidecars left behind by finished turns. A
-            // `claude --print` turn's sidecar goes stale as soon as it exits;
-            // 6h is a generous ceiling that keeps ~/.fleet/live-thinking small
-            // without racing any still-streaming session.
-            claw_fleet_core::live_thinking::prune_old(6 * 60 * 60);
+            // Reclaim live-thinking sidecars left behind by finished turns, now
+            // and periodically: the desktop often stays open for days.
+            claw_fleet_core::live_thinking::spawn_prune_loop();
 
             // Build the LocalBackend now that the AppHandle exists, and register
             // AppState around it. Tauri runs `setup` before the event loop
