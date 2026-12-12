@@ -35,8 +35,8 @@ use std::path::{Path, PathBuf};
 /// want — that turns a non-matching file from "parse to EOF" into "read one
 /// line". This gate is a cheaper second guard that avoids the `open` entirely
 /// for the pile of dead-process sidecars that accumulate under
-/// `~/.fleet/live-thinking/` (the only other cleanup, `prune_old`, runs once at
-/// startup with a 6h threshold, so hours of them survive).
+/// `~/.fleet/live-thinking/` between sweeps of the periodic reclaimer
+/// ([`spawn_prune_loop`], which deletes them at twice this age).
 ///
 /// Because the early-out already makes the per-file cost trivial, this is set
 /// generously — far above the 120s streaming window — so a *live* session that
@@ -236,14 +236,46 @@ fn parse_sidecar(path: &Path, want_session: &str) -> Option<LiveThinking> {
     })
 }
 
-/// Remove sidecars older than `max_age_secs`. Called on startup so stale files
-/// from finished turns don't accumulate. Best-effort: errors are ignored.
+/// Age past which a sidecar is eligible for reclaiming by [`spawn_prune_loop`].
+///
+/// Nothing reads a sidecar once its mtime is older than [`STALE_SKIP_SECS`]
+/// (30 min): `parse_sidecar` skips it without opening it. Twice that window
+/// leaves a full extra half hour of margin, so a file is only ever deleted long
+/// after the last moment it could have been shown. A file whose owning process
+/// is still alive is kept regardless of age (see [`prune_old`]), so a turn that
+/// sits quiet for hours behind a decision card keeps its sidecar.
+pub const PRUNE_AGE_SECS: u64 = 2 * STALE_SKIP_SECS;
+
+/// How often the background reclaimer sweeps the sidecar directory.
+const PRUNE_INTERVAL_SECS: u64 = 10 * 60;
+
+/// Start the periodic sidecar reclaimer on a background thread: one sweep now,
+/// then one every [`PRUNE_INTERVAL_SECS`]. Idempotent per process, so every
+/// long-lived host (the desktop app, `fleet serve`, `fleet webui`) can call it
+/// unconditionally. A one-shot startup sweep alone let a desktop left open for
+/// a day pile up 8 GB.
+pub fn spawn_prune_loop() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("live-thinking-prune".into())
+            .spawn(|| loop {
+                prune_old(PRUNE_AGE_SECS);
+                std::thread::sleep(std::time::Duration::from_secs(PRUNE_INTERVAL_SECS));
+            });
+    });
+}
+
+/// Remove sidecars older than `max_age_secs` whose owning process is gone.
+/// Best-effort: errors are ignored.
 pub fn prune_old(max_age_secs: u64) {
-    let dir = match sidecar_dir() {
-        Some(d) => d,
-        None => return,
-    };
-    let entries = match std::fs::read_dir(&dir) {
+    if let Some(dir) = sidecar_dir() {
+        prune_dir(&dir, max_age_secs);
+    }
+}
+
+fn prune_dir(dir: &Path, max_age_secs: u64) {
+    let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
         Err(_) => return,
     };
@@ -258,10 +290,38 @@ pub fn prune_old(max_age_secs: u64) {
             .and_then(|t| t.elapsed().ok())
             .map(|d| d.as_secs() > max_age_secs)
             .unwrap_or(false);
-        if stale {
-            let _ = std::fs::remove_file(&path);
+        if !stale {
+            continue;
         }
+        // A live writer keeps writing into the inode after an unlink, but the
+        // reader lists the directory, so deleting a running turn's file would
+        // blank its live thinking for the rest of the turn. A recycled pid only
+        // delays reclaiming by one turn's lifetime.
+        if sidecar_pid(&path).is_some_and(crate::session::is_process_alive) {
+            continue;
+        }
+        let _ = std::fs::remove_file(&path);
     }
+}
+
+/// The child pid a `pid-<pid>.jsonl` sidecar is named after. `spawn-*` temp
+/// names (renamed within moments of spawning) carry no claude pid.
+fn sidecar_pid(path: &Path) -> Option<u32> {
+    path.file_stem()?.to_str()?.strip_prefix("pid-")?.parse().ok()
+}
+
+/// Whether a raw stream-json line from the CLI is worth writing to the
+/// sidecar. Top-level `user` lines are dropped: they echo tool results — with
+/// `--verbose`, including every subagent's base64 screenshots, ~670 KB a line —
+/// and made up ~96% of a 200 MB sidecar. The reader only consumes `system` /
+/// `stream_event` / `result` lines, and the session id it keys on is stamped on
+/// the `system` lines that open every stream.
+///
+/// A prefix check, not a parse: the host copies every line, and stream-json
+/// always serialises `type` as the first key.
+pub fn keep_sidecar_line(line: &[u8]) -> bool {
+    let start = line.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(line.len());
+    !line[start..].starts_with(br#"{"type":"user""#)
 }
 
 /// Delete every sidecar whose stream belongs to `session_id`, whatever its
@@ -424,5 +484,81 @@ mod tests {
         let lt = parse_sidecar(&path, "s").unwrap();
         assert_eq!(lt.thinking, "NEW");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn keep_sidecar_line_drops_only_user_lines() {
+        assert!(!keep_sidecar_line(br#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":[{"type":"image","source":{"data":"AAAA"}}]}]},"parent_tool_use_id":"t1","session_id":"s"}"#));
+        assert!(!keep_sidecar_line(b"  {\"type\":\"user\",\"message\":{}}\n"));
+        assert!(keep_sidecar_line(br#"{"type":"system","subtype":"init","session_id":"s"}"#));
+        assert!(keep_sidecar_line(br#"{"type":"stream_event","event":{"type":"message_start"},"session_id":"s"}"#));
+        assert!(keep_sidecar_line(br#"{"type":"result","session_id":"s"}"#));
+        assert!(keep_sidecar_line(br#"{"type":"assistant","message":{"role":"user"}}"#));
+        assert!(keep_sidecar_line(b"\n"));
+    }
+
+    /// The host writes a stream through `keep_sidecar_line`; the filtered file
+    /// must still be recognised by session id and rebuild the same thinking.
+    #[test]
+    fn filtered_stream_keeps_session_and_thinking() {
+        let tmp = std::env::temp_dir().join(format!("lt-test-filter-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let big_image = format!(
+            r#"{{"type":"user","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","content":[{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"{}"}}}}]}}]}},"parent_tool_use_id":"t0","session_id":"f"}}"#,
+            "A".repeat(200_000)
+        );
+        let raw: Vec<String> = [
+            r#"{"type":"system","subtype":"hook_started","session_id":"f"}"#,
+            r#"{"type":"system","subtype":"init","session_id":"f"}"#,
+            r#"{"type":"stream_event","event":{"type":"message_start"},"session_id":"f"}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"thinking"}},"session_id":"f"}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"look at "}},"session_id":"f"}"#,
+            big_image.as_str(),
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"ok"}]},"session_id":"f"}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"the shot"}},"session_id":"f"}"#,
+        ]
+        .iter()
+        .map(|l| l.to_string())
+        .collect();
+        let kept: Vec<&str> = raw
+            .iter()
+            .map(String::as_str)
+            .filter(|l| keep_sidecar_line(format!("{l}\n").as_bytes()))
+            .collect();
+        assert_eq!(kept.len(), raw.len() - 2, "both user lines dropped, nothing else");
+        let path = write_sidecar(&tmp, "pid-5.jsonl", &kept);
+        assert!(std::fs::metadata(&path).unwrap().len() < 10_000);
+        let lt = parse_sidecar(&path, "f").expect("filtered sidecar still matches its session");
+        assert_eq!(lt.thinking, "look at the shot");
+        assert!(lt.streaming);
+        assert_eq!(stream_session(&path).as_deref(), Some("f"));
+        assert!(parse_sidecar(&path, "other").is_none());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_dir_removes_only_old_files_of_dead_processes() {
+        let tmp = std::env::temp_dir().join(format!("lt-test-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let line = [r#"{"type":"system","session_id":"p"}"#];
+        // Pid far above any real pid_max: never alive.
+        let old_dead = write_sidecar(&tmp, "pid-999999999.jsonl", &line);
+        let old_spawn = write_sidecar(&tmp, "spawn-1-2.jsonl", &line);
+        let old_live = write_sidecar(&tmp, &format!("pid-{}.jsonl", std::process::id()), &line);
+        let fresh_dead = write_sidecar(&tmp, "pid-999999998.jsonl", &line);
+        let old_other = tmp.join("notes.txt");
+        std::fs::write(&old_other, "x").unwrap();
+        for p in [&old_dead, &old_spawn, &old_live, &old_other] {
+            backdate_mtime(p, PRUNE_AGE_SECS + 100);
+        }
+        prune_dir(&tmp, PRUNE_AGE_SECS);
+        assert!(!old_dead.exists(), "old sidecar of a dead process is reclaimed");
+        assert!(!old_spawn.exists(), "old un-renamed spawn temp file is reclaimed");
+        assert!(old_live.exists(), "a live process's sidecar is kept whatever its age");
+        assert!(fresh_dead.exists(), "a recent sidecar is kept");
+        assert!(old_other.exists(), "non-jsonl files are left alone");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -392,8 +392,8 @@ pub fn redact_content(s: &mut crate::session::SessionInfo) {
 
 /// Delete what Fleet keeps per session outside the config dir — the
 /// decision-card archive (which also copies the user's prompts), the pinned
-/// title, follow-up explanations, the MCP call trace and the stream-json
-/// sidecars behind live thinking. Once the marker is gone nothing could tell
+/// title, follow-up explanations, the MCP call trace, the stream-json
+/// sidecars behind live thinking and the images its decision cards staged. Once the marker is gone nothing could tell
 /// these apart from a regular session's.
 fn remove_traces(session_id: &str) {
     if !valid_id(session_id) {
@@ -412,6 +412,7 @@ fn remove_traces(session_id: &str) {
         let _ = fs::remove_dir_all(d.join(session_id));
     }
     crate::live_thinking::remove_for_session(session_id);
+    crate::mcp_ipc::remove_session_decision_assets(session_id);
 }
 
 /// Newest mtime under `path` (files only, depth-limited), or `None` when
@@ -1184,10 +1185,20 @@ mod tests {
         let other = sidecars.join("pid-2.jsonl");
         fs::write(&mine, "{\"type\":\"system\",\"session_id\":\"gone\"}\n").unwrap();
         fs::write(&other, "{\"type\":\"system\",\"session_id\":\"kept\"}\n").unwrap();
+        let assets = crate::mcp_ipc::decision_assets_dir().unwrap();
+        let mine_card = assets.join("req-mine");
+        let other_card = assets.join("req-other");
+        for (card, owner) in [(&mine_card, "gone"), (&other_card, "kept")] {
+            fs::create_dir_all(card.join("q0")).unwrap();
+            fs::write(card.join("q0").join("shot.png"), "png").unwrap();
+            fs::write(card.join(".session"), owner).unwrap();
+        }
         std::thread::sleep(Duration::from_millis(20));
         purge_idle_older_than(Duration::from_millis(1));
         assert!(!dir.exists() && !title.exists() && !history.exists() && !explain.exists());
         assert!(!mine.exists() && other.exists());
+        assert!(!mine_card.exists(), "the purged session's card images go too");
+        assert!(other_card.exists(), "another session's card images stay");
         let _ = fs::remove_dir_all(h.home());
     }
 

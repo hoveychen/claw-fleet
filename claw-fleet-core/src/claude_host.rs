@@ -972,7 +972,7 @@ mod host {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {}
             }
-            if let Some(f) = sidecar.as_mut() {
+            if let Some(f) = sidecar.as_mut().filter(|_| crate::live_thinking::keep_sidecar_line(&buf)) {
                 if f.write_all(&buf).is_err() {
                     sidecar = None;
                 }
