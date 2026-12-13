@@ -857,6 +857,37 @@ export function HistoryView() {
     [openId, activeSession, scanReady, pendingDecisions],
   );
 
+  // Diagnostic: an orphan pane for a session the backend does hold (seen on
+  // 2026-12-13 right after a desktop restart: a live codex session's card
+  // rendered as "not in scan range" for a minute or two, then the row showed
+  // up on its own) leaves no trace otherwise. Log the list state when the pane
+  // turns orphan, and how long the row took to arrive if it later does, so the
+  // next repro says which side of the frame pipeline lost it.
+  const sessionsSeq = useSessionsStore((s) => s.sessionsSeq);
+  const orphanSinceRef = useRef<{ id: string; at: number } | null>(null);
+  useEffect(() => {
+    const report = (msg: string) =>
+      void invoke("log_frontend_debug", { msg }).catch(() => {});
+    const since = orphanSinceRef.current;
+    if (pane.kind === "orphan-card" || pane.kind === "orphan-note") {
+      if (since?.id === pane.sessionId) return;
+      orphanSinceRef.current = { id: pane.sessionId, at: Date.now() };
+      report(
+        `[pane] ${pane.kind} session=${pane.sessionId} rows=${sessions.length} ` +
+          `seq=${sessionsSeq ?? "none"} scanReady=${scanReady} ` +
+          `uptimeMs=${Math.round(performance.now())}`,
+      );
+      return;
+    }
+    if (since && openId === since.id && activeSession) {
+      report(
+        `[pane] orphan resolved session=${since.id} afterMs=${Date.now() - since.at} ` +
+          `rows=${sessions.length} seq=${sessionsSeq ?? "none"}`,
+      );
+    }
+    orphanSinceRef.current = null;
+  }, [pane, openId, activeSession, sessions.length, sessionsSeq, scanReady]);
+
   // Where the composer lives: the draft (until a spawn is pending) or the
   // resting pane. One slot for both, so starting from the resting composer and
   // then pressing "+New Session" mid-spawn does not remount the form and lose
