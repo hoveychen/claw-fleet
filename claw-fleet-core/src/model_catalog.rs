@@ -33,8 +33,8 @@ const BUILTIN: &str = include_str!("../models.toml");
 /// `off` and `minimal` sit below `low` — `off` is a real dsh level, and
 /// `minimal` is one older Codex builds offered and a stored session can still
 /// carry.
-const EFFORT_ORDER: [&str; 8] = [
-    "off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+const EFFORT_ORDER: [&str; 9] = [
+    "off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent",
 ];
 
 /// One model's entry, as written in `models.toml`.
@@ -869,6 +869,7 @@ mod tests {
     #[test]
     fn xhigh_survives_the_hop_to_codex() {
         for model in [
+            "gpt-6.3-astra",
             "gpt-6.2-sol",
             "gpt-6.2-astra",
             "gpt-6.1-sol",
@@ -901,6 +902,13 @@ mod tests {
         assert_eq!(map_effort("ultra", "claude-opus-5"), Some("max"));
         assert_eq!(map_effort("ultra", "claude-opus-5[1m]"), Some("max"));
         assert_eq!(map_effort("medium", "claude-sonnet-5"), Some("medium"));
+    }
+
+    #[test]
+    fn persistent_is_available_only_on_gpt63_astra() {
+        assert_eq!(map_effort("persistent", "gpt-6.3-astra"), Some("persistent"));
+        assert_eq!(map_effort("persistent", "gpt-6.2-astra"), Some("ultra"));
+        assert_eq!(map_effort("persistent", "claude-opus-5"), Some("max"));
     }
 
     /// A level below the target's floor maps to that floor, not to `None`:
@@ -1000,6 +1008,7 @@ mod tests {
             "claude-sonnet-4-6",
             "claude-haiku-5-5",
             "claude-haiku-4-5-20251001",
+            "gpt-6.3-astra",
             "gpt-6.2-sol",
             "gpt-6.2-astra",
             "gpt-6.1-sol",

@@ -206,6 +206,20 @@ listed = false
 # label 用带版本号的全名（"GPT-5.6 Sol" 而非 "Sol"）：它同时是桌面与移动端模型
 # 下拉里的那行字，光写 "Sol" 在下拉里认不出是哪一代。
 
+# GPT-6.3 Astra: `codex debug models` on client 0.177.4 (2026-12-13).
+# Client 0.170.0 does not list it. The exact first supported release is not
+# yet established, so the CLI floor is the version verified to list it.
+[[model]]
+id = "gpt-6.3-astra"
+label = "GPT-6.3 Astra"
+family = "codex"
+tier = "premium"
+efforts = ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
+default_effort = "low"
+context = 272000
+max_context = 872000
+min_cli_version = "0.177.4"
+
 # GPT-6.2 Sol / Astra: ladders, defaults and windows from `codex debug models`
 # on client 0.170.0 (2026-11-18), where Codex ranks them priority 1 and 2. The
 # server first lists both for 0.166.0 (0.165.0 and earlier: absent).

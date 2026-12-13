@@ -3478,6 +3478,7 @@ const DEEPSEEK_EFFORTS = [
 const CLAUDE_LADDER = ["low", "medium", "high", "xhigh", "max"];
 const CODEX_LADDER = ["low", "medium", "high", "xhigh", "max"];
 const CODEX_ULTRA_LADDER = ["low", "medium", "high", "xhigh", "max", "ultra"];
+const CODEX_PERSISTENT_LADDER = ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
 const DSH_LADDER = ["off", "low", "high", "max"];
 
 /** One `PickerModel` row. `needsCliUpgrade` is filled in per harness below,
@@ -3555,6 +3556,7 @@ export const MOCK_MODEL_CATALOG = withCliFlags([
     cliVersion: "0.153.4",
     upgradeCommand: "codex update",
     models: [
+      m("gpt-6.3-astra", "GPT-6.3 Astra", "codex", "premium", CODEX_PERSISTENT_LADDER, "low", "0.177.4"),
       m("gpt-6.2-sol", "GPT-6.2 Sol", "codex", "premium", CODEX_ULTRA_LADDER, "medium", "0.166.0"),
       m("gpt-6.2-astra", "GPT-6.2 Astra", "codex", "premium", CODEX_ULTRA_LADDER, "low", "0.166.0"),
       m("gpt-6.1-sol", "GPT-6.1 Sol", "codex", "premium", CODEX_ULTRA_LADDER, "medium", "0.159.0"),
