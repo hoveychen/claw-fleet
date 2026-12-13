@@ -449,18 +449,33 @@ pub fn job_wait_stepped_aside_notice(job_id: &str) -> String {
 /// turn. 15s of margin under that cap.
 pub const AGY_CALL_CEILING: std::time::Duration = std::time::Duration::from_secs(165);
 
+/// How long one blocking Fleet tool call may last in a codex session. Codex
+/// runs MCP tools inside its code-mode `exec` cell, which yields after 30s by
+/// default; the model then polls with `wait`, and every poll is a full-context
+/// model request (~60K input tokens each, one per minute, measured on codex
+/// 0.177.4, 2026-12-13). The injected guidance tells codex to raise the yield
+/// time so the call blocks once; this ceiling bounds the bill when the model
+/// forgets: the card parks and the answer resumes the session instead.
+pub const CODEX_CALL_CEILING: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// The per-call ceiling for this `fleet mcp` process: [`AGY_CALL_CEILING`] when
 /// it serves an agy turn Fleet launched (agy hands its env, including the run
-/// id, to the MCP servers it starts), `None` for every other client.
+/// id, to the MCP servers it starts), [`CODEX_CALL_CEILING`] when it serves a
+/// codex session (Fleet passes `FLEET_AGENT_SOURCE=codex` in the MCP server's
+/// env), `None` for every other client.
 pub fn client_call_ceiling() -> Option<std::time::Duration> {
-    ceiling_for_run_env(std::env::var(crate::agy_hooks::RUN_ENV).ok().as_deref())
+    ceiling_for_env(
+        std::env::var(crate::agy_hooks::RUN_ENV).ok().as_deref(),
+        std::env::var("FLEET_AGENT_SOURCE").ok().as_deref(),
+    )
 }
 
-fn ceiling_for_run_env(run_env: Option<&str>) -> Option<std::time::Duration> {
-    run_env
-        .map(str::trim)
-        .filter(|r| !r.is_empty())
-        .map(|_| AGY_CALL_CEILING)
+fn ceiling_for_env(run_env: Option<&str>, agent_source: Option<&str>) -> Option<std::time::Duration> {
+    if run_env.map(str::trim).is_some_and(|r| !r.is_empty()) {
+        return Some(AGY_CALL_CEILING);
+    }
+    (agent_source.map(str::trim) == Some(crate::codex_launch::FLEET_AGENT_SOURCE_CODEX))
+        .then_some(CODEX_CALL_CEILING)
 }
 
 /// What a live session is told when its detached card gets resolved. Never
@@ -812,11 +827,15 @@ mod tests {
     }
 
     #[test]
-    fn only_an_agy_run_gets_a_call_ceiling_under_agys_three_minutes() {
-        assert_eq!(ceiling_for_run_env(None), None);
-        assert_eq!(ceiling_for_run_env(Some("  ")), None);
-        assert_eq!(ceiling_for_run_env(Some("run-1")), Some(AGY_CALL_CEILING));
+    fn agy_and_codex_get_call_ceilings_and_other_clients_none() {
+        assert_eq!(ceiling_for_env(None, None), None);
+        assert_eq!(ceiling_for_env(Some("  "), None), None);
+        assert_eq!(ceiling_for_env(None, Some("claude-code")), None);
+        assert_eq!(ceiling_for_env(Some("run-1"), None), Some(AGY_CALL_CEILING));
         assert!(AGY_CALL_CEILING < std::time::Duration::from_secs(180));
+        assert_eq!(ceiling_for_env(None, Some("codex")), Some(CODEX_CALL_CEILING));
+        // An agy run id wins: agy's hard 3-minute cut is the tighter bound.
+        assert_eq!(ceiling_for_env(Some("run-1"), Some("codex")), Some(AGY_CALL_CEILING));
     }
 
     #[test]

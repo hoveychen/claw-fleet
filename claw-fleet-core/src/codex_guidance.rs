@@ -463,13 +463,13 @@ question. The one exception stays the session-end exemption below.\n\
 \n\
 ### Deferred-tool wait invariant\n\
 \n\
-Codex may execute this deferred MCP call inside its outer code-mode `exec`. \
-If that outer call returns `Script running with cell ID ...`, the decision \
-card is still waiting for the user: repeatedly call `wait` on that cell until \
-it returns the answer or a terminal error. **Never emit a final answer (empty \
-or otherwise), end the turn, or abandon the cell while it says `Script \
-running`.** A user may take minutes to answer; that is expected. The Fleet MCP \
-timeout/parking path, not the model, owns deciding when to stop waiting.\n\
+An `exec` yields after 30s and each `wait` poll is a full-context request, so \
+**an `exec` calling `fleet__ask`, `fleet__render_a2ui` or `fleet__job` wait \
+starts with the line `// @exec: {{\"yield_time_ms\": 1800000}}`** to block \
+once. If it still says `Script running with cell ID ...`, `wait` with \
+`yield_time_ms: 1800000`. **Never emit a final answer, end the turn, or \
+abandon the cell while it says `Script running`.** Fleet's parking path, not \
+you, decides when to stop waiting.\n\
 \n\
 ## Tone\n\
 \n\
@@ -1210,10 +1210,13 @@ mod tests {
             "must name codex's own collaboration_mode instruction and override its plain-text-question fallback — that instruction is why gpt-6-astra sessions end turns without a card"
         );
         assert!(
-            g.contains("Script running with cell ID")
-                && g.contains("repeatedly call `wait`")
-                && g.contains("Never emit a final answer"),
+            g.contains("Script running with cell ID") && g.contains("Never emit a final answer"),
             "must forbid codex from ending the turn while a deferred fleet__ask exec cell is still running"
+        );
+        assert!(
+            g.contains(r#"// @exec: {"yield_time_ms": 1800000}"#)
+                && g.contains("`yield_time_ms: 1800000`"),
+            "must teach the exec yield pragma: without it every 30-60s `wait` poll is a full-context model request while the card waits"
         );
         // The interaction block must NOT drag in worktree/PRD mechanics — those
         // live in the PRD block now.
