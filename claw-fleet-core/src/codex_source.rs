@@ -3856,6 +3856,15 @@ mod tests {
         );
         // A `//` with no text is not a usable summary.
         assert_eq!(exec_note_from_script("//\ncode();"), None);
+        // The yield pragma is skipped; the summary comment below it wins.
+        assert_eq!(
+            exec_note_from_script("// @exec: {\"yield_time_ms\": 1800000}\n// 发送决策卡\nawait x();"),
+            Some("发送决策卡".to_string())
+        );
+        assert_eq!(
+            exec_note_from_script("// @exec: {\"yield_time_ms\": 1800000}\nawait x();"),
+            None
+        );
     }
 
     #[test]
@@ -5982,8 +5991,15 @@ fn parse_codex_session(rollout_path: &Path) -> Option<SessionInfo> {
 /// every exec a `// ...` comment describing what the exec does. We surface that
 /// as the card summary. Returns the comment text (sans `//`) of the first
 /// non-empty line iff that line is a `//` line comment; otherwise `None`.
+/// A leading `// @exec: {...}` pragma (the yield-time line the guidance asks
+/// for on blocking calls) is codex's own config, not a summary, so it is
+/// skipped and the line after it is the one that counts.
 fn exec_note_from_script(script: &str) -> Option<String> {
-    let first = script.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let first = script
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .find(|l| !l.strip_prefix("//").is_some_and(|r| r.trim_start().starts_with("@exec:")))?;
     let rest = first.strip_prefix("//")?;
     let note = rest.trim();
     if note.is_empty() {
