@@ -389,7 +389,7 @@ whether the boss is waiting.\n\
 \n\
 ## Rule 7 — One-line summary comment atop every `exec`\n\
 \n\
-Every `exec` script you run: make the FIRST line a `// ` comment saying, in one short sentence (老板's language, keep it terse), what this exec does. Fleet surfaces that line as the card's human-readable summary so 老板 sees each step's intent without reading code. Never omit it — even a one-line script gets the comment.",
+Every `exec` script you run: make the FIRST line (the line right after a `// @exec:` pragma, if any) a `// ` comment saying, in one short sentence (老板's language, keep it terse), what this exec does. Fleet surfaces that line as the card's human-readable summary so 老板 sees each step's intent without reading code. Never omit it — even a one-line script gets the comment.",
         title = title,
         prd_lang = prd_lang,
     )
