@@ -2595,25 +2595,6 @@ fn drop_internal_conversations(sessions: Vec<SessionInfo>) -> Vec<SessionInfo> {
         .collect()
 }
 
-/// How long an agy conversation stays in the live list after its last
-/// activity. Matches the Claude (`session::parse`) and Codex scans: without
-/// it an agy sub-task outlived the Claude task that spawned it, and the task
-/// list, finding no row for the parent, promoted it to a top-level task.
-const SCAN_MAX_AGE_MS: u64 = 7 * 24 * 3600 * 1000;
-
-/// Drop conversations whose last activity is older than [`SCAN_MAX_AGE_MS`].
-/// A session with no known activity time (0) or a running turn is kept.
-fn drop_aged_out(sessions: Vec<SessionInfo>, now_ms: u64) -> Vec<SessionInfo> {
-    sessions
-        .into_iter()
-        .filter(|s| {
-            s.last_activity_ms == 0
-                || s.status == SessionStatus::Active
-                || now_ms.saturating_sub(s.last_activity_ms) <= SCAN_MAX_AGE_MS
-        })
-        .collect()
-}
-
 impl AgentSource for AgySource {
     fn name(&self) -> &'static str {
         SOURCE_NAME
@@ -2660,7 +2641,7 @@ impl AgentSource for AgySource {
             &runs,
             crate::session::is_process_alive,
         ));
-        drop_aged_out(sessions, now_ms())
+        crate::agent_source::drop_aged_out_now(sessions)
     }
 
     fn get_messages(&self, path: &str) -> Result<Vec<Value>, String> {
@@ -2774,31 +2755,6 @@ impl AgentSource for AgySource {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn drop_aged_out_keeps_recent_running_and_undated_sessions() {
-        let now = 100 * 24 * 3600 * 1000;
-        let day = 24 * 3600 * 1000;
-        let mk = |id: &str, last: u64, status: SessionStatus| SessionInfo {
-            id: id.into(),
-            last_activity_ms: last,
-            status,
-            ..Default::default()
-        };
-        let kept: Vec<String> = drop_aged_out(
-            vec![
-                mk("recent", now - 6 * day, SessionStatus::Idle),
-                mk("old", now - 8 * day, SessionStatus::Idle),
-                mk("old-running", now - 8 * day, SessionStatus::Active),
-                mk("undated", 0, SessionStatus::Idle),
-            ],
-            now,
-        )
-        .into_iter()
-        .map(|s| s.id)
-        .collect();
-        assert_eq!(kept, ["recent", "old-running", "undated"]);
-    }
 
     /// The schema agy 1.5.12 creates (copied from a real
     /// `conversation_summaries.db`; FTS tables omitted).

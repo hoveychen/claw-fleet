@@ -1731,7 +1731,7 @@ fn read_threads_from_sqlite() -> Option<Vec<SqliteThread>> {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64
-        - 7 * 24 * 3600;
+        - crate::agent_source::SCAN_MAX_AGE.as_secs() as i64;
 
     let mut stmt = conn
         .prepare(
@@ -5746,7 +5746,7 @@ fn parse_codex_session(rollout_path: &Path) -> Option<SessionInfo> {
         .unwrap_or(Duration::from_secs(3600));
 
     // Skip sessions older than 7 days.
-    if age > Duration::from_secs(7 * 24 * 3600) {
+    if age > crate::agent_source::SCAN_MAX_AGE {
         return None;
     }
 
