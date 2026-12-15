@@ -1958,11 +1958,14 @@ impl AgentSource for DshSource {
         if let Err(e) = &scanned {
             crate::log_debug(&format!("dsh scan_sessions: {e}"));
         }
-        keep_last_good(
+        // `session/list` returns every session dsh ever persisted; age them
+        // out like the other sources so a dsh sub-task does not outlive the
+        // task that spawned it.
+        crate::agent_source::drop_aged_out_now(keep_last_good(
             &mut lock(last_good_scan_slot()),
             scanned,
             std::time::Instant::now(),
-        )
+        ))
     }
 
     fn get_messages(&self, path: &str) -> Result<Vec<Value>, String> {

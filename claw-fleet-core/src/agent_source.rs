@@ -1093,6 +1093,36 @@ pub fn interrupt_session_at(path: &str) -> Result<(), String> {
     source.interrupt_session(path)
 }
 
+/// How long a session stays in the scanned list after its last activity, for
+/// every source. Sources must agree: a sub-task on one harness that outlives
+/// the parent task on another (because the parent's source aged it out first)
+/// has no parent row, and the task list promotes it to a top-level task.
+pub const SCAN_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
+
+/// Drop sessions whose last activity is older than [`SCAN_MAX_AGE`]. For
+/// sources that cannot age sessions out before building them (agy, dsh).
+/// A session with no known activity time (0) or a running turn is kept.
+pub fn drop_aged_out(sessions: Vec<SessionInfo>, now_ms: u64) -> Vec<SessionInfo> {
+    let max_ms = SCAN_MAX_AGE.as_millis() as u64;
+    sessions
+        .into_iter()
+        .filter(|s| {
+            s.last_activity_ms == 0
+                || s.status == crate::session::SessionStatus::Active
+                || now_ms.saturating_sub(s.last_activity_ms) <= max_ms
+        })
+        .collect()
+}
+
+/// [`drop_aged_out`] against the wall clock.
+pub fn drop_aged_out_now(sessions: Vec<SessionInfo>) -> Vec<SessionInfo> {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    drop_aged_out(sessions, now_ms)
+}
+
 /// Trailing messages re-sent by the default `tail_incremental` of a source
 /// with no file on disk whenever that window changes.
 pub const FILELESS_TAIL_WINDOW: usize = 60;
@@ -1154,6 +1184,32 @@ pub fn fetch_usage_summaries_from_sources(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn drop_aged_out_keeps_recent_running_and_undated_sessions() {
+        use crate::session::SessionStatus;
+        let day = 24 * 3600 * 1000;
+        let now = 100 * day;
+        let mk = |id: &str, last: u64, status: SessionStatus| SessionInfo {
+            id: id.into(),
+            last_activity_ms: last,
+            status,
+            ..Default::default()
+        };
+        let kept: Vec<String> = drop_aged_out(
+            vec![
+                mk("recent", now - 6 * day, SessionStatus::Idle),
+                mk("old", now - 8 * day, SessionStatus::Idle),
+                mk("old-running", now - 8 * day, SessionStatus::Active),
+                mk("undated", 0, SessionStatus::Idle),
+            ],
+            now,
+        )
+        .into_iter()
+        .map(|s| s.id)
+        .collect();
+        assert_eq!(kept, ["recent", "old-running", "undated"]);
+    }
 
     #[test]
     fn file_backed_sources_never_include_dsh() {

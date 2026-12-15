@@ -826,7 +826,7 @@ pub fn parse_session_info(
         .unwrap_or(Duration::from_secs(3600));
 
     // Skip sessions older than 7 days
-    if age > Duration::from_secs(7 * 24 * 3600) {
+    if age > crate::agent_source::SCAN_MAX_AGE {
         return None;
     }
 
