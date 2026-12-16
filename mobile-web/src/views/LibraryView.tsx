@@ -16,7 +16,7 @@
 // summary can undo or move any item.
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ChevronDown, History, Library, Search, SearchX, Upload, WifiOff } from "lucide-react";
+import { ChevronDown, History, Library, Link2, Search, SearchX, Upload, WifiOff } from "lucide-react";
 import { t } from "../i18n";
 import type { FleetTransport } from "../transport";
 import type { Artifact, SessionInfo, WikiDoc } from "../types";
@@ -44,6 +44,7 @@ import {
 } from "../libraryApi";
 import { libraryErrorOf, type LibraryErrorView } from "../libraryErrors";
 import { ArtifactDetail } from "./ArtifactsView";
+import { SelectionShareSheet, ShareManagerSheet } from "./ArtifactShareSheet";
 import { LibraryErrorNote } from "./LibraryErrorNote";
 import { BatchRows, BatchView, BATCH_POLL_MS } from "./LibraryBatch";
 import { FolderSheet, NewFolderSheet } from "./LibraryTree";
@@ -196,6 +197,25 @@ export function LibraryView({ client, sessions, onOpenDoc }: Props) {
   const [uploading, setUploading] = useState(false);
   const [moving, setMoving] = useState<Set<string>>(new Set());
   const [actionError, setActionError] = useState<LibraryErrorView | null>(null);
+  /** Selection mode in a folder: selected artifact id → title, in tap order;
+   *  null = not selecting. */
+  const [selected, setSelected] = useState<Map<string, string> | null>(null);
+  /** The selection handed to the share sheet, snapshotted: creating the link
+   *  ends selection mode while the sheet stays up to show the link. */
+  const [shareDraft, setShareDraft] = useState<{ ids: string[]; titles: string[] } | null>(null);
+  const [sharesOpen, setSharesOpen] = useState(false);
+  // A selection belongs to the folder it was made in.
+  useEffect(() => setSelected(null), [project, folder]);
+
+  const toggleSelect = useCallback((e: LibraryEntry) => {
+    if (e.kind !== "artifact") return;
+    setSelected((prev) => {
+      const next = new Map(prev ?? []);
+      if (next.has(e.id)) next.delete(e.id);
+      else next.set(e.id, e.title);
+      return next;
+    });
+  }, []);
 
   // An item's record is fetched when it is tapped, not listed up front.
   const openEntry = async (e: { kind: string; id: string }) => {
@@ -254,6 +274,33 @@ export function LibraryView({ client, sessions, onOpenDoc }: Props) {
     <button type="button" className={styles.uploadBtn} onClick={openUpload} disabled={!client} data-library-upload>
       <Upload size={15} strokeWidth={2} />
       {t("上传")}
+    </button>
+  );
+
+  const sharesButton = (
+    <button
+      type="button"
+      className={styles.sharesBtn}
+      onClick={() => setSharesOpen(true)}
+      disabled={!client}
+      aria-label={t("我的分享")}
+      title={t("我的分享")}
+      data-library-shares
+    >
+      <Link2 size={16} strokeWidth={2} />
+    </button>
+  );
+
+  const inFolder = !!project && folder !== null && !searchMode;
+  const selectButton = inFolder && (
+    <button
+      type="button"
+      className={styles.selectBtn}
+      onClick={() => setSelected((s) => (s ? null : new Map()))}
+      disabled={!client}
+      data-library-select
+    >
+      {selected ? t("取消") : t("选择")}
     </button>
   );
 
@@ -320,6 +367,8 @@ export function LibraryView({ client, sessions, onOpenDoc }: Props) {
         onOpenEntry={(e) => void openEntry(e)}
         onMoveEntry={(e, f) => void moveEntry(e, f)}
         onNewFolder={client ? setNewFolderParent : undefined}
+        selected={selected ? new Set(selected.keys()) : null}
+        onToggleSelect={toggleSelect}
       />
     ) : (
       <SkeletonList rows={5} avatar />
@@ -382,13 +431,20 @@ export function LibraryView({ client, sessions, onOpenDoc }: Props) {
               ) : undefined
             }
             sub={folder !== null ? projectLabel : undefined}
-            actions={uploadButton}
+            actions={
+              <span className={styles.headActions}>
+                {selectButton}
+                {sharesButton}
+                {uploadButton}
+              </span>
+            }
             seamless
           />
         </div>
       ) : (
         <div className={tasksStyles.pageHead}>
           <h1 className={tasksStyles.pageTitle}>{t("资料")}</h1>
+          {sharesButton}
           {uploadButton}
         </div>
       )}
@@ -401,6 +457,27 @@ export function LibraryView({ client, sessions, onOpenDoc }: Props) {
         </div>
       )}
       {body}
+
+      {selected && inFolder && (
+        <>
+          <HistoryLayer onBack={() => setSelected(null)} />
+          <div className={styles.selectBar} role="toolbar" aria-label={t("已选 {0} 份", selected.size)} data-select-bar>
+            <span className={styles.selectCount}>{t("已选 {0} 份", selected.size)}</span>
+            <button type="button" className={styles.selectCancel} onClick={() => setSelected(null)}>
+              {t("取消")}
+            </button>
+            <button
+              type="button"
+              className={styles.selectShare}
+              disabled={!client || selected.size === 0}
+              onClick={() => setShareDraft({ ids: [...selected.keys()], titles: [...selected.values()] })}
+            >
+              <Link2 size={15} strokeWidth={2} />
+              {t("分享所选")}
+            </button>
+          </div>
+        </>
+      )}
 
       <Presence when={!!artifact}>
         {artifact && <ArtifactDetail artifact={artifact} client={client} onBack={() => setArtifact(null)} />}
@@ -457,6 +534,21 @@ export function LibraryView({ client, sessions, onOpenDoc }: Props) {
             }}
           />
         )}
+      </Presence>
+      <Presence when={!!shareDraft}>
+        {shareDraft && (
+          <SelectionShareSheet
+            artifactIds={shareDraft.ids}
+            titles={shareDraft.titles}
+            client={client}
+            onClose={() => setShareDraft(null)}
+            // The selection is spent once a link exists; the sheet stays up to show it.
+            onCreated={() => setSelected(null)}
+          />
+        )}
+      </Presence>
+      <Presence when={sharesOpen}>
+        {sharesOpen && <ShareManagerSheet client={client} onClose={() => setSharesOpen(false)} />}
       </Presence>
       <Presence when={uploading}>
         {uploading && (

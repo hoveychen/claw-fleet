@@ -155,6 +155,32 @@ pub(crate) fn cmd_artifact(action: ArtifactCommands) {
             }
         }
 
+        ArtifactCommands::Share {
+            ids,
+            expiry,
+            title,
+            json,
+        } => {
+            use claw_fleet_core::artifact_share as share;
+            // Refused rather than defaulted, same as the UI: the creator has
+            // to say how long a public link should live.
+            let Some(expiry) = expiry else {
+                eprintln!("error: --expiry is required (1d, 7d, 30d or never); there is no default");
+                std::process::exit(2);
+            };
+            let result = share::ShareExpiry::parse(&expiry).and_then(|e| {
+                share::create(&ids, title.as_deref(), e, share::ShareCreator::cli_from_env())
+            });
+            match result {
+                Ok(link) if json => println!("{}", serde_json::to_string_pretty(&link).unwrap()),
+                Ok(link) => println!("{}", share::describe_for_agent(&link)),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+
         ArtifactCommands::Delete { id } => match artifacts::delete(&id) {
             Ok(()) => println!("Deleted artifact {id}."),
             Err(e) => {

@@ -150,6 +150,50 @@ export class MockRelayClient extends RelayClient {
    *  path is exercised without a host to fork on. */
   private mockExplains = new Map<string, ExplainRecord>();
   private mockShares: ShareLink[] = [];
+  private mockSharesSeeded = false;
+
+  private shares(): ShareLink[] {
+    if (!this.mockSharesSeeded) {
+      this.mockSharesSeeded = true;
+      const ids = MOCK_ARTIFACTS.slice(0, 2).map((a) => a.id);
+      const link = this.mockShareLink(ids, "", 7, { kind: "agent", sessionId: "7f3a9c21-4b8e-4d2a-9c11-2f6e8a0d5b34" });
+      link.createdMs -= 3600_000;
+      this.mockShares.push(link);
+    }
+    return this.mockShares;
+  }
+
+  /** A link shaped like the host's, items resolved from the mock artifacts. */
+  private mockShareLink(
+    ids: string[],
+    title: string,
+    days: number | null,
+    creator: ShareLink["creator"],
+  ): ShareLink {
+    const createdMs = Date.now();
+    const items = ids.map((id) => {
+      const a = mockArtifactRecord(id) ?? MOCK_ARTIFACTS.find((x) => x.id === id);
+      return a
+        ? { artifactId: id, title: a.title, name: a.name, sizeBytes: a.sizeBytes, missing: false }
+        : { artifactId: id, title: "", name: "", sizeBytes: 0, missing: true };
+    });
+    const first = items[0]?.title || items[0]?.name || "";
+    const token = `mock${createdMs.toString(36)}${this.mockShares.length}`;
+    const path = `/share/${token}`;
+    return {
+      token,
+      artifactIds: ids,
+      artifactId: ids[0] ?? "",
+      title: title.trim() || (ids.length > 1 ? `${first} +${ids.length - 1}` : first),
+      items,
+      createdMs,
+      expiresMs: days == null ? null : createdMs + days * 86_400_000,
+      revoked: false,
+      creator,
+      path,
+      url: this.mockShares.length % 2 === 0 ? `https://fleet.example.com${path}` : null,
+    };
+  }
 
   constructor(handlers: RelayHandlers) {
     super("mock-secret", handlers);
@@ -443,37 +487,33 @@ export class MockRelayClient extends RelayClient {
       }
       // Share links live in memory for the demo. Every other one comes back
       // without a `url`, so both the full-link and the bare-path-plus-hint
-      // rendering show up in screenshots.
+      // rendering show up in screenshots. One agent-made package is seeded so
+      // the share list's creator label has something to show.
       case "artifact_shares": {
         const id = String(params?.id ?? "");
         const now = Date.now();
-        return this.mockShares
-          .filter((s) => s.artifactId === id && !s.revoked && (s.expiresMs == null || s.expiresMs > now))
+        return this.shares()
+          .filter((s) => !s.revoked && (s.expiresMs == null || s.expiresMs > now))
+          .filter((s) => !id || s.artifactIds.includes(id))
           .sort((a, b) => b.createdMs - a.createdMs);
       }
       case "artifact_share_create": {
         const days: Record<string, number | null> = { "1d": 1, "7d": 7, "30d": 30, never: null };
         const expiry = String(params?.expiry ?? "");
         if (!(expiry in days)) throw new Error(`invalid expiry: ${expiry || "(missing)"}`);
-        const createdMs = Date.now();
-        const d = days[expiry];
-        const token = `mock${createdMs.toString(36)}${this.mockShares.length}`;
-        const path = `/share/${token}`;
-        const link = {
-          token,
-          artifactId: String(params?.artifactId ?? ""),
-          createdMs,
-          expiresMs: d == null ? null : createdMs + d * 86_400_000,
-          revoked: false,
-          path,
-          url: this.mockShares.length % 2 === 0 ? `https://fleet.example.com${path}` : null,
-        };
+        const ids = Array.isArray(params?.artifactIds)
+          ? params.artifactIds.map(String)
+          : params?.artifactId
+            ? [String(params.artifactId)]
+            : [];
+        if (ids.length === 0) throw new Error("artifactIds is empty");
+        const link = this.mockShareLink(ids, String(params?.title ?? ""), days[expiry], { kind: "ui" });
         this.mockShares.push(link);
         return link;
       }
       case "artifact_share_revoke": {
         const token = String(params?.token ?? "");
-        const s = this.mockShares.find((x) => x.token === token);
+        const s = this.shares().find((x) => x.token === token);
         if (s) s.revoked = true;
         return {};
       }

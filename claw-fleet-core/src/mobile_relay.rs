@@ -3881,7 +3881,8 @@ pub const MAX_ARTIFACT_FRAME_BYTES: u64 = 16 * 1024 * 1024;
 // Every artifact's metadata. Small enough to send whole: the list carries no
 // bytes, only the cards the phone renders (and `sizeBytes`, which is what lets
 // the client decide *before* asking whether a blob is fetchable at all).
-/// One artifact's active public share links (`{id}`), newest first. The
+/// Active public share links, newest first — those containing artifact `id`
+/// when given, every one otherwise. The
 /// phone cannot derive the server's public origin from the relay, so each link
 /// carries `url` only when the host has `FLEET_PUBLIC_BASE_URL`; otherwise the
 /// client shows `path` with a hint.
@@ -3890,12 +3891,18 @@ fn serve_artifact_shares(params: &Value) -> Result<Value, String> {
     serde_json::to_value(crate::artifact_share::list(id)?).map_err(|e| e.to_string())
 }
 
-/// `{artifactId, expiry}` → the new link. Same request type as the HTTP route,
-/// so a missing `expiry` is refused here too rather than defaulted.
+/// `{artifactIds, title?, expiry}` → the new link (`artifactId` alone is still
+/// accepted). Same request type as the HTTP route, so a missing `expiry` is
+/// refused here too rather than defaulted.
 fn serve_artifact_share_create(params: &Value) -> Result<Value, String> {
     let req: crate::artifact_share::CreateShareReq = serde_json::from_value(params.clone())
         .map_err(|e| format!("bad artifact_share_create params: {e}"))?;
-    let link = crate::artifact_share::create(&req.artifact_id, req.expiry)?;
+    let link = crate::artifact_share::create(
+        &req.ids(),
+        req.title.as_deref(),
+        req.expiry,
+        crate::artifact_share::ShareCreator::ui(),
+    )?;
     serde_json::to_value(link).map_err(|e| e.to_string())
 }
 
