@@ -8,6 +8,7 @@ pub mod agy_hooks;
 pub mod agy_image;
 pub mod agy_source;
 pub mod agy_usage;
+pub mod artifact_share;
 pub mod artifacts;
 pub mod ask_definition;
 pub mod ask_preempt;

@@ -1020,6 +1020,26 @@ const DICT: Record<string, string> = {
   "缓存并播放": "Buffer and play",
   "要先把整份缓存到手机才能播，{0}。": "Playing it means buffering the whole {0} onto the phone first.",
   "点一下取消": "Tap to cancel",
+  // Artifact share links
+  分享链接: "Share link",
+  "拿到链接的人无需登录即可只读查看这份产出。":
+    "Anyone with the link can view this deliverable read-only, without signing in.",
+  有效期: "Expires after",
+  "1 天": "1 day",
+  "7 天": "7 days",
+  "30 天": "30 days",
+  永不过期: "Never expires",
+  "到期：{0}": "Expires {0}",
+  创建链接: "Create link",
+  先选有效期: "Pick an expiry first",
+  已有链接: "Active links",
+  还没有分享链接: "No share links yet",
+  没有其他链接: "No other links",
+  撤销链接: "Revoke",
+  "撤销中…": "Revoking…",
+  "撤销后这个链接立刻失效，确定？": "The link stops working immediately once revoked. Continue?",
+  "主机未配置公网地址（FLEET_PUBLIC_BASE_URL），请在路径前加上主机的公网地址":
+    "The host has no public address configured (FLEET_PUBLIC_BASE_URL). Prefix this path with the host's public address.",
   // "Cancelled" is already defined above — reuse it.
   // "Load failed" already defined elsewhere — reuse it.
 

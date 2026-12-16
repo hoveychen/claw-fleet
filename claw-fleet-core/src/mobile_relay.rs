@@ -2934,6 +2934,9 @@ pub fn serve_request(method: &str, params: &Value) -> Result<Value, String> {
         "library_thumb" => serve_library_thumb(params),
         "wiki_doc" => serve_wiki_doc(params),
         "artifact_get" => serve_artifact_get(params),
+        "artifact_shares" => serve_artifact_shares(params),
+        "artifact_share_create" => serve_artifact_share_create(params),
+        "artifact_share_revoke" => serve_artifact_share_revoke(params),
         "library_search" => serve_library_search(params),
         "library_ingest_batches" => serve_library_ingest_batches(params),
         "library_ingest_batch" => serve_library_ingest_batch(params),
@@ -3878,6 +3881,33 @@ pub const MAX_ARTIFACT_FRAME_BYTES: u64 = 16 * 1024 * 1024;
 // Every artifact's metadata. Small enough to send whole: the list carries no
 // bytes, only the cards the phone renders (and `sizeBytes`, which is what lets
 // the client decide *before* asking whether a blob is fetchable at all).
+/// One artifact's active public share links (`{id}`), newest first. The
+/// phone cannot derive the server's public origin from the relay, so each link
+/// carries `url` only when the host has `FLEET_PUBLIC_BASE_URL`; otherwise the
+/// client shows `path` with a hint.
+fn serve_artifact_shares(params: &Value) -> Result<Value, String> {
+    let id = params.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+    serde_json::to_value(crate::artifact_share::list(id)?).map_err(|e| e.to_string())
+}
+
+/// `{artifactId, expiry}` → the new link. Same request type as the HTTP route,
+/// so a missing `expiry` is refused here too rather than defaulted.
+fn serve_artifact_share_create(params: &Value) -> Result<Value, String> {
+    let req: crate::artifact_share::CreateShareReq = serde_json::from_value(params.clone())
+        .map_err(|e| format!("bad artifact_share_create params: {e}"))?;
+    let link = crate::artifact_share::create(&req.artifact_id, req.expiry)?;
+    serde_json::to_value(link).map_err(|e| e.to_string())
+}
+
+fn serve_artifact_share_revoke(params: &Value) -> Result<Value, String> {
+    let token = params
+        .get("token")
+        .and_then(|v| v.as_str())
+        .ok_or("missing token")?;
+    crate::artifact_share::revoke(token)?;
+    Ok(serde_json::json!({}))
+}
+
 fn serve_artifact_list(_params: &Value) -> Result<Value, String> {
     serde_json::to_value(crate::artifacts::list()).map_err(|e| e.to_string())
 }

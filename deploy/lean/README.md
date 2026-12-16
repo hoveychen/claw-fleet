@@ -72,6 +72,41 @@ a 400 that points at the upload route — see
 | `FOXY_VAULT_URL` | no | Vault URL printed in the pairing hint when the container is unpaired. Informational only — `pair` takes it as a flag. |
 | `FOXY_AGENT` | no | `0` disables starting the cred-store agent even when paired. |
 | `FOXY_AGENT_PORT` | no | Loopback port for the agent's local API, default `8765`. |
+| `FLEET_PUBLIC_BASE_URL` | no | The origin the outside world reaches this container at, e.g. `https://fleet.example.com` (no trailing slash). When set, artifact share links come back as full URLs — required for the phone (over the relay) to show a clickable link; without it the phone shows the bare `/share/<token>` path with a hint. Also used for ACP `resource_link`s. |
+
+## Public share links (`/share/*`)
+
+From the artifact preview (browser build and phone), a user can create a
+read-only public link to **one** artifact: `https://<host>/share/<token>`. The
+expiry (1 day / 7 days / 30 days / never) must be picked at creation; each link
+can be revoked. The desktop app does not offer it — its local server is not
+reachable from outside.
+
+- The token is 32 random bytes in the path; the URL *is* the credential, so
+  Fleet answers `/share/*` **without** a bearer token (`routes::is_tokenless`).
+  Unknown, revoked, expired, or deleted-artifact tokens all answer a bare 404.
+- HTML/SVG and anything that is not passive media is served with
+  `Content-Security-Policy: sandbox` (scripts off, opaque origin) and
+  `X-Content-Type-Options: nosniff`, because the page shares an origin with the
+  admin UI. Interactive HTML artifacts therefore render static over a share
+  link.
+- Link records live in `~/.fleet/artifact-shares.json` (on the state volume).
+- Managing links (`/artifact_shares`, `/artifact_share_create`,
+  `/artifact_share_revoke`) is admin-only.
+
+**Webui mode (`FLEET_WEB_ROOT` set) needs a gateway rule.** `fleet webui` has no
+authentication of its own, so the auth gateway in front of it decides who gets
+in — and Fleet cannot open a hole in *your* gateway. For share links to work for
+people outside, configure the gateway to let these prefixes through
+unauthenticated, and keep everything else behind login:
+
+- `/share/*` — share links.
+- `/decision_asset/*` — only if ACP clients use URL-mode elicitations (a
+  decision card with HTML/images opens in the client's browser). The card id in
+  the path is a per-question UUID.
+
+API-only mode (`fleet serve`) needs nothing extra: both prefixes are already
+admitted without a token there.
 
 ## Credentials in practice: pair this container to the vault
 

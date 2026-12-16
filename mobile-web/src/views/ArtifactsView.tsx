@@ -44,6 +44,8 @@ import styles from "./ArtifactsView.module.css";
 import { AppHeader } from "./AppHeader";
 import { PreviewBody, type PreviewSource } from "./ArtifactPreviewBody";
 import { ZipBrowser } from "./ZipBrowser";
+import { ArtifactShareSheet } from "./ArtifactShareSheet";
+import { Presence } from "../Presence";
 import { SkeletonCard, SkeletonText } from "./loading";
 
 /** Icon per artifact kind; the library list uses it too. */
@@ -89,6 +91,8 @@ export function ArtifactDetail({
   // rather than by the open-the-detail effect.
   const [mediaUrl, setMediaUrl] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  // The public share-link sheet (artifactShares.ts).
+  const [linkSheet, setLinkSheet] = useState(false);
   const kind = previewKind(artifact);
 
   // The preview is a floating layer on top of the artifact list body, so it
@@ -339,8 +343,18 @@ export function ArtifactDetail({
                 ? t("准备中…")
                 : t("下载中 {0}%", progress)}
           </button>
+          <button className={styles.action} disabled={!client} onClick={() => setLinkSheet(true)}>
+            {t("分享链接")}
+          </button>
         </div>
       </div>
+      <Presence when={linkSheet}>
+        <ArtifactShareSheet
+          artifactId={artifact.id}
+          client={client}
+          onClose={() => setLinkSheet(false)}
+        />
+      </Presence>
     </div>
   );
 }

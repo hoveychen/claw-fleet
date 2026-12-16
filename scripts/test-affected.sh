@@ -37,6 +37,9 @@ CORE_GUARD_FILTERS=(
   # Any guidance module (task_roles_guidance, prd_discipline, ...) can push the
   # codex blocks over this size guard.
   "codex_guidance::tests::all_four_blocks_fit_under_agents_md_budget"
+  # Security boundary: routes.rs owns is_public/is_tokenless, the assertions
+  # that keep admin routes off both live in hooks_server/auth.rs.
+  "hooks_server::auth::"
 )
 CORE_GUARD_TESTS=(
   mobile_relay_drift_guard

@@ -1,0 +1,159 @@
+/* Sits above the full-screen artifact preview; same bottom-sheet shape as DirPicker. */
+.backdrop {
+  composes: overlay_enter from "../motion.module.css";
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  background: rgba(0, 0, 0, 0.55);
+  display: flex;
+  align-items: flex-end;
+}
+
+.sheet {
+  composes: sheet_enter from "../motion.module.css";
+  width: 100%;
+  background: var(--color-bg-secondary);
+  border-top: 1px solid var(--color-border-strong);
+  border-radius: 16px 16px 0 0;
+  padding: 14px;
+  padding-bottom: calc(14px + env(safe-area-inset-bottom));
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 80vh;
+  overflow-y: auto;
+}
+
+.head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.title {
+  font-size: var(--t-body, 16px);
+  font-weight: 600;
+  color: var(--color-text);
+}
+
+.close {
+  background: none;
+  border: none;
+  color: var(--color-text-dim);
+  padding: 4px;
+  display: flex;
+}
+
+.sub,
+.hint,
+.empty {
+  font-size: var(--t-aux, 12px);
+  line-height: 1.5;
+  color: var(--color-text-dim);
+}
+
+.label {
+  font-size: var(--t-aux, 12px);
+  font-weight: 600;
+  color: var(--color-text-secondary);
+  margin-top: 4px;
+}
+
+.expiries {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+}
+
+.chip {
+  padding: 8px 4px;
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  background: var(--color-bg-input);
+  color: var(--color-text);
+  font-size: 13px;
+}
+
+.chipOn {
+  border-color: var(--color-accent);
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+  font-weight: 600;
+}
+
+.create {
+  padding: 10px 12px;
+  border: none;
+  border-radius: 8px;
+  background: var(--color-accent);
+  color: #fff; /* accent is a deep orange in both themes, white text reads on it */
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.create:disabled {
+  opacity: 0.45;
+}
+
+.error {
+  font-size: var(--t-aux, 12px);
+  color: var(--color-error);
+}
+
+.list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.link {
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  background: var(--color-bg-input);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.linkLine {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.linkText {
+  flex: 1;
+  min-width: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: var(--t-aux, 12px);
+  color: var(--color-text);
+  word-break: break-all;
+  user-select: text;
+}
+
+.copy {
+  flex: none;
+  padding: 6px;
+}
+
+.linkMeta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--color-text-dim);
+}
+
+.revoke {
+  border: none;
+  background: none;
+  padding: 4px 0 4px 8px;
+  color: var(--color-error);
+  font-size: 12px;
+}
+
+.revoke:disabled {
+  opacity: 0.45;
+}

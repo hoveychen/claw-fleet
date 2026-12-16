@@ -18,6 +18,7 @@ import {
   FolderPlus,
   History,
   Image as ImageIcon,
+  Link2,
   LayoutGrid,
   Music,
   Package,
@@ -61,6 +62,7 @@ import { EmptyState } from "./EmptyState";
 import { TextBlock } from "./blocks/TextBlock";
 import styles from "./ArtifactsView.module.css";
 import { ZoomableImage } from "./ZoomableImage";
+import { ArtifactShares } from "./ArtifactShares";
 
 /** Mirrors `claw_fleet_core::artifacts::Artifact`. */
 export interface Artifact {
@@ -1904,6 +1906,14 @@ export function ArtifactDetail({
   useEffect(() => setFolder(artifact.path), [artifact.id, artifact.path]);
   useEffect(() => setPreviewVersion(null), [artifact.id, artifact.currentVersion]);
 
+  // Public share links exist only in the browser build: a link served by the
+  // desktop's local server would point at a machine nobody outside can reach.
+  // `isWebBuild()`, not `!isTauriHost()`: the web transport installs
+  // `__TAURI_INTERNALS__` itself, so that probe reads "desktop" after boot.
+  const canShare = isWebBuild();
+  const [sharing, setSharing] = useState(false);
+  useEffect(() => setSharing(false), [artifact.id]);
+
   // Whether the two OS-level actions can do anything here. Deliberately a
   // synchronous host predicate and NOT the answer of an `invoke`: they used to
   // hang off an `artifact_local_path` call whose failure branch was a bare
@@ -2019,6 +2029,16 @@ export function ArtifactDetail({
               </button>
             </>
           )}
+          {canShare && (
+            <button
+              className={styles.action}
+              onClick={() => setSharing((v) => !v)}
+              aria-expanded={sharing}
+            >
+              <Link2 size={12} strokeWidth={1.5} />
+              {t("artifacts.share", "分享链接")}
+            </button>
+          )}
           <button
             className={`${styles.action} ${styles.action_danger}`}
             onClick={() => void doDelete()}
@@ -2087,6 +2107,7 @@ export function ArtifactDetail({
             if (note !== artifact.note) onPatch(artifact.id, { note });
           }}
         />
+        {canShare && sharing && <ArtifactShares artifactId={artifact.id} onError={onError} />}
         {artifact.versions.length > 1 && (
           <ArtifactVersions
             artifact={artifact}

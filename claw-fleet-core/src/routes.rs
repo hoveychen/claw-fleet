@@ -47,6 +47,13 @@ pub const ARTIFACT_FOLDER_ZIP_PLAN: &str = "/artifact_folder_zip_plan";
 pub const ARTIFACT_FOLDER_CREATE: &str = "/artifact_folder_create";
 pub const ARTIFACT_FOLDER_DELETE: &str = "/artifact_folder_delete";
 pub const ARTIFACT_FOLDER_RENAME: &str = "/artifact_folder_rename";
+/// Public share links for one artifact (see `crate::artifact_share`). These
+/// three manage links and are admin-only — deliberately NOT on [`is_public`]'s
+/// scoped whitelist. `/artifact_shares?id=` lists a given artifact's active
+/// links; create takes `{artifactId, expiry}` and refuses a missing expiry.
+pub const ARTIFACT_SHARES: &str = "/artifact_shares";
+pub const ARTIFACT_SHARE_CREATE: &str = "/artifact_share_create";
+pub const ARTIFACT_SHARE_REVOKE: &str = "/artifact_share_revoke";
 pub const AUDIT: &str = "/audit";
 /// The three host-settings pairs the Settings panel reads and writes: GET
 /// returns the current config, POST saves it and answers with the stored value.
@@ -428,6 +435,31 @@ pub const WIKI_ASSET_PREFIX: &str = "/wiki_asset/";
 /// percent-encoding to stay in one segment.
 pub const DECISION_ASSET_PREFIX: &str = "/decision_asset/";
 
+/// Prefix arm: `/share/<token>` — one artifact's bytes behind a public share
+/// link. No login: the unguessable token in the path is the capability (see
+/// [`is_tokenless`] and `crate::artifact_share`).
+pub const SHARE_PREFIX: &str = "/share/";
+
+/// Paths `auth::authorize` admits with no bearer token at all, because the
+/// path itself carries an unguessable capability and the URL is meant to be
+/// opened in a plain browser that has no token to send.
+///
+/// - [`SHARE_PREFIX`] — the token is 32 random bytes; the handler 404s every
+///   unknown, revoked or expired one alike and serves HTML/SVG under
+///   `Content-Security-Policy: sandbox` so a shared page cannot script the
+///   origin it is served from.
+/// - [`DECISION_ASSET_PREFIX`] — the card id is a per-question UUID, opened by
+///   an ACP client's browser for a URL-mode elicitation (see `is_public`). The
+///   handler (`mcp_ipc::read_decision_asset`) rejects `/`, `\` and `..` in the
+///   id segments and canonicalizes the relative path under the card's own
+///   directory in `~/.fleet/decision-assets`.
+///
+/// This is the single source of truth for tokenless access; widening it is a
+/// security decision, not a routing one.
+pub fn is_tokenless(path: &str) -> bool {
+    path.starts_with(SHARE_PREFIX) || path.starts_with(DECISION_ASSET_PREFIX)
+}
+
 /// Public API surface exposed to per-customer **scoped** tokens in the Fleet
 /// Cloud deployment (one customer per container).
 ///
@@ -467,7 +499,8 @@ pub fn is_public(path: &str) -> bool {
         // to put HTML in a form. The card id in the path is a per-question
         // UUID, so the URL is an unguessable capability: a client's browser can
         // open it without a bearer token riding in the query string, where it
-        // would land in history and proxy logs. The handler already confines
+        // would land in history and proxy logs — which only works because the
+        // prefix is also in `is_tokenless`. The handler already confines
         // itself to `~/.fleet/decision-assets`.
         || path.starts_with(DECISION_ASSET_PREFIX)
 }
