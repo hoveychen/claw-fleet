@@ -219,7 +219,8 @@ pub fn block_reason(payload: &StopPayload, is_headless: bool) -> Option<String> 
 
     let mut out = String::from(
         "⚠️ Fleet 后台任务守卫：本会话是 headless (`claude -p`) 进程——\
-         **turn 一结束，进程立刻退出**，没有任何东西能在之后唤醒你。\n\n",
+         turn 结束后进程会**一直挂着等后台任务跑完**（Fleet 取消了等待上限），\
+         这期间会话一直显示运行中、占着这个会话；任务永不结束，会话就永远挂起。\n\n",
     );
 
     if !running.is_empty() {
@@ -230,7 +231,7 @@ pub fn block_reason(payload: &StopPayload, is_headless: bool) -> Option<String> 
             .join("\n");
         out.push_str(&format!(
             "你还有 {n} 个后台任务在运行：\n\n{listing}\n\n\
-             它们会在约 5 秒后被终止，输出永久丢失，你承诺的「稍后汇报」永远不会发生。\n\n\
+             别把「等它们」留给回合之外：要么当场拿到结果，要么交给 Fleet 的等待机制。\n\n\
              请四选一：\n\
              1. **前台等待**：直接用不带 `run_in_background` 的 Bash 跑等待循环（或 BashOutput 轮询到任务结束），\
              把结果拿到手再收尾——进程活着，任务才活着。\n\

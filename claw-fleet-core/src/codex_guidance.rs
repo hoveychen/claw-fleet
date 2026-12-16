@@ -340,6 +340,13 @@ running. When the wait is countable (steps done, items processed, jobs green), \
 pass `--progress '<command>'`: its first stdout line (`3/8`, `42%` or a short \
 status) is shown to the boss as live progress on every poll — display only, it \
 never fires or wakes you.\n\
+- **Native sub-agents (`spawn_agent`) do not outlive your turn**: `codex \
+exec` interrupts every sub-agent still running the moment your turn \
+completes, and a later resume cannot recover its result. If you spawn one, \
+keep calling `wait_agent` until each has delivered its final answer before \
+you end the turn. For long or parallel work start a Fleet sub-task with \
+`fleet__spawn` instead and wait on it with `fleet watch create --sessions` \
+(next item).\n\
 - **To wait for other sessions to finish** (any engine, handoff chains \
 followed, failures reported at once): `fleet watch create --sessions \
 <id1>,<id2> [--mode all|any]` instead of `--until`; `fleet watch add/remove \
@@ -1145,6 +1152,10 @@ mod tests {
         assert!(
             g.contains("fleet watch create --sessions") && g.contains("fleet watch add/remove"),
             "must teach waiting on other sessions"
+        );
+        assert!(
+            g.contains("spawn_agent") && g.contains("wait_agent") && g.contains("fleet__spawn"),
+            "must warn that native sub-agents die with the exec turn unless waited on"
         );
         assert!(
             g.contains("on BOTH branches") && g.contains("side-effect free") && g.contains("--expect-by")
