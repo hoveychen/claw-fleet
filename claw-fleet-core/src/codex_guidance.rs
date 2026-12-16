@@ -1324,10 +1324,15 @@ mod tests {
         // with main already ~120 bytes under 34_000. Raised to 35_000 when
         // the native sub-agent warning (exec kills spawn_agent children at
         // turn end) landed with main already close under 34_500.
+        //
+        // The model sheet is measured with every harness listed, not through
+        // the live probe in `render_codex_model_block`: that one renders a
+        // shorter sheet on machines with fewer harnesses, so the guard only
+        // went red on some machines. The full sheet is the worst case.
         let prd = render_codex_prd_block("老板", "zh");
         let ix = render_codex_interaction_block("老板", "zh");
         let wiki = render_codex_wiki_block("zh");
-        let model = render_codex_model_block("zh");
+        let model = crate::model_catalog::render_sheet_with("zh", |_| true);
         let total = prd.len() + ix.len() + wiki.len() + model.len();
         assert!(
             total < 35_000,

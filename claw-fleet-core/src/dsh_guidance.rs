@@ -1470,14 +1470,21 @@ mod tests {
         // the same budget codex uses so Fleet's blocks are never the reason a
         // repo's instructions get evicted. Raised from 30_000 to 30_500 when
         // the session-lease line landed with main ~10 bytes under 30_000 (still
-        // below codex's own guard).
+        // below codex's own guard). Raised to 31_000 when the GPT-6.3 Astra
+        // row (112 bytes) took the full sheet to 30_504.
+        //
+        // The model sheet is measured with every harness listed: the live
+        // `render_dsh_model_block` probes this machine, so a CI box with only
+        // some harnesses rendered a shorter sheet and stayed green while a
+        // machine with all four went red. The full sheet is the worst case
+        // (a machine with none detected falls back to it too).
         let prd = render_dsh_prd_block("老板", "zh");
         let ix = render_dsh_interaction_block("老板", "zh");
         let wiki = render_dsh_wiki_block("zh");
-        let model = render_dsh_model_block("zh");
+        let model = crate::model_catalog::render_sheet_with("zh", |_| true);
         let total = prd.len() + ix.len() + wiki.len() + model.len();
         assert!(
-            total < 30_500,
+            total < 31_000,
             "prd+interaction+wiki+model = {total} must stay well under dsh's 64 KiB \
 (prd {}, ix {}, wiki {}, model {})",
             prd.len(),
