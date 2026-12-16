@@ -65,10 +65,10 @@ const LOOPBACK_TIMEOUT: Duration = Duration::from_secs(60);
 /// images and wiki assets cards and docs embed — the capability set the phone
 /// already has over relay methods. Read-only GETs with a phone equivalent are
 /// in; routes that write files, change settings / guidance / skills / guard
-/// config, spawn processes or run shells are out. Note that "GET" is not a
-/// proxy for "read-only" here: `/interrupt`, `/stop` and
-/// `/daily_report/generate` are GETs with side effects, which is why this is an
-/// explicit list rather than a method rule.
+/// config, spawn processes or run shells are out. This is an explicit list
+/// rather than a method rule: the router's own method gate
+/// (`routes::POST_ONLY`) keeps side effects off GET, but plenty of POST routes
+/// are still out of scope for the tunnel.
 pub const HTTP_TUNNEL_ROUTES: &[(&str, &str)] = &[
     // ── Boot ────────────────────────────────────────────────────────────
     ("GET", crate::routes::HEALTH),

@@ -1242,6 +1242,13 @@ fn handle_request(
             }
         }
 
+        // Side-effect routes take POST only, so a cross-site GET (which
+        // origin_guard lets through) cannot trigger them — see routes::POST_ONLY.
+        if let Some(res) = method_gate(request.method(), path) {
+            let _ = request.respond(res);
+            return;
+        }
+
         // Handle SSE endpoint — takes over the connection. Cheap: it upgrades
         // and hands the stream to the broadcaster, so it does not pin a worker.
         if path == "/events" {
@@ -2321,6 +2328,21 @@ fn handle_request(
     }
 }
 
+/// 405 (with `Allow: POST`) for a non-POST request to a [`crate::routes::POST_ONLY`]
+/// route; `None` lets the request through to dispatch.
+fn method_gate(
+    method: &tiny_http::Method,
+    path: &str,
+) -> Option<tiny_http::Response<std::io::Empty>> {
+    if method == &tiny_http::Method::Post || !crate::routes::requires_post(path) {
+        return None;
+    }
+    Some(
+        tiny_http::Response::empty(405)
+            .with_header("Allow: POST".parse::<tiny_http::Header>().unwrap()),
+    )
+}
+
 fn parse_query(query_str: &str) -> std::collections::HashMap<String, String> {
     let mut map = std::collections::HashMap::new();
     for pair in query_str.split('&') {
@@ -2376,5 +2398,150 @@ mod presence_tests {
     fn noting_a_poll_makes_the_global_read_as_fresh() {
         note_decision_poll();
         assert!(decision_panel_polling());
+    }
+}
+
+#[cfg(test)]
+mod method_gate_tests {
+    use super::*;
+    use crate::routes;
+    use tiny_http::Method;
+
+    fn status(method: Method, path: &str) -> Option<u16> {
+        method_gate(&method, path).map(|r| r.status_code().0)
+    }
+
+    /// Routes that act on the host. Spelled out here rather than read back
+    /// from `POST_ONLY`, so dropping one from the list goes red.
+    const SIDE_EFFECT_ROUTES: &[&str] = &[
+        routes::STOP,
+        routes::INTERRUPT,
+        routes::INTERRUPT_AGENT_SESSION,
+        routes::SET_SOURCE_ENABLED,
+        routes::DAILY_REPORT_GENERATE,
+        routes::DAILY_REPORT_LESSONS,
+        routes::AUDIT_CHECK_UPDATE,
+        routes::APPLY_GUARD_HOOK,
+        routes::REMOVE_GUARD_HOOK,
+        routes::APPLY_PRD_MODE,
+        routes::APPLY_LESSONS,
+        routes::REMOVE_LESSONS,
+        routes::RECONCILE_CODEX_GUIDANCE,
+        routes::TEST_DECISION_END_TO_END,
+        routes::TEST_DECISION_VIA_CLAUDE_CLI,
+        routes::LOOP_CANCEL,
+        routes::SCHEDULE_CANCEL,
+        routes::ROUTINES,
+        routes::GUARD_RESPOND,
+        routes::FLEET_ASK_RESPOND,
+        routes::TASKS_ACCEPT,
+        routes::SESSION_TITLE,
+        routes::MANAGED_LESSON_REMOVE,
+        routes::ANALYZE,
+    ];
+
+    #[test]
+    fn side_effect_routes_refuse_every_method_but_post() {
+        for &path in SIDE_EFFECT_ROUTES {
+            for m in [Method::Get, Method::Head, Method::Put, Method::Delete] {
+                assert_eq!(status(m.clone(), path), Some(405), "{m} {path} must be refused");
+            }
+            assert_eq!(status(Method::Post, path), None, "POST {path} must reach dispatch");
+        }
+    }
+
+    #[test]
+    fn refusal_names_post_as_the_allowed_method() {
+        let res = method_gate(&Method::Get, routes::STOP).expect("refused");
+        let allow = res
+            .headers()
+            .iter()
+            .find(|h| h.field.equiv("Allow"))
+            .map(|h| h.value.as_str().to_string());
+        assert_eq!(allow.as_deref(), Some("POST"));
+    }
+
+    #[test]
+    fn read_only_routes_keep_get() {
+        for path in [
+            routes::HEALTH,
+            routes::SESSIONS,
+            routes::MESSAGES,
+            "/events",
+            "/share/abc",
+            "/decision_asset/x/0/a.png",
+            routes::WIKI_FILE,
+            routes::ARTIFACT_BLOB,
+            routes::DAILY_REPORT,
+            // GET reads, POST writes: the handler splits on the method.
+            routes::AUTO_RESUME_CONFIG,
+            routes::LLM_CONFIG,
+            routes::CLAUDE_BINARY_OVERRIDE,
+            routes::SKILL_SYNC,
+            routes::SESSION_EXPLAIN,
+        ] {
+            assert_eq!(status(Method::Get, path), None, "GET {path} must stay open");
+        }
+    }
+
+    /// Drift guard: a new route whose name says it acts (`APPLY_*`,
+    /// `*_DELETE`, `*_RESPOND`, …) must either be in `routes::POST_ONLY` or
+    /// have a `Method::Post` guard on its dispatch arm here. Otherwise a
+    /// cross-site GET can fire it — origin_guard only checks non-GET.
+    #[test]
+    fn every_action_named_route_is_post_gated() {
+        const VERBS: &[&str] = &[
+            "APPLY", "REMOVE", "RESPOND", "DELETE", "CANCEL", "SET", "UPSERT", "INSTALL",
+            "UNINSTALL", "UPDATE", "CREATE", "RENAME", "MOVE", "KILL", "RUN", "ROTATE",
+            "ACCEPT", "REOPEN", "ARCHIVE", "TOGGLE", "SAVE", "GENERATE", "CLEAR", "START",
+            "STOP", "UNDO", "DISMISS", "ADD", "UPLOAD", "KICK", "INPUT", "RESIZE", "PUSH",
+            "PULL", "CLONE", "ROLLBACK", "PUBLISH", "INTERRUPT", "ENQUEUE", "SPAWN", "REVOKE",
+            "DESCRIBE", "SUGGEST", "ANALYZE",
+        ];
+        // Named like an action but split on the method in the handler (GET
+        // reads the config, POST writes it).
+        const METHOD_SPLIT: &[&str] = &["AUTO_RESUME_CONFIG", "RESUME_TRIGGERS_CONFIG"];
+
+        let routes_src = include_str!("../routes.rs");
+        let dispatch: String = include_str!("mod.rs")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut missing = Vec::new();
+        for line in routes_src.lines() {
+            let Some(rest) = line.strip_prefix("pub const ") else { continue };
+            let Some((name, value)) = rest.split_once(": &str = \"") else { continue };
+            let path = value.trim_end_matches("\";");
+            if !name.split('_').any(|t| VERBS.contains(&t)) || METHOD_SPLIT.contains(&name) {
+                continue;
+            }
+            if routes::requires_post(path) {
+                continue;
+            }
+            let needle = format!("crate::routes::{name}");
+            let arms: Vec<&str> = dispatch
+                .match_indices(&needle)
+                .filter(|(i, _)| {
+                    !dispatch[i + needle.len()..]
+                        .starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                })
+                .map(|(i, _)| {
+                    let tail = &dispatch[i..];
+                    &tail[..tail.find("=>").unwrap_or(tail.len())]
+                })
+                .collect();
+            // Not dispatched by this router at all: nothing to gate.
+            if arms.is_empty() {
+                continue;
+            }
+            if !arms.iter().all(|arm| arm.contains("Method::Post")) {
+                missing.push(name.to_string());
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "action-named routes reachable by GET; add them to routes::POST_ONLY \
+             or guard their arm with Method::Post: {missing:?}"
+        );
     }
 }

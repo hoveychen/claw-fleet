@@ -442,7 +442,7 @@ export const LIVE_ROUTES: Record<string, (a: Record<string, unknown>) => LiveReq
   }),
 
   generate_daily_report: (a) => ({
-    method: "GET",
+    method: "POST",
     path: "/daily_report/generate",
     query: { date: q(a.date) },
   }),
@@ -693,21 +693,21 @@ export const LIVE_ROUTES: Record<string, (a: Record<string, unknown>) => LiveReq
   }),
 
   interrupt_agent_session: (a) => ({
-    method: "GET",
+    method: "POST",
     path: "/interrupt_agent_session",
     empty: true,
     query: { path: q(a.path) },
   }),
 
   interrupt_session: (a) => ({
-    method: "GET",
+    method: "POST",
     path: "/interrupt",
     empty: true,
     query: { pid: q(a.pid) },
   }),
 
   kill_session: (a) => ({
-    method: "GET",
+    method: "POST",
     path: "/stop",
     empty: true,
     query: { pid: q(a.pid), force: "false" },
