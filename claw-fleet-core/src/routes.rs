@@ -460,6 +460,97 @@ pub fn is_tokenless(path: &str) -> bool {
     path.starts_with(SHARE_PREFIX) || path.starts_with(DECISION_ASSET_PREFIX)
 }
 
+/// Routes with side effects whose dispatch arm does not check the method
+/// itself. The router answers anything but `POST` on these with 405 before
+/// dispatch (`hooks_server::serve`).
+///
+/// Why: `hooks_server::origin_guard` refuses cross-site *non-GET* requests, so
+/// a route that acts on GET could still be fired by a no-cors `<img>`/`fetch`
+/// from any page in the same browser — a scripted `/share/` page included —
+/// against a no-auth `fleet webui`. `/stop?pid=` killing a process is the
+/// example that motivated this.
+///
+/// Routes that split on the method themselves (GET reads, POST writes — the
+/// settings config pairs, `/llm/config`, `/claude_binary_override`,
+/// `/skill_sync`, `/session_explain`, `/mobile-relay/config`) are not listed;
+/// neither are arms already guarded with `if method == Post` in the router.
+pub const POST_ONLY: &[&str] = &[
+    // Process control.
+    INTERRUPT,
+    INTERRUPT_AGENT_SESSION,
+    STOP,
+    TEST_DECISION_END_TO_END,
+    TEST_DECISION_VIA_CLAUDE_CLI,
+    // Scheduling and projects.
+    ROUTINES,
+    LOOP_CANCEL,
+    SCHEDULE_CANCEL,
+    SCHEDULE_UPDATE,
+    PROJECTS_ARCHIVE,
+    // Host config, hooks and injected guidance.
+    SET_SOURCE_ENABLED,
+    APPLY_GUARD_HOOK,
+    REMOVE_GUARD_HOOK,
+    APPLY_ELICITATION_HOOK,
+    REMOVE_ELICITATION_HOOK,
+    APPLY_PLAN_APPROVAL_HOOK,
+    REMOVE_PLAN_APPROVAL_HOOK,
+    APPLY_INTERACTION_MODE,
+    REMOVE_INTERACTION_MODE,
+    APPLY_WIKI_GUIDANCE,
+    REMOVE_WIKI_GUIDANCE,
+    APPLY_MODEL_GUIDANCE,
+    REMOVE_MODEL_GUIDANCE,
+    APPLY_SESSION_TITLE_GUIDANCE,
+    REMOVE_SESSION_TITLE_GUIDANCE,
+    APPLY_PRD_MODE,
+    REMOVE_PRD_MODE,
+    APPLY_RECENT_SESSIONS,
+    REMOVE_RECENT_SESSIONS,
+    APPLY_NOTES_HINT,
+    REMOVE_NOTES_HINT,
+    APPLY_LESSONS,
+    REMOVE_LESSONS,
+    RECONCILE_CODEX_GUIDANCE,
+    // Answering decision cards, and their grants.
+    GUARD_RESPOND,
+    ELICITATION_RESPOND,
+    FLEET_ASK_RESPOND,
+    PLAN_APPROVAL_RESPOND,
+    PERMISSION_PROMPT_RESPOND,
+    A2UI_RENDER_RESPOND,
+    ELICITATION_UPLOAD,
+    PERMISSION_GRANTS_REMOVE,
+    GUARD_ALLOW_RULES_REMOVE,
+    // Task and session state.
+    TASKS_ACCEPT,
+    TASKS_REOPEN,
+    TASK_PROFILE_SET,
+    SUBTASKS_RESUME,
+    SESSION_MARK,
+    SESSION_TITLE,
+    SESSION_EXPLAIN_DISMISS,
+    // Audit rules.
+    AUDIT_CHECK_UPDATE,
+    AUDIT_RULES_TOGGLE,
+    AUDIT_RULES_SAVE,
+    AUDIT_RULES_DELETE,
+    // Report generation (writes the report store) and lessons.
+    DAILY_REPORT_GENERATE,
+    DAILY_REPORT_LESSONS,
+    DAILY_REPORT_APPEND_LESSON,
+    MANAGED_LESSON_REMOVE,
+    // Paid LLM calls on the host's key.
+    ANALYZE,
+    GUARD_ANALYZE,
+    AUDIT_RULES_SUGGEST,
+];
+
+/// Whether `path` is in [`POST_ONLY`].
+pub fn requires_post(path: &str) -> bool {
+    POST_ONLY.contains(&path)
+}
+
 /// Public API surface exposed to per-customer **scoped** tokens in the Fleet
 /// Cloud deployment (one customer per container).
 ///

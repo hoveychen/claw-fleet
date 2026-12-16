@@ -155,6 +155,35 @@ describe("live proxy route table", () => {
   });
 
   /**
+   * `hooks_server` answers 405 to anything but POST on `routes::POST_ONLY`
+   * (side-effect routes kept off GET so a cross-site page cannot fire them),
+   * so a mapper still sending GET there breaks that button in the web build.
+   */
+  it("uses POST for every route hooks_server serves POST-only", () => {
+    const routesRs = readFileSync(
+      join(__dirname, "..", "..", "..", "claw-fleet-core", "src", "routes.rs"),
+      "utf8",
+    );
+    const consts = new Map<string, string>();
+    for (const m of routesRs.matchAll(/pub const ([A-Z][A-Z0-9_]*): &str = "([^"]*)";/g)) {
+      consts.set(m[1], m[2]);
+    }
+    const block = routesRs.match(/pub const POST_ONLY: &\[&str\] = &\[([\s\S]*?)\];/);
+    expect(block).not.toBeNull();
+    const postOnly = new Set(
+      [...block![1].replace(/\/\/.*$/gm, "").matchAll(/([A-Z][A-Z0-9_]*)/g)].map((m) =>
+        consts.get(m[1]),
+      ),
+    );
+    expect(postOnly.has("/stop")).toBe(true);
+    const wrong = Object.entries(LIVE_ROUTES)
+      .map(([cmd, mapper]) => ({ cmd, req: mapper({}) }))
+      .filter(({ req }) => postOnly.has(req.path) && req.method !== "POST")
+      .map(({ cmd, req }) => `${cmd}: ${req.method} ${req.path}`);
+    expect(wrong).toEqual([]);
+  });
+
+  /**
    * `wikiFileUrl` builds an `<iframe src>` by hand, so it never passes through
    * `LIVE_ROUTES` and the test above cannot see it. It still needs the server
    * to answer, and specifically at a *prefix*: the published `index.html`

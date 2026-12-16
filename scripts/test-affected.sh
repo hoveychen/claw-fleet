@@ -40,6 +40,9 @@ CORE_GUARD_FILTERS=(
   # Security boundary: routes.rs owns is_public/is_tokenless, the assertions
   # that keep admin routes off both live in hooks_server/auth.rs.
   "hooks_server::auth::"
+  # routes.rs owns POST_ONLY; the drift guard over the router's arms lives in
+  # hooks_server/mod.rs.
+  "hooks_server::method_gate_tests::"
 )
 CORE_GUARD_TESTS=(
   mobile_relay_drift_guard
