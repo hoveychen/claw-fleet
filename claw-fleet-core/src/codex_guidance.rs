@@ -340,13 +340,9 @@ running. When the wait is countable (steps done, items processed, jobs green), \
 pass `--progress '<command>'`: its first stdout line (`3/8`, `42%` or a short \
 status) is shown to the boss as live progress on every poll — display only, it \
 never fires or wakes you.\n\
-- **Native sub-agents (`spawn_agent`) do not outlive your turn**: `codex \
-exec` interrupts every sub-agent still running the moment your turn \
-completes, and a later resume cannot recover its result. If you spawn one, \
-keep calling `wait_agent` until each has delivered its final answer before \
-you end the turn. For long or parallel work start a Fleet sub-task with \
-`fleet__spawn` instead and wait on it with `fleet watch create --sessions` \
-(next item).\n\
+- **Native sub-agents (`spawn_agent`) die when your turn ends** (resume \
+cannot recover them): `wait_agent` for every final answer before ending the \
+turn, or use `fleet__spawn` + `--sessions` (next item).\n\
 - **To wait for other sessions to finish** (any engine, handoff chains \
 followed, failures reported at once): `fleet watch create --sessions \
 <id1>,<id2> [--mode all|any]` instead of `--until`; `fleet watch add/remove \
@@ -1325,14 +1321,16 @@ mod tests {
         // ~32.5K (main already sat ~120 bytes under 32_000). Raised to 34_000
         // when the Fable 5.2 model row landed at 33_083. Raised to 34_500
         // when the session-lease line (dev boards held across turns) landed
-        // with main already ~120 bytes under 34_000.
+        // with main already ~120 bytes under 34_000. Raised to 35_000 when
+        // the native sub-agent warning (exec kills spawn_agent children at
+        // turn end) landed with main already close under 34_500.
         let prd = render_codex_prd_block("老板", "zh");
         let ix = render_codex_interaction_block("老板", "zh");
         let wiki = render_codex_wiki_block("zh");
         let model = render_codex_model_block("zh");
         let total = prd.len() + ix.len() + wiki.len() + model.len();
         assert!(
-            total < 34_500,
+            total < 35_000,
             "prd+interaction+wiki+model = {total} must stay well under 32 KiB \
 (prd {}, ix {}, wiki {}, model {})",
             prd.len(),
