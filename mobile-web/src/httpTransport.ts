@@ -331,6 +331,15 @@ export class HttpTransport implements FleetTransport {
     return this.connected;
   }
 
+  /** The server's absolute origin: the configured base for a direct device,
+   *  else the origin that served this page. Null if neither is absolute. */
+  get httpOrigin(): string | null {
+    const base = this.base;
+    if (/^https?:\/\//i.test(base)) return base;
+    const origin = globalThis.location?.origin;
+    return origin && /^https?:\/\//i.test(origin) ? origin : null;
+  }
+
   /** Display "where I connected to". For same-origin, it's the origin that served this
    *  page. For direct connection, it's that host's address (stripped of scheme and trailing
    *  slash, matching the relay convention). */

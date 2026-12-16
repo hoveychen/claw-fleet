@@ -942,3 +942,53 @@
   font-size: var(--font-size-xs);
   padding: 0 var(--space-7) var(--space-3);
 }
+
+/* ── Share links (web build only) ── */
+
+.share_hint {
+  padding: 0 var(--space-2);
+  color: var(--color-text-dim);
+  font-size: var(--font-size-2xs);
+}
+
+.share_url {
+  flex: 1;
+  min-width: 0;
+  padding: var(--space-1) var(--space-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--color-text);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-2xs);
+  text-decoration: none;
+}
+
+.share_url:hover {
+  text-decoration: underline;
+}
+
+.share_create {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-2) 0;
+}
+
+.share_label {
+  color: var(--color-text-dim);
+  font-size: var(--font-size-2xs);
+}
+
+/* The picked expiry. Nothing carries it until the user chooses. */
+.share_choice_on {
+  border-color: var(--color-accent);
+  background: var(--color-accent-soft);
+  color: var(--color-text);
+}
+
+.share_create .action:disabled {
+  opacity: 0.5;
+  cursor: default;
+}

@@ -151,6 +151,11 @@ export interface FleetTransport {
    *  display one line — that's exactly the kind of dependency that would drag relay into the
    *  same-origin build. */
   readonly endpointLabel: string;
+  /** Absolute origin of the Fleet server when this transport talks plain HTTP to
+   *  it (same-origin webui, or an HTTP direct device); absent over the relay,
+   *  where the phone does not know the server's own address. Used to turn a
+   *  server-relative path such as a share link's "/share/<token>" into a URL. */
+  readonly httpOrigin?: string | null;
   /** Send a data request to the host (pending_snapshot / task_plans / …). */
   request<T>(
     method: string,

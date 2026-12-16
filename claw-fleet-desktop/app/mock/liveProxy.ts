@@ -994,6 +994,27 @@ export const LIVE_ROUTES: Record<string, (a: Record<string, unknown>) => LiveReq
     body: { id: a.id, version: a.version },
   }),
 
+  // Read-only public share links. Web-only: there are no Tauri commands behind
+  // these, since a link minted by the desktop's local server is unreachable.
+  list_artifact_shares: (a) => ({
+    method: "GET",
+    path: "/artifact_shares",
+    query: { id: q(a.id) },
+  }),
+
+  create_artifact_share: (a) => ({
+    method: "POST",
+    path: "/artifact_share_create",
+    body: { artifactId: a.artifactId, expiry: a.expiry },
+  }),
+
+  revoke_artifact_share: (a) => ({
+    method: "POST",
+    path: "/artifact_share_revoke",
+    empty: true,
+    body: { token: a.token },
+  }),
+
   artifact_folder_zip_plan: (a) => ({
     method: "GET",
     path: "/artifact_folder_zip_plan",

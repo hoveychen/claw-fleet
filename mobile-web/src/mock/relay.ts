@@ -13,6 +13,7 @@
 import { RelayClient, type RelayHandlers } from "../relay";
 import type { DecisionKind, PlanNode, ProcRecord } from "../types";
 import type { ExplainRecord, ExplainRequest } from "../generated/types";
+import type { ShareLink } from "../artifactShares";
 import {
   MOCK_ARTIFACTS,
   MOCK_ATTACHMENT_BYTES,
@@ -148,6 +149,7 @@ export class MockRelayClient extends RelayClient {
    *  canned answer in over a couple of seconds so the pane's growing-text
    *  path is exercised without a host to fork on. */
   private mockExplains = new Map<string, ExplainRecord>();
+  private mockShares: ShareLink[] = [];
 
   constructor(handlers: RelayHandlers) {
     super("mock-secret", handlers);
@@ -438,6 +440,42 @@ export class MockRelayClient extends RelayClient {
         const a = mockArtifactRecord(id) ?? MOCK_ARTIFACTS.find((x) => x.id === id);
         if (!a) throw new Error(`no such artifact: ${id}`);
         return a;
+      }
+      // Share links live in memory for the demo. Every other one comes back
+      // without a `url`, so both the full-link and the bare-path-plus-hint
+      // rendering show up in screenshots.
+      case "artifact_shares": {
+        const id = String(params?.id ?? "");
+        const now = Date.now();
+        return this.mockShares
+          .filter((s) => s.artifactId === id && !s.revoked && (s.expiresMs == null || s.expiresMs > now))
+          .sort((a, b) => b.createdMs - a.createdMs);
+      }
+      case "artifact_share_create": {
+        const days: Record<string, number | null> = { "1d": 1, "7d": 7, "30d": 30, never: null };
+        const expiry = String(params?.expiry ?? "");
+        if (!(expiry in days)) throw new Error(`invalid expiry: ${expiry || "(missing)"}`);
+        const createdMs = Date.now();
+        const d = days[expiry];
+        const token = `mock${createdMs.toString(36)}${this.mockShares.length}`;
+        const path = `/share/${token}`;
+        const link = {
+          token,
+          artifactId: String(params?.artifactId ?? ""),
+          createdMs,
+          expiresMs: d == null ? null : createdMs + d * 86_400_000,
+          revoked: false,
+          path,
+          url: this.mockShares.length % 2 === 0 ? `https://fleet.example.com${path}` : null,
+        };
+        this.mockShares.push(link);
+        return link;
+      }
+      case "artifact_share_revoke": {
+        const token = String(params?.token ?? "");
+        const s = this.mockShares.find((x) => x.token === token);
+        if (s) s.revoked = true;
+        return {};
       }
       // A 1x1 red PNG, so the image preview path renders something real rather
       // than an empty <img> that looks the same as a broken blob URL.

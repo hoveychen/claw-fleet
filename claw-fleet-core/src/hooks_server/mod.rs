@@ -1283,6 +1283,12 @@ fn handle_request(
                 route_decision_asset_prefix(ctx, request, &query, json_header, path)
             }
 
+            // ── /share/<token> — a public share link's artifact bytes. Reached
+            // without a token (routes::is_tokenless); 404 for every failure.
+            _ if path.starts_with(crate::routes::SHARE_PREFIX) => {
+                route_share(ctx, request, &query, json_header, path)
+            }
+
             crate::routes::SETUP_STATUS => {
                 route_setup_status(ctx, request, &query, json_header, path)
             }
@@ -1454,6 +1460,20 @@ fn handle_request(
                 if request.method() == &tiny_http::Method::Post =>
             {
                 route_artifact_folder_rename(ctx, request, &query, json_header, path)
+            }
+
+            // Share-link management (admin-only; the public read is the
+            // `/share/` prefix arm above).
+            crate::routes::ARTIFACT_SHARES => {
+                route_artifact_shares(ctx, request, &query, json_header, path)
+            }
+
+            crate::routes::ARTIFACT_SHARE_CREATE if request.method() == &tiny_http::Method::Post => {
+                route_artifact_share_create(ctx, request, &query, json_header, path)
+            }
+
+            crate::routes::ARTIFACT_SHARE_REVOKE if request.method() == &tiny_http::Method::Post => {
+                route_artifact_share_revoke(ctx, request, &query, json_header, path)
             }
 
             crate::routes::LIBRARY_TREE => route_library_tree(ctx, request, &query, json_header, path),

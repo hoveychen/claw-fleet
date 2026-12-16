@@ -515,17 +515,7 @@ pub(crate) fn route_artifact_blob(
     let id = decoded(query, "id");
     // `&version=v2` pins the response to one version; absent means current.
     let version = decoded(query, "version");
-    let range = request
-        .headers()
-        .iter()
-        .find(|h| h.field.equiv("Range"))
-        .and_then(|h| crate::artifacts::parse_range_header(h.value.as_str()));
-    let if_none_match = request
-        .headers()
-        .iter()
-        .find(|h| h.field.equiv("If-None-Match"))
-        .map(|h| h.value.as_str().to_string())
-        .unwrap_or_default();
+    let (range, if_none_match) = range_and_etag(&request);
 
     let version = if version.is_empty() {
         None
@@ -539,17 +529,33 @@ pub(crate) fn route_artifact_blob(
     } else {
         crate::artifacts::read_version_bytes(&id, version, range)
     };
+    respond_blob(request, result, range.is_some(), &if_none_match, Vec::new());
+}
+
+/// Answer a blob read: `304` on a matching `If-None-Match`, else `200`/`206`
+/// with the bytes, `416` for a range past EOF, `404` for anything else.
+/// `extra` headers ride on every response that carries bytes or a 304 —
+/// `/share/` uses them for its sandbox and nosniff headers.
+fn respond_blob(
+    request: tiny_http::Request,
+    result: Result<crate::artifacts::ArtifactBytes, String>,
+    ranged: bool,
+    if_none_match: &str,
+    extra: Vec<tiny_http::Header>,
+) {
     match result {
         Ok(blob) => {
             // Ahead of the range branch: RFC 9110 has If-None-Match win over
             // Range, and a client holding the current bytes wants neither.
-            if etag_matches(&if_none_match, &blob.etag) {
-                let _ = request.respond(
-                    tiny_http::Response::empty(304)
-                        .with_header(header("ETag", &blob.etag))
-                        .with_header(header("Cache-Control", "private, no-cache"))
-                        .with_header(header("Accept-Ranges", "bytes")),
-                );
+            if etag_matches(if_none_match, &blob.etag) {
+                let mut resp = tiny_http::Response::empty(304)
+                    .with_header(header("ETag", &blob.etag))
+                    .with_header(header("Cache-Control", "private, no-cache"))
+                    .with_header(header("Accept-Ranges", "bytes"));
+                for h in extra {
+                    resp.add_header(h);
+                }
+                let _ = request.respond(resp);
                 return;
             }
             let mut resp = tiny_http::Response::from_data(blob.bytes)
@@ -563,11 +569,14 @@ pub(crate) fn route_artifact_blob(
                     &format!("bytes {start}-{end}/{}", blob.total_size),
                 ));
             }
+            for h in extra {
+                resp.add_header(h);
+            }
             let _ = request.respond(resp);
         }
         // A range that starts past EOF is the one error worth distinguishing:
         // 416 tells the client to re-ask, 404 tells it to give up.
-        Err(e) if range.is_some() && e.contains("past end of") => {
+        Err(e) if ranged && e.contains("past end of") => {
             let _ = request.respond(
                 tiny_http::Response::empty(416).with_header(header("Accept-Ranges", "bytes")),
             );
@@ -576,6 +585,174 @@ pub(crate) fn route_artifact_blob(
             let _ = request.respond(tiny_http::Response::empty(404));
         }
     }
+}
+
+fn range_and_etag(request: &tiny_http::Request) -> (Option<(u64, u64)>, String) {
+    let range = request
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("Range"))
+        .and_then(|h| crate::artifacts::parse_range_header(h.value.as_str()));
+    let if_none_match = request
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("If-None-Match"))
+        .map(|h| h.value.as_str().to_string())
+        .unwrap_or_default();
+    (range, if_none_match)
+}
+
+// ── Public share links ───────────────────────────────────────────────────────
+
+/// `GET /share/<token>` — one artifact's current bytes, no login.
+///
+/// Reached without a bearer token (`routes::is_tokenless`), so everything
+/// here assumes a hostile caller: every failure — malformed, unknown, revoked,
+/// expired, artifact deleted — is the same empty `404`, and the bytes are
+/// served same-origin with the admin UI, which is why [`share_headers`]
+/// sandboxes anything that could run script.
+pub(crate) fn route_share(
+    ctx: &ServeCtx,
+    request: tiny_http::Request,
+    query: &std::collections::HashMap<String, String>,
+    json_header: tiny_http::Header,
+    path: &str,
+) {
+    if request.method() != &tiny_http::Method::Get && request.method() != &tiny_http::Method::Head
+    {
+        let _ = request.respond(tiny_http::Response::empty(404));
+        return;
+    }
+    let token = &path[crate::routes::SHARE_PREFIX.len()..];
+    let artifact = match crate::artifact_share::resolve(token) {
+        Ok(a) => a,
+        Err(_) => {
+            let _ = request.respond(tiny_http::Response::empty(404));
+            return;
+        }
+    };
+    let (range, if_none_match) = range_and_etag(&request);
+    let result = crate::artifacts::read_version_bytes(&artifact.id, None, range);
+    respond_blob(
+        request,
+        result,
+        range.is_some(),
+        &if_none_match,
+        share_headers(&artifact.mime, &artifact.name),
+    );
+}
+
+/// Headers every `/share/` response carries.
+///
+/// `Content-Security-Policy: sandbox` (no tokens — in particular no
+/// `allow-same-origin`, and no `allow-scripts`) gives the document an opaque
+/// origin with script disabled. Without it a shared HTML or SVG would run with
+/// the webui's origin, and in `fleet webui` mode (no auth) a script could call
+/// every admin route. It is applied to everything except the passive media
+/// types a browser renders in its own viewer — an allowlist, so an unknown or
+/// XML-ish type is sandboxed by default. PDF is exempt because Chrome refuses
+/// to render a PDF in a sandboxed document.
+pub(crate) fn share_headers(mime: &str, name: &str) -> Vec<tiny_http::Header> {
+    let mut out = vec![
+        header("X-Content-Type-Options", "nosniff"),
+        header("Referrer-Policy", "no-referrer"),
+        header("Content-Disposition", &inline_disposition(name)),
+    ];
+    if !is_passive_media(mime) {
+        out.push(header("Content-Security-Policy", "sandbox"));
+    }
+    out
+}
+
+fn is_passive_media(mime: &str) -> bool {
+    let m = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    if m == "image/svg+xml" {
+        return false;
+    }
+    m == "application/pdf"
+        || m.starts_with("image/")
+        || m.starts_with("video/")
+        || m.starts_with("audio/")
+}
+
+/// `inline; filename="<ascii>"; filename*=UTF-8''<pct-encoded>` — the ASCII
+/// form for old clients, RFC 5987 for the real (often CJK) name.
+fn inline_disposition(name: &str) -> String {
+    let ascii: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii() && c != '"' && c != '\\' && !c.is_control() {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let encoded: String = name
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect();
+    format!("inline; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")
+}
+
+/// `GET /artifact_shares?id=…` — active share links, newest first; every
+/// artifact's when `id` is absent. Admin-only.
+pub(crate) fn route_artifact_shares(
+    ctx: &ServeCtx,
+    request: tiny_http::Request,
+    query: &std::collections::HashMap<String, String>,
+    json_header: tiny_http::Header,
+    path: &str,
+) {
+    let id = decoded(query, "id");
+    let id = if id.is_empty() { None } else { Some(id.as_str()) };
+    respond_json_result(request, json_header, crate::artifact_share::list(id));
+}
+
+/// `POST /artifact_share_create` — `{artifactId, expiry}`; a missing or
+/// unknown `expiry` is a 400, never a default. Admin-only.
+pub(crate) fn route_artifact_share_create(
+    ctx: &ServeCtx,
+    mut request: tiny_http::Request,
+    query: &std::collections::HashMap<String, String>,
+    json_header: tiny_http::Header,
+    path: &str,
+) {
+    let created = read_body(&mut request)
+        .and_then(|b| {
+            serde_json::from_slice::<crate::artifact_share::CreateShareReq>(&b)
+                .map_err(|e| format!("bad /artifact_share_create body: {e}"))
+        })
+        .and_then(|r| crate::artifact_share::create(&r.artifact_id, r.expiry));
+    respond_json_result(request, json_header, created);
+}
+
+/// `POST /artifact_share_revoke` — `{token}`. Admin-only.
+pub(crate) fn route_artifact_share_revoke(
+    ctx: &ServeCtx,
+    mut request: tiny_http::Request,
+    query: &std::collections::HashMap<String, String>,
+    json_header: tiny_http::Header,
+    path: &str,
+) {
+    #[derive(serde::Deserialize)]
+    struct Req {
+        token: String,
+    }
+    let revoked = read_body(&mut request)
+        .and_then(|b| {
+            serde_json::from_slice::<Req>(&b)
+                .map_err(|e| format!("bad /artifact_share_revoke body: {e}"))
+        })
+        .and_then(|r| crate::artifact_share::revoke(&r.token))
+        .map(|()| serde_json::json!({}));
+    respond_json_result(request, json_header, revoked);
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
@@ -703,6 +880,48 @@ mod tests {
         let mut v = Vec::new();
         pack(&mut v).unwrap();
         v
+    }
+
+    fn has(headers: &[tiny_http::Header], name: &'static str, value: &str) -> bool {
+        headers
+            .iter()
+            .any(|h| h.field.equiv(name) && h.value.as_str() == value)
+    }
+
+    /// A shared HTML or SVG is served same-origin with the admin UI, so it
+    /// must run sandboxed (no script, opaque origin); passive media must not,
+    /// or Chrome refuses to show a PDF at all.
+    #[test]
+    fn share_headers_sandbox_anything_that_can_script() {
+        for mime in [
+            "text/html",
+            "text/html; charset=utf-8",
+            "image/svg+xml",
+            "application/xhtml+xml",
+            "application/xml",
+            "text/plain",
+            "application/octet-stream",
+        ] {
+            let h = share_headers(mime, "a.html");
+            assert!(has(&h, "Content-Security-Policy", "sandbox"), "{mime}");
+            assert!(has(&h, "X-Content-Type-Options", "nosniff"), "{mime}");
+        }
+        for mime in ["application/pdf", "image/png", "video/mp4", "audio/mpeg"] {
+            let h = share_headers(mime, "a.bin");
+            assert!(
+                !h.iter().any(|x| x.field.equiv("Content-Security-Policy")),
+                "{mime} must not be sandboxed"
+            );
+            assert!(has(&h, "X-Content-Type-Options", "nosniff"), "{mime}");
+        }
+    }
+
+    #[test]
+    fn share_disposition_is_inline_with_an_encoded_real_name() {
+        assert_eq!(
+            inline_disposition("季度报告 \"v2\".pdf"),
+            "inline; filename=\"____ _v2_.pdf\"; filename*=UTF-8''%E5%AD%A3%E5%BA%A6%E6%8A%A5%E5%91%8A%20%22v2%22.pdf"
+        );
     }
 
     #[test]

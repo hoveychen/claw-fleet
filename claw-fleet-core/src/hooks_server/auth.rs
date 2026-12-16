@@ -26,6 +26,9 @@ pub enum AuthOutcome {
     Admin,
     /// Valid scoped token AND the path is on the public whitelist.
     Scoped,
+    /// No admin token, but the path carries its own capability
+    /// ([`crate::routes::is_tokenless`]) — share links, decision assets.
+    Capability,
     /// No/unknown token, or a scoped token reaching a non-public path.
     Denied,
 }
@@ -55,6 +58,14 @@ pub fn authorize(
     // since the gateway has already vetted whoever got this far.
     if auth_disabled {
         return AuthOutcome::Admin;
+    }
+    // A capability URL is opened by a plain browser with nothing to present,
+    // and must keep working if it happens to carry some unrelated (or stale)
+    // token too — the secret is the path, not the header. Admin still wins so
+    // an admin caller keeps its full outcome.
+    let is_admin = |t: &str| !admin_token.is_empty() && t == admin_token;
+    if crate::routes::is_tokenless(path) && !presented.is_some_and(is_admin) {
+        return AuthOutcome::Capability;
     }
     let presented = match presented {
         Some(t) => t,
@@ -344,6 +355,71 @@ mod tests {
             authorize(routes::SPAWN_SESSION, Some(""), ADMIN, Some(""), false),
             AuthOutcome::Denied
         );
+    }
+
+    /// Share links and decision assets are opened in a browser with no token.
+    /// Before `is_tokenless` existed, `/decision_asset/` was on the scoped
+    /// whitelist but a tokenless request was denied ahead of that check — so
+    /// the URL-mode elicitation link answered 401 (reproduced against a live
+    /// `fleet serve --token X`).
+    #[test]
+    fn capability_paths_need_no_token() {
+        for p in [
+            "/share/AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_abcde",
+            "/decision_asset/0b4f-uuid/q0/index.html",
+        ] {
+            assert_eq!(
+                authorize(p, None, ADMIN, Some(PUBLIC), false),
+                AuthOutcome::Capability,
+                "{p} must be reachable without a token"
+            );
+            // An unrelated token does not turn the capability into a denial.
+            assert_eq!(
+                authorize(p, Some("stale"), ADMIN, None, false),
+                AuthOutcome::Capability
+            );
+            assert_eq!(
+                authorize(p, Some(ADMIN), ADMIN, None, false),
+                AuthOutcome::Admin
+            );
+        }
+    }
+
+    /// The tokenless set must stay exactly the capability prefixes: the share
+    /// management routes and the artifact store itself still need the admin
+    /// token, and none of them is on the scoped whitelist either.
+    #[test]
+    fn tokenless_set_does_not_leak_to_neighbouring_routes() {
+        for p in [
+            routes::ARTIFACTS,
+            routes::ARTIFACT,
+            routes::ARTIFACT_BLOB,
+            routes::ARTIFACT_SHARES,
+            routes::ARTIFACT_SHARE_CREATE,
+            routes::ARTIFACT_SHARE_REVOKE,
+            "/share",
+            "/sharex/abc",
+            "/decision_asset",
+            "/decision_assets",
+        ] {
+            assert!(!routes::is_tokenless(p), "{p} must not be tokenless");
+            assert_eq!(
+                authorize(p, None, ADMIN, Some(PUBLIC), false),
+                AuthOutcome::Denied,
+                "{p} must still be denied without a token"
+            );
+        }
+        for p in [
+            routes::ARTIFACT_SHARES,
+            routes::ARTIFACT_SHARE_CREATE,
+            routes::ARTIFACT_SHARE_REVOKE,
+        ] {
+            assert!(!routes::is_public(p), "{p} is admin-only");
+            assert_eq!(
+                authorize(p, Some(PUBLIC), ADMIN, Some(PUBLIC), false),
+                AuthOutcome::Denied
+            );
+        }
     }
 
     #[test]
