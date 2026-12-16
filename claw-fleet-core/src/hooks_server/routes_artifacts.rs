@@ -604,13 +604,19 @@ fn range_and_etag(request: &tiny_http::Request) -> (Option<(u64, u64)>, String) 
 
 // ── Public share links ───────────────────────────────────────────────────────
 
-/// `GET /share/<token>` — one artifact's current bytes, no login.
+/// `GET /share/<token>[/…]` — a public share link, no login.
+///
+/// - `/share/<token>` — a one-item share answers with that file's bytes; a
+///   package answers with its static index page.
+/// - `/share/<token>/f/<artifact-id>` — one item's bytes (`?download=1` for an
+///   attachment). The id must be part of that share.
+/// - `/share/<token>/zip` — every present item, streamed as one zip.
 ///
 /// Reached without a bearer token (`routes::is_tokenless`), so everything
 /// here assumes a hostile caller: every failure — malformed, unknown, revoked,
-/// expired, artifact deleted — is the same empty `404`, and the bytes are
-/// served same-origin with the admin UI, which is why [`share_headers`]
-/// sandboxes anything that could run script.
+/// expired, item not in the package, artifact deleted — is the same empty
+/// `404`, and the bytes are served same-origin with the admin UI, which is
+/// why [`share_headers`] sandboxes anything that could run script.
 pub(crate) fn route_share(
     ctx: &ServeCtx,
     request: tiny_http::Request,
@@ -623,45 +629,155 @@ pub(crate) fn route_share(
         let _ = request.respond(tiny_http::Response::empty(404));
         return;
     }
-    let token = &path[crate::routes::SHARE_PREFIX.len()..];
-    let artifact = match crate::artifact_share::resolve(token) {
-        Ok(a) => a,
+    let Some(target) = parse_share_path(&path[crate::routes::SHARE_PREFIX.len()..]) else {
+        let _ = request.respond(tiny_http::Response::empty(404));
+        return;
+    };
+    let pkg = match crate::artifact_share::resolve(target.token()) {
+        Ok(p) => p,
         Err(_) => {
             let _ = request.respond(tiny_http::Response::empty(404));
             return;
         }
     };
+    let download = decoded(query, "download") == "1";
+    let item = match &target {
+        ShareTarget::Root(_) if pkg.is_single() => pkg.items[0].clone(),
+        ShareTarget::Root(_) => {
+            let zh = request
+                .headers()
+                .iter()
+                .find(|h| h.field.equiv("Accept-Language"))
+                .is_some_and(|h| h.value.as_str().trim_start().to_ascii_lowercase().starts_with("zh"));
+            let html = crate::artifact_share::render_index_html(&pkg, zh);
+            let mut resp = tiny_http::Response::from_string(html)
+                .with_header(header("Content-Type", "text/html; charset=utf-8"))
+                .with_header(header("Cache-Control", "private, no-cache"));
+            for h in index_headers() {
+                resp.add_header(h);
+            }
+            let _ = request.respond(resp);
+            return;
+        }
+        ShareTarget::Item(_, id) => match pkg.item(id) {
+            Some(a) => a.clone(),
+            None => {
+                let _ = request.respond(tiny_http::Response::empty(404));
+                return;
+            }
+        },
+        ShareTarget::Zip(_) => {
+            let Some(root) = crate::artifacts::artifacts_dir() else {
+                let _ = request.respond(tiny_http::Response::empty(404));
+                return;
+            };
+            let filename = crate::artifact_share::zip_filename(&pkg);
+            let encoded =
+                percent_encoding::utf8_percent_encode(&filename, percent_encoding::NON_ALPHANUMERIC);
+            let headers = vec![
+                header("Content-Type", "application/zip"),
+                header(
+                    "Content-Disposition",
+                    &format!(
+                        "attachment; filename=\"{}\"; filename*=UTF-8''{encoded}",
+                        ascii_fallback(&filename)
+                    ),
+                ),
+                header("X-Content-Type-Options", "nosniff"),
+                header("Referrer-Policy", "no-referrer"),
+            ];
+            send_zip(request, headers, "share-zip", move |sink| {
+                crate::artifact_share::write_package_zip(&root, &pkg, sink)
+            });
+            return;
+        }
+    };
     let (range, if_none_match) = range_and_etag(&request);
-    let result = crate::artifacts::read_version_bytes(&artifact.id, None, range);
+    let result = crate::artifacts::read_version_bytes(&item.id, None, range);
     respond_blob(
         request,
         result,
         range.is_some(),
         &if_none_match,
-        share_headers(&artifact.mime, &artifact.name),
+        share_headers(&item.mime, &item.name, download),
     );
 }
 
-/// Headers every `/share/` response carries.
+/// What a `/share/` path tail addresses.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ShareTarget<'a> {
+    Root(&'a str),
+    Item(&'a str, &'a str),
+    Zip(&'a str),
+}
+
+impl<'a> ShareTarget<'a> {
+    fn token(&self) -> &'a str {
+        match self {
+            ShareTarget::Root(t) | ShareTarget::Item(t, _) | ShareTarget::Zip(t) => t,
+        }
+    }
+}
+
+/// Split `<token>`, `<token>/f/<id>` or `<token>/zip`; anything else is `None`.
+/// The token and id are validated later by an equality lookup, never used as a
+/// path.
+pub(crate) fn parse_share_path(tail: &str) -> Option<ShareTarget<'_>> {
+    let mut parts = tail.split('/');
+    let token = parts.next().filter(|t| !t.is_empty())?;
+    let target = match (parts.next(), parts.next()) {
+        (None, _) => ShareTarget::Root(token),
+        (Some("zip"), None) => ShareTarget::Zip(token),
+        (Some("f"), Some(id)) if !id.is_empty() => ShareTarget::Item(token, id),
+        _ => return None,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(target)
+}
+
+/// The sandbox a shared active document (HTML, SVG, XML, …) runs under.
 ///
-/// `Content-Security-Policy: sandbox` (no tokens — in particular no
-/// `allow-same-origin`, and no `allow-scripts`) gives the document an opaque
-/// origin with script disabled. Without it a shared HTML or SVG would run with
-/// the webui's origin, and in `fleet webui` mode (no auth) a script could call
-/// every admin route. It is applied to everything except the passive media
+/// Scripts, popups, forms and modals are allowed so an interactive demo works;
+/// `allow-same-origin` is deliberately absent, so the document gets an opaque
+/// origin: it cannot read the webui's storage or make credentialed
+/// same-origin calls, and every request it makes carries `Origin: null` /
+/// `Sec-Fetch-Site: cross-site` — which `hooks_server::origin_guard` refuses
+/// on every state-changing admin route. That guard is what makes
+/// `allow-scripts` safe in `fleet webui`'s no-auth mode.
+pub(crate) const SHARE_SANDBOX_CSP: &str =
+    "sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox allow-forms allow-modals allow-downloads";
+
+/// Headers every `/share/` item response carries.
+///
+/// [`SHARE_SANDBOX_CSP`] is applied to everything except the passive media
 /// types a browser renders in its own viewer — an allowlist, so an unknown or
 /// XML-ish type is sandboxed by default. PDF is exempt because Chrome refuses
 /// to render a PDF in a sandboxed document.
-pub(crate) fn share_headers(mime: &str, name: &str) -> Vec<tiny_http::Header> {
+pub(crate) fn share_headers(mime: &str, name: &str, download: bool) -> Vec<tiny_http::Header> {
     let mut out = vec![
         header("X-Content-Type-Options", "nosniff"),
         header("Referrer-Policy", "no-referrer"),
-        header("Content-Disposition", &inline_disposition(name)),
+        header("Content-Disposition", &disposition(name, download)),
     ];
     if !is_passive_media(mime) {
-        out.push(header("Content-Security-Policy", "sandbox"));
+        out.push(header("Content-Security-Policy", SHARE_SANDBOX_CSP));
     }
     out
+}
+
+/// Headers for a package's index page: our own HTML, which carries no script
+/// at all, so the policy forbids every script and only allows its inline style.
+fn index_headers() -> Vec<tiny_http::Header> {
+    vec![
+        header("X-Content-Type-Options", "nosniff"),
+        header("Referrer-Policy", "no-referrer"),
+        header(
+            "Content-Security-Policy",
+            "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        ),
+    ]
 }
 
 fn is_passive_media(mime: &str) -> bool {
@@ -675,9 +791,9 @@ fn is_passive_media(mime: &str) -> bool {
         || m.starts_with("audio/")
 }
 
-/// `inline; filename="<ascii>"; filename*=UTF-8''<pct-encoded>` — the ASCII
-/// form for old clients, RFC 5987 for the real (often CJK) name.
-fn inline_disposition(name: &str) -> String {
+/// `inline` (or `attachment`) `; filename="<ascii>"; filename*=UTF-8''<pct-encoded>`
+/// — the ASCII form for old clients, RFC 5987 for the real (often CJK) name.
+fn disposition(name: &str, download: bool) -> String {
     let ascii: String = name
         .chars()
         .map(|c| {
@@ -698,11 +814,12 @@ fn inline_disposition(name: &str) -> String {
             }
         })
         .collect();
-    format!("inline; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")
+    let kind = if download { "attachment" } else { "inline" };
+    format!("{kind}; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")
 }
 
-/// `GET /artifact_shares?id=…` — active share links, newest first; every
-/// artifact's when `id` is absent. Admin-only.
+/// `GET /artifact_shares?id=…` — active share links, newest first; those
+/// containing artifact `id` when given, every one otherwise. Admin-only.
 pub(crate) fn route_artifact_shares(
     ctx: &ServeCtx,
     request: tiny_http::Request,
@@ -715,8 +832,9 @@ pub(crate) fn route_artifact_shares(
     respond_json_result(request, json_header, crate::artifact_share::list(id));
 }
 
-/// `POST /artifact_share_create` — `{artifactId, expiry}`; a missing or
-/// unknown `expiry` is a 400, never a default. Admin-only.
+/// `POST /artifact_share_create` — `{artifactIds, title?, expiry}` (a single
+/// `artifactId` is still accepted); a missing or unknown `expiry` is a 400,
+/// never a default. Admin-only; recorded as made in the UI.
 pub(crate) fn route_artifact_share_create(
     ctx: &ServeCtx,
     mut request: tiny_http::Request,
@@ -729,7 +847,14 @@ pub(crate) fn route_artifact_share_create(
             serde_json::from_slice::<crate::artifact_share::CreateShareReq>(&b)
                 .map_err(|e| format!("bad /artifact_share_create body: {e}"))
         })
-        .and_then(|r| crate::artifact_share::create(&r.artifact_id, r.expiry));
+        .and_then(|r| {
+            crate::artifact_share::create(
+                &r.ids(),
+                r.title.as_deref(),
+                r.expiry,
+                crate::artifact_share::ShareCreator::ui(),
+            )
+        });
     respond_json_result(request, json_header, created);
 }
 
@@ -889,10 +1014,14 @@ mod tests {
     }
 
     /// A shared HTML or SVG is served same-origin with the admin UI, so it
-    /// must run sandboxed (no script, opaque origin); passive media must not,
-    /// or Chrome refuses to show a PDF at all.
+    /// must run sandboxed with an opaque origin (scripts allowed, never
+    /// `allow-same-origin`); passive media must not be sandboxed, or Chrome
+    /// refuses to show a PDF at all.
     #[test]
     fn share_headers_sandbox_anything_that_can_script() {
+        assert!(!SHARE_SANDBOX_CSP.contains("allow-same-origin"));
+        assert!(SHARE_SANDBOX_CSP.starts_with("sandbox "));
+        assert!(SHARE_SANDBOX_CSP.contains("allow-scripts"));
         for mime in [
             "text/html",
             "text/html; charset=utf-8",
@@ -902,12 +1031,12 @@ mod tests {
             "text/plain",
             "application/octet-stream",
         ] {
-            let h = share_headers(mime, "a.html");
-            assert!(has(&h, "Content-Security-Policy", "sandbox"), "{mime}");
+            let h = share_headers(mime, "a.html", false);
+            assert!(has(&h, "Content-Security-Policy", SHARE_SANDBOX_CSP), "{mime}");
             assert!(has(&h, "X-Content-Type-Options", "nosniff"), "{mime}");
         }
         for mime in ["application/pdf", "image/png", "video/mp4", "audio/mpeg"] {
-            let h = share_headers(mime, "a.bin");
+            let h = share_headers(mime, "a.bin", false);
             assert!(
                 !h.iter().any(|x| x.field.equiv("Content-Security-Policy")),
                 "{mime} must not be sandboxed"
@@ -919,9 +1048,21 @@ mod tests {
     #[test]
     fn share_disposition_is_inline_with_an_encoded_real_name() {
         assert_eq!(
-            inline_disposition("季度报告 \"v2\".pdf"),
+            disposition("季度报告 \"v2\".pdf", false),
             "inline; filename=\"____ _v2_.pdf\"; filename*=UTF-8''%E5%AD%A3%E5%BA%A6%E6%8A%A5%E5%91%8A%20%22v2%22.pdf"
         );
+        assert!(disposition("a.pdf", true).starts_with("attachment; "));
+    }
+
+    #[test]
+    fn share_paths_parse_to_exactly_three_shapes() {
+        assert_eq!(parse_share_path("tok"), Some(ShareTarget::Root("tok")));
+        assert_eq!(parse_share_path("tok/zip"), Some(ShareTarget::Zip("tok")));
+        assert_eq!(parse_share_path("tok/f/20260101-000000"), Some(ShareTarget::Item("tok", "20260101-000000")));
+        for bad in ["", "/x", "tok/", "tok/f", "tok/f/", "tok/f/a/b", "tok/zip/x", "tok/other", "tok/f/../x"] {
+            // `tok/f/../x` splits into four segments and is refused too.
+            assert_eq!(parse_share_path(bad), None, "{bad}");
+        }
     }
 
     #[test]

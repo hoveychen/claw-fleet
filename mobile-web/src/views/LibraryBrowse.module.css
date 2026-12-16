@@ -523,3 +523,42 @@
   opacity: 0;
   font-size: 16px; /* below 16px iOS zooms the page when the picker opens */
 }
+
+/* ── Selection mode (share several artifacts as one link) ─────────────────── */
+
+.check {
+  flex-shrink: 0;
+  align-self: center;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  border: 1.5px solid var(--color-border-strong);
+  background: var(--color-bg-input);
+  color: #fff;
+}
+
+.check[data-on="true"] {
+  border-color: var(--color-accent);
+  background: var(--color-accent);
+}
+
+.entry[data-selected="true"] {
+  border-color: var(--color-accent);
+  background: var(--color-accent-soft);
+}
+
+.entry[data-unselectable="true"] {
+  opacity: 0.45;
+}
+
+.entry[data-unselectable="true"] .check {
+  visibility: hidden;
+}
+
+/* No move button beside it (selection mode): even out the right edge. */
+.entryMain:only-child {
+  padding-right: 11px;
+}

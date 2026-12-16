@@ -1530,6 +1530,25 @@ pub(crate) enum ArtifactCommands {
         /// Artifact id
         id: String,
     },
+    /// Create a read-only public share link to one or more artifacts. Live
+    /// immediately; anyone with the link can open it without logging in. One
+    /// id links straight to the file; several make one package page with a
+    /// download-all zip. Revocable on the deliverables page.
+    Share {
+        /// Artifact ids, in the order the recipient should see them
+        #[arg(required = true)]
+        ids: Vec<String>,
+        /// How long the link lives: 1d, 7d, 30d or never. Required, no default.
+        #[arg(long)]
+        expiry: Option<String>,
+        /// Package title shown on the link's page. Default: the first
+        /// artifact's title.
+        #[arg(long)]
+        title: Option<String>,
+        /// Output the created link as JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]

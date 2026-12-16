@@ -1040,6 +1040,22 @@ const DICT: Record<string, string> = {
   "撤销后这个链接立刻失效，确定？": "The link stops working immediately once revoked. Continue?",
   "主机未配置公网地址（FLEET_PUBLIC_BASE_URL），请在路径前加上主机的公网地址":
     "The host has no public address configured (FLEET_PUBLIC_BASE_URL). Prefix this path with the host's public address.",
+  // Share packages (several artifacts, one link) and who made each link
+  选择: "Select",
+  "已选 {0} 份": "{0} selected",
+  分享所选: "Share selected",
+  "拿到链接的人无需登录即可只读查看这 {0} 份产出。":
+    "Anyone with the link can view these {0} deliverables read-only, without signing in.",
+  标题: "Title",
+  我的分享: "My share links",
+  "所有还在生效的分享链接，包括 Agent 创建的。": "Every active share link, including ones agents created.",
+  生效中的链接: "Active links",
+  "{0} 个文件（{1} 个已删除）": "{0} file(s) ({1} deleted)",
+  "{0}（已删除）": "{0} (deleted)",
+  我: "Me",
+  命令行: "CLI",
+  "Agent {0}": "Agent {0}",
+  "生成分享链接（{0} 份产出）": "Create a share link ({0} deliverable(s))",
   // "Cancelled" is already defined above — reuse it.
   // "Load failed" already defined elsewhere — reuse it.
 

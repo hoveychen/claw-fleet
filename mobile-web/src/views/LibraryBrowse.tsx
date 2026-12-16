@@ -11,6 +11,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  Check,
   ChevronRight,
   FileText,
   Film,
@@ -314,9 +315,14 @@ export function FolderContent({
   onOpenEntry,
   onMoveEntry,
   onNewFolder,
+  selected,
+  onToggleSelect,
 }: {
   client: FleetTransport | null;
   project: LibraryProjectTree;
+  /** Selection mode: the selected artifact ids; null/absent = not selecting. */
+  selected?: ReadonlySet<string> | null;
+  onToggleSelect?: (e: LibraryEntry) => void;
   /** `""` = the unfiled bucket. */
   path: string;
   /** Open the new-folder sheet under `parent`; absent = offline. */
@@ -424,7 +430,21 @@ export function FolderContent({
               entry={r.entry}
               where={r.sub}
               onOpen={() => onOpenEntry(r.entry)}
-              move={{ choices, busy: busy.has(libraryEntryKey(r.entry)), onMove: (f) => onMoveEntry(r.entry, f) }}
+              move={
+                selected
+                  ? undefined
+                  : { choices, busy: busy.has(libraryEntryKey(r.entry)), onMove: (f) => onMoveEntry(r.entry, f) }
+              }
+              select={
+                selected && onToggleSelect
+                  ? {
+                      checked: r.entry.kind === "artifact" && selected.has(r.entry.id),
+                      // Only artifacts can go into a share link; wiki docs cannot.
+                      disabled: r.entry.kind !== "artifact",
+                      onToggle: () => onToggleSelect(r.entry),
+                    }
+                  : undefined
+              }
             />
           ))}
         </div>
@@ -502,9 +522,12 @@ export function EntryCard({
   snippet,
   onOpen,
   move,
+  select,
 }: {
   client: FleetTransport | null;
   entry: LibraryEntry;
+  /** Selection mode: a tap toggles instead of opening. */
+  select?: { checked: boolean; disabled: boolean; onToggle: () => void };
   /** The subfolder (or, for a search hit, the folder) the item sits in. */
   where?: string;
   /** A project name to show — search hits across projects. */
@@ -523,8 +546,25 @@ export function EntryCard({
   const runs = snippet ? snippetRuns(snippet) : [];
   const tags = entry.tags ?? [];
   return (
-    <div className={styles.entry} data-entry={entry.id}>
-      <button type="button" className={styles.entryMain} onClick={onOpen}>
+    <div
+      className={styles.entry}
+      data-entry={entry.id}
+      data-selected={select?.checked || undefined}
+      data-unselectable={select?.disabled || undefined}
+    >
+      <button
+        type="button"
+        className={styles.entryMain}
+        onClick={select ? select.onToggle : onOpen}
+        disabled={select?.disabled}
+        role={select ? "checkbox" : undefined}
+        aria-checked={select ? select.checked : undefined}
+      >
+        {select && (
+          <span className={styles.check} data-on={select.checked} aria-hidden="true">
+            {select.checked && <Check size={13} strokeWidth={3} />}
+          </span>
+        )}
         <span className={styles.thumb} ref={thumb.ref} data-group={group}>
           {thumb.url ? (
             <img src={thumb.url} alt="" className={styles.thumbImg} />

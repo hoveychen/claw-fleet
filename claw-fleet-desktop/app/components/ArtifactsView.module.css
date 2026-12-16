@@ -992,3 +992,42 @@
   opacity: 0.5;
   cursor: default;
 }
+
+/* One link (single file or package): a title line, then the address. */
+.share_row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: var(--space-1) 0;
+  border-radius: var(--radius-sm);
+}
+
+.share_row:hover {
+  background: var(--color-bg-card-hover);
+}
+
+.share_row_head {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding: 0 var(--space-2);
+  color: var(--color-text-dim);
+  font-size: var(--font-size-2xs);
+}
+
+.share_row_title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--color-text);
+  font-size: var(--font-size-xs);
+  font-weight: 500;
+}
+
+.share_row_link {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}

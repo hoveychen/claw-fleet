@@ -110,6 +110,7 @@ function fleetSummaryLabel(tool: FleetTool, input: Record<string, unknown>): str
       case "list": return t("列出产出");
       case "get": return t("查看产出 {0}", id);
       case "delete": return t("删除产出 {0}", id);
+      case "share": return t("生成分享链接（{0} 份产出）", Array.isArray(input.ids) ? input.ids.length : 0);
     }
   } else if (tool === "inspect") {
     switch (action) {

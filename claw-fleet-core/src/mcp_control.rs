@@ -387,11 +387,11 @@ fn wiki_tool_def() -> Value {
 fn artifact_tool_def() -> Value {
     json!({
         "name": "fleet__artifact",
-        "description": "Store a finished DELIVERABLE in the Fleet artifact library (the desktop's 产出 page) so the user can find it, preview it and hand it to someone. Use this instead of the `fleet artifact` CLI. This is for files whose point is to be given to a person — a PDF, a slide deck, a spreadsheet, a rendered video or image, an exported dataset, and equally an outward-facing html report or a markdown spec you are delivering. The split against `fleet__wiki` is AUDIENCE, not file format: there is no format filter here (`add` takes any single file), so pick by whether the thing is being handed over (here) or banked for later sessions to read back (`fleet__wiki`). NOT for source code — that lives in the repo. Add the artifact as soon as you produce it: the file is usually written inside a `.worktrees/<task-id>` checkout that gets deleted when the plan merges, and once that happens the deliverable is gone. Every artifact is FILED in one of the project's library folders: run action=folders first to see them, then add with folder=<path>. Without a folder, or with one the project does not have, add is refused with that list. Only if no folder fits, create one with new_folder=true plus folder, description and reason — the user is shown every folder an agent creates. Adding the same file again makes a new version that keeps its folder. Actions: folders, add (--path and --folder required; --title/--note optional and worth filling in — they are what the user reads on the card), list, get (--id required), search (--query required — ranked full-text over titles, notes, AI summaries, tags and the files' extracted text; this workspace unless all:true), delete (--id required). `add` reads a path on the host serving this session.",
+        "description": "Store a finished DELIVERABLE in the Fleet artifact library (the desktop's 产出 page) so the user can find it, preview it and hand it to someone. Use this instead of the `fleet artifact` CLI. This is for files whose point is to be given to a person — a PDF, a slide deck, a spreadsheet, a rendered video or image, an exported dataset, and equally an outward-facing html report or a markdown spec you are delivering. The split against `fleet__wiki` is AUDIENCE, not file format: there is no format filter here (`add` takes any single file), so pick by whether the thing is being handed over (here) or banked for later sessions to read back (`fleet__wiki`). NOT for source code — that lives in the repo. Add the artifact as soon as you produce it: the file is usually written inside a `.worktrees/<task-id>` checkout that gets deleted when the plan merges, and once that happens the deliverable is gone. Every artifact is FILED in one of the project's library folders: run action=folders first to see them, then add with folder=<path>. Without a folder, or with one the project does not have, add is refused with that list. Only if no folder fits, create one with new_folder=true plus folder, description and reason — the user is shown every folder an agent creates. Adding the same file again makes a new version that keeps its folder. Actions: folders, add (--path and --folder required; --title/--note optional and worth filling in — they are what the user reads on the card), list, get (--id required), search (--query required — ranked full-text over titles, notes, AI summaries, tags and the files' extracted text; this workspace unless all:true), delete (--id required), share (ids + expiry required, title optional — mints a read-only public link to one or more stored artifacts, live immediately with no approval step; one id links straight to that file, several make one package page with per-file preview/download and a download-all zip; anyone holding the link can open it without logging in, so share only what the user asked to hand over; expiry is required, one of 1d / 7d / 30d / never — pick the shortest that fits; returns the full URL, or the path when the host has no public base URL; the user sees and can revoke every link on the 产出 page). `add` reads a path on the host serving this session.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["folders", "add", "list", "get", "search", "delete"]},
+                "action": {"type": "string", "enum": ["folders", "add", "list", "get", "search", "delete", "share"]},
                 "path": {"type": "string", "description": "File to store. Required for add. One file, not a directory — zip a folder first."},
                 "title": {"type": "string", "description": "Display name on the card (add only). Defaults to the filename; a real title is much more useful."},
                 "note": {"type": "string", "description": "One line on what this is and who it is for (add only). Shown under the preview."},
@@ -401,7 +401,9 @@ fn artifact_tool_def() -> Value {
                 "reason": {"type": "string", "description": "With new_folder: why none of the existing folders fits. Shown to the user."},
                 "id": {"type": "string", "description": "Artifact id. Required for get and delete."},
                 "query": {"type": "string", "description": "Search terms. Required for search."},
-                "all": {"type": "boolean", "description": "Reach every workspace's artifacts instead of just this one (list/search only)."}
+                "all": {"type": "boolean", "description": "Reach every workspace's artifacts instead of just this one (list/search only)."},
+                "ids": {"type": "array", "items": {"type": "string"}, "description": "Artifact ids to share, in the order the recipient should see them (share only; from add/list). One id = a direct file link; several = one package link."},
+                "expiry": {"type": "string", "enum": ["1d", "7d", "30d", "never"], "description": "How long the share link lives (share only, required — there is no default)."}
             },
             "required": ["action"],
             "additionalProperties": false
@@ -1986,6 +1988,31 @@ fn handle_artifact(args: &Value, session_id: Option<&str>, cwd: &Path) -> Result
             let id = req(args, "id")?;
             artifacts::delete(&id)?;
             Ok(format!("Deleted artifact {id}."))
+        }
+        "share" => {
+            let mut ids: Vec<String> = args
+                .get("ids")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                .unwrap_or_default();
+            // A lone `id` is the natural spelling for one file.
+            if ids.is_empty() {
+                ids.extend(arg(args, "id"));
+            }
+            if ids.is_empty() {
+                return Err("share needs ids (artifact ids from add/list)".to_string());
+            }
+            let expiry = arg(args, "expiry").ok_or(
+                "share needs expiry: one of 1d, 7d, 30d, never — there is no default; pick the shortest that fits",
+            )?;
+            let expiry = crate::artifact_share::ShareExpiry::parse(&expiry)?;
+            let link = crate::artifact_share::create(
+                &ids,
+                arg(args, "title").as_deref(),
+                expiry,
+                crate::artifact_share::ShareCreator::agent(session_id),
+            )?;
+            Ok(crate::artifact_share::describe_for_agent(&link))
         }
         other => Err(format!("unknown artifact action: {other}")),
     }

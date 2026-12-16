@@ -76,20 +76,34 @@ a 400 that points at the upload route — see
 
 ## Public share links (`/share/*`)
 
-From the artifact preview (browser build and phone), a user can create a
-read-only public link to **one** artifact: `https://<host>/share/<token>`. The
-expiry (1 day / 7 days / 30 days / never) must be picked at creation; each link
-can be revoked. The desktop app does not offer it — its local server is not
+From the artifact page (browser build and phone), a user can create a
+read-only public link `https://<host>/share/<token>` to one artifact, or select
+several and share them as one **package**. Agents can create links too —
+`fleet__artifact action=share` / `fleet artifact share <ids…> --expiry …` —
+live immediately; the share list in the UI labels who made each link (you, the
+CLI, or an agent session) and every link can be revoked there. The expiry
+(1 day / 7 days / 30 days / never) must be picked at creation, by people and
+agents alike. The desktop app does not offer it — its local server is not
 reachable from outside.
 
 - The token is 32 random bytes in the path; the URL *is* the credential, so
   Fleet answers `/share/*` **without** a bearer token (`routes::is_tokenless`).
   Unknown, revoked, expired, or deleted-artifact tokens all answer a bare 404.
+- One-item link → `/share/<token>` is the file itself. A package →
+  `/share/<token>` is a static, script-free index page; each file is at
+  `/share/<token>/f/<artifact-id>` (`?download=1` to download), everything at
+  `/share/<token>/zip`. Deleted items drop out; a package whose items are all
+  deleted answers 404.
 - HTML/SVG and anything that is not passive media is served with
-  `Content-Security-Policy: sandbox` (scripts off, opaque origin) and
-  `X-Content-Type-Options: nosniff`, because the page shares an origin with the
-  admin UI. Interactive HTML artifacts therefore render static over a share
-  link.
+  `Content-Security-Policy: sandbox allow-scripts allow-popups allow-forms …`
+  — scripts run, so interactive demos work, but **without
+  `allow-same-origin`**: the page gets an opaque origin and cannot read the
+  admin UI's storage. The requests such a page can still *send* (`Origin:
+  null`, `Sec-Fetch-Site: cross-site`) are refused before dispatch on every
+  state-changing (non-GET) admin route (`hooks_server/origin_guard.rs`); the
+  same check stops any other website from posting to a `fleet webui` port.
+  Non-browser callers (CLI, MCP, hooks, server-side `/v1/*` clients) send no
+  `Origin` and are unaffected.
 - Link records live in `~/.fleet/artifact-shares.json` (on the state volume).
 - Managing links (`/artifact_shares`, `/artifact_share_create`,
   `/artifact_share_revoke`) is admin-only.

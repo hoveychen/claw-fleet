@@ -1,5 +1,7 @@
 /**
- * Read-only public share links for one artifact (web build only).
+ * Read-only public share links (web build only). A link holds one artifact
+ * (it opens the file directly) or a package of several (it opens an index
+ * page with per-file links and a download-all zip).
  *
  * The shapes mirror the `fleet serve` routes `/artifact_shares`,
  * `/artifact_share_create` and `/artifact_share_revoke`. There are no Tauri
@@ -11,9 +13,30 @@
 export const SHARE_EXPIRIES = ["1d", "7d", "30d", "never"] as const;
 export type ShareExpiry = (typeof SHARE_EXPIRIES)[number];
 
+export interface ShareItem {
+  artifactId: string;
+  title: string;
+  name: string;
+  sizeBytes: number;
+  /** The artifact was deleted since; the link keeps serving the rest. */
+  missing: boolean;
+}
+
+/** Who minted a link: the UI, an agent (MCP tool or CLI inside a session), or the CLI by hand. */
+export interface ShareCreator {
+  kind: "ui" | "agent" | "cli";
+  sessionId?: string;
+}
+
 export interface ShareLink {
   token: string;
+  /** The package, in order. */
+  artifactIds: string[];
+  /** First item — the single-artifact shape. */
   artifactId: string;
+  title: string;
+  items: ShareItem[];
+  creator: ShareCreator;
   createdMs: number;
   /** Null for a link that never expires. */
   expiresMs: number | null;
@@ -46,4 +69,17 @@ export function shareLinkHref(link: Pick<ShareLink, "url" | "path">, origin: str
  */
 export function activeShares(links: ShareLink[], nowMs: number): ShareLink[] {
   return links.filter((l) => !l.revoked && (l.expiresMs === null || l.expiresMs > nowMs));
+}
+
+/** Who made a link, as a stable key plus the session id to show for agents. */
+export function creatorOf(link: Pick<ShareLink, "creator">): { kind: ShareCreator["kind"]; session: string | null } {
+  const kind = link.creator?.kind ?? "ui";
+  const sid = link.creator?.sessionId?.trim();
+  return { kind, session: kind === "agent" && sid ? sid.slice(0, 8) : null };
+}
+
+/** Items still present — the ones the link actually serves. */
+export function liveItemCount(link: Pick<ShareLink, "items" | "artifactIds">): number {
+  if (!link.items) return link.artifactIds?.length ?? 0;
+  return link.items.filter((i) => !i.missing).length;
 }

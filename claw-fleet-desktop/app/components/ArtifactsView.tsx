@@ -62,7 +62,7 @@ import { EmptyState } from "./EmptyState";
 import { TextBlock } from "./blocks/TextBlock";
 import styles from "./ArtifactsView.module.css";
 import { ZoomableImage } from "./ZoomableImage";
-import { ArtifactShares } from "./ArtifactShares";
+import { ArtifactShares, ShareManagerDialog, ShareSelectedDialog } from "./ArtifactShares";
 
 /** Mirrors `claw_fleet_core::artifacts::Artifact`. */
 export interface Artifact {
@@ -547,6 +547,9 @@ export function ArtifactsView() {
   const [checked, setChecked] = useState<ReadonlySet<string>>(() => new Set());
   const [anchorId, setAnchorId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // Public share dialogs — web build only (a link from the desktop's local
+  // server would point at a machine nobody outside can reach).
+  const [shareDialog, setShareDialog] = useState<"selected" | "manage" | null>(null);
 
   const chooseLayout = useCallback((next: ArtifactLayout) => {
     setLayout(next);
@@ -1081,6 +1084,18 @@ export function ArtifactsView() {
         >
           {batchKind === "export" ? <Spinner size={12} /> : <Download size={14} strokeWidth={1.5} />}
         </button>
+        {isWebBuild() && (
+          <button
+            type="button"
+            className={styles.selection_action}
+            title={t("artifacts.share_selected", "分享所选")}
+            aria-label={t("artifacts.share_selected", "分享所选")}
+            disabled={busy || batchKind !== null}
+            onClick={() => setShareDialog("selected")}
+          >
+            <Link2 size={14} strokeWidth={1.5} />
+          </button>
+        )}
         <button
           type="button"
           className={`${styles.selection_action} ${styles.selection_action_danger}`}
@@ -1130,6 +1145,17 @@ export function ArtifactsView() {
         <option value="name">{t("artifacts.sort_name", "名称")}</option>
         <option value="workspace">{t("artifacts.sort_workspace", "来源")}</option>
       </select>
+      {isWebBuild() && (
+        <button
+          type="button"
+          className={styles.layout_button}
+          title={t("artifacts.share_manage", "分享链接管理")}
+          aria-label={t("artifacts.share_manage", "分享链接管理")}
+          onClick={() => setShareDialog("manage")}
+        >
+          <Link2 size={14} strokeWidth={1.5} />
+        </button>
+      )}
       <span className={styles.layout_switch}>
         <button
           type="button"
@@ -1211,6 +1237,18 @@ export function ArtifactsView() {
         <TopProgress active={showProgress} />
       </div>
       {error && <div className={styles.error_line}>{error}</div>}
+      {shareDialog === "selected" && checkedItems.length > 0 && (
+        <ShareSelectedDialog
+          artifactIds={checkedItems.map((a) => a.id)}
+          defaultTitle={
+            checkedItems.length === 1
+              ? checkedItems[0].title
+              : `${checkedItems[0].title} +${checkedItems.length - 1}`
+          }
+          onClose={() => setShareDialog(null)}
+        />
+      )}
+      {shareDialog === "manage" && <ShareManagerDialog onClose={() => setShareDialog(null)} />}
       {/* What the pointer is carrying. `pointer-events: none` in CSS, or it
           would hit-test as the drop target under itself. */}
       {dragging.length > 0 && dragPoint && (

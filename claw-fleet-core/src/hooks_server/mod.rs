@@ -6,6 +6,7 @@
 
 pub mod auth;
 pub mod cors;
+pub mod origin_guard;
 pub mod multipart;
 pub mod public_files;
 pub mod sse;
@@ -1203,6 +1204,42 @@ fn handle_request(
             }
             let _ = request.respond(res);
             return;
+        }
+
+        // Cross-origin state-changing requests from browsers (a scripted
+        // `/share/` page, or any other site) never reach a handler — see
+        // origin_guard.rs for what it lets through and why.
+        {
+            let hv = |name: &'static str| {
+                request
+                    .headers()
+                    .iter()
+                    .find(|h| h.field.equiv(name))
+                    .map(|h| h.value.as_str().to_string())
+            };
+            let (origin, sfs, host, fwd) = (
+                hv("Origin"),
+                hv("Sec-Fetch-Site"),
+                hv("Host"),
+                hv("X-Forwarded-Host"),
+            );
+            let method = request.method().to_string();
+            let facts = origin_guard::RequestFacts {
+                method: &method,
+                path,
+                origin: origin.as_deref(),
+                sec_fetch_site: sfs.as_deref(),
+                host: host.as_deref(),
+                forwarded_host: fwd.as_deref(),
+                has_authorization: hv("Authorization").is_some(),
+            };
+            if let origin_guard::Verdict::Reject(why) =
+                origin_guard::verdict(&facts, cors::cors_enabled(auth_disabled))
+            {
+                eprintln!("[fleet serve] refused cross-origin {method} {path}: {why}");
+                let _ = request.respond(tiny_http::Response::empty(403));
+                return;
+            }
         }
 
         // Handle SSE endpoint — takes over the connection. Cheap: it upgrades

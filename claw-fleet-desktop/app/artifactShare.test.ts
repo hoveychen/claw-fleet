@@ -1,11 +1,15 @@
 import { describe, expect, it } from "vitest";
 
-import { activeShares, shareLinkHref, type ShareLink } from "./artifactShare";
+import { activeShares, creatorOf, liveItemCount, shareLinkHref, type ShareLink } from "./artifactShare";
 
 function link(over: Partial<ShareLink> = {}): ShareLink {
   return {
     token: "tok",
     artifactId: "a1",
+    artifactIds: ["a1"],
+    title: "t",
+    items: [{ artifactId: "a1", title: "t", name: "t.pdf", sizeBytes: 1, missing: false }],
+    creator: { kind: "ui" },
     createdMs: 1_000,
     expiresMs: null,
     revoked: false,
@@ -45,5 +49,30 @@ describe("activeShares", () => {
       now,
     );
     expect(kept.map((l) => l.token)).toEqual(["never", "future"]);
+  });
+});
+
+describe("creatorOf", () => {
+  it("labels agents by a short session id and everyone else by kind", () => {
+    expect(creatorOf(link({ creator: { kind: "agent", sessionId: "0123456789abcdef" } }))).toEqual({
+      kind: "agent",
+      session: "01234567",
+    });
+    expect(creatorOf(link({ creator: { kind: "agent" } }))).toEqual({ kind: "agent", session: null });
+    expect(creatorOf(link({ creator: { kind: "cli" } }))).toEqual({ kind: "cli", session: null });
+  });
+
+  it("treats a record without a creator as made in the UI", () => {
+    expect(creatorOf({ creator: undefined as never })).toEqual({ kind: "ui", session: null });
+  });
+});
+
+describe("liveItemCount", () => {
+  it("counts only items that still exist", () => {
+    const items = [
+      { artifactId: "a", title: "", name: "a", sizeBytes: 1, missing: false },
+      { artifactId: "b", title: "", name: "", sizeBytes: 0, missing: true },
+    ];
+    expect(liveItemCount(link({ items, artifactIds: ["a", "b"] }))).toBe(1);
   });
 });
