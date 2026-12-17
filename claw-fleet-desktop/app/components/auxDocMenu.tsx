@@ -10,6 +10,7 @@ import {
   Download,
   ExternalLink,
   FolderOpen,
+  Link2,
   Package,
   PanelRightClose,
   Printer,
@@ -339,6 +340,7 @@ export function buildArtifactMenu({
   onExport,
   onOpenPage,
   onDelete,
+  onShare,
 }: {
   doc: AuxDoc;
   tail: AuxCardTail;
@@ -353,6 +355,9 @@ export function buildArtifactMenu({
   /** Confirms, deletes, then dismisses the card — the card should never outlive
    *  the artifact it displays, so this closes them together. */
   onDelete: () => void;
+  /** Opens the public share-link dialog. The caller passes it only in the web
+   *  build (`isWebBuild()`); absent, the menu has no share item. */
+  onShare?: () => void;
 }): AuxMenuBuild {
   const openPage: AuxAction = {
     id: "open-page",
@@ -396,6 +401,9 @@ export function buildArtifactMenu({
     { id: openPage.id, label: openPage.label, icon: openPage.icon, dividerBefore: true, onSelect: openPage.onSelect },
     { id: exportIt.id, label: t("artifacts.export_short", "导出") + "…", icon: exportIt.icon, onSelect: exportIt.onSelect },
   ];
+  if (onShare) {
+    menu.push({ id: "share", label: t("artifacts.share_menu", "分享链接…"), icon: <Link2 {...ICON} />, onSelect: onShare });
+  }
   if (canRevealPath()) {
     menu.push(
       { id: reveal.id, label: reveal.label, icon: reveal.icon, onSelect: reveal.onSelect },

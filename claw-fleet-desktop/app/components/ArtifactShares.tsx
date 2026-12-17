@@ -309,6 +309,30 @@ function DialogFrame({ title, onClose, children }: { title: string; onClose: () 
   );
 }
 
+/**
+ * The one-artifact share panel as a dialog, for surfaces that have no detail
+ * pane to host it inline (the Library page's reader and the rail cards, via
+ * their ⋯ menu). Same panel, so the two entries cannot drift.
+ */
+export function ArtifactShareDialog({
+  artifactId,
+  title,
+  onClose,
+}: {
+  artifactId: string;
+  title: string;
+  onClose: () => void;
+}) {
+  const { t } = useTranslation();
+  const [error, setError] = useState<string | null>(null);
+  return (
+    <DialogFrame title={t("artifacts.share_dialog_title", "分享「{{title}}」", { title })} onClose={onClose}>
+      <ArtifactShares artifactId={artifactId} onError={setError} />
+      {error && <div className={styles.error_line}>{error}</div>}
+    </DialogFrame>
+  );
+}
+
 /** "分享所选": one package link for the checked artifacts. */
 export function ShareSelectedDialog({
   artifactIds,
