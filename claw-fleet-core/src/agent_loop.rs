@@ -943,6 +943,7 @@ fn arm_timer_with(fleet_bin: &str, rec: &LoopRecord) -> Result<u32, String> {
     // CREATE_NO_WINDOW on Windows: a loop-timer re-arm spawned from the desktop
     // GUI must not flash a conhost box. No-op on Unix (setsid detach below).
     crate::process_util::no_window(&mut cmd);
+    cmd.env("PATH", crate::session_launch::timer_path());
     cmd.arg("loop")
         .arg("fire")
         .arg(&rec.id)

@@ -90,6 +90,33 @@ pub(crate) fn augmented_path_with_front(front: &[PathBuf]) -> String {
         })
 }
 
+/// PATH for a detached `fleet {watch,schedule,loop} fire` timer: the parent's
+/// PATH unchanged and in order, followed by `~/.fleet/bin` and the common
+/// install dirs it lacks.
+///
+/// The timer runs the user's `until` / `progress` / `capture` gates through
+/// `sh -c`. When the desktop app (launched by launchd, PATH
+/// `/usr/bin:/bin:/usr/sbin:/sbin`) re-arms a stranded timer, the gate used to
+/// inherit that minimal PATH: on 2026-12-17 watch b2bf6bba, registered from an
+/// MCP process where `gh` resolved, was re-armed by the desktop's reconcile and
+/// then polled `gh: command not found` until its expect-by check-in. Appending
+/// rather than prepending keeps a timer armed from a full shell resolving
+/// binaries exactly as the agent's own shell did.
+pub(crate) fn timer_path() -> String {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    let front: Vec<PathBuf> = crate::fleet_cli::fleet_bin_dir().into_iter().collect();
+    for dir in std::env::split_paths(&augmented_path_with_front(&front)) {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    std::env::join_paths(&dirs)
+        .map(|os| os.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| augmented_path_with_front(&front))
+}
+
 /// The same directory list [`augmented_path_with_front`] builds, unjoined.
 ///
 /// Split out because two callers want to *search* those dirs rather than hand
@@ -1459,6 +1486,19 @@ mod path_tests {
     /// broke on Windows (separator `;`): the whole string collapsed into one
     /// unparseable entry. The test can't run on Windows in CI, but it locks the
     /// join against regressing to manual `:`-concatenation on any platform.
+    #[test]
+    fn timer_path_keeps_parent_order_and_appends_missing_install_dirs() {
+        let parent: Vec<PathBuf> = std::env::var_os("PATH")
+            .map(|p| std::env::split_paths(&p).collect())
+            .unwrap_or_default();
+        let got: Vec<PathBuf> = std::env::split_paths(&timer_path()).collect();
+        assert_eq!(&got[..parent.len()], &parent[..], "parent PATH must stay first, in order");
+        #[cfg(unix)]
+        assert!(got.contains(&PathBuf::from("/opt/homebrew/bin")), "install dirs must be appended: {got:?}");
+        let tail = &got[parent.len()..];
+        assert!(tail.iter().all(|d| !parent.contains(d)), "appended dirs must not repeat parent entries");
+    }
+
     #[test]
     fn augmented_path_front_dir_leads_and_stays_a_separate_entry() {
         let _guard = crate::session::fleet_home_lock();

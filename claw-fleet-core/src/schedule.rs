@@ -1084,6 +1084,7 @@ fn arm_timer_with(fleet_bin: &str, rec: &ScheduleRecord) -> Result<u32, String> 
     // process_util::command: no conhost flash on Windows; a Windows child
     // survives its parent by default, so no setsid analogue is needed there.
     let mut cmd = crate::process_util::command(fleet_bin);
+    cmd.env("PATH", crate::session_launch::timer_path());
     cmd.arg("schedule")
         .arg("fire")
         .arg(&rec.id)

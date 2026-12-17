@@ -2153,6 +2153,7 @@ fn arm_timer_with(fleet_bin: &str, rec: &WatchRecord) -> Result<u32, String> {
     // default (no job object is attached), so the detach contract holds
     // without extra flags.
     let mut cmd = crate::process_util::command(fleet_bin);
+    cmd.env("PATH", crate::session_launch::timer_path());
     cmd.arg("watch")
         .arg("fire")
         .arg(&rec.id)
