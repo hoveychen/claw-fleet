@@ -17,6 +17,7 @@ import {
   FolderUp,
   Image as ImageIcon,
   Inbox,
+  Link2,
   ListChecks,
   Music,
   Presentation,
@@ -49,9 +50,11 @@ import {
 import { isIngestRunning, ingestBatchKey, type IngestBatchSummary } from "../../../shared-ts/libraryIngest";
 import { snippetRuns, type LibraryHit } from "../../../shared-ts/librarySearch";
 import { artifactBlobUrl, artifactPosterUrl } from "../artifactAssets";
+import { isWebBuild } from "../hostEnv";
 import { thumbMode } from "../officePreview";
 import type { PickKind } from "../libraryUpload";
 import ArtifactThumb from "./ArtifactThumb";
+import { ShareManagerDialog, ShareSelectedDialog } from "./ArtifactShares";
 import { BatchRow } from "./LibraryBatch";
 import { originTitle } from "./LibraryFolderRail";
 import { SkeletonList, Spinner } from "./loading";
@@ -482,6 +485,13 @@ function FolderContent(props: Props & { project: LibraryProjectTree; view: Libra
   };
   const shownKeys = shown.map((r) => libraryEntryKey(r.entry));
   const allShownPicked = shownKeys.length > 0 && shownKeys.every((k) => picked.has(k));
+  // Public share links: web build only, same gate as the artifact page (see
+  // `canShare` in ArtifactsView). Only artifacts can be shared — wiki docs are
+  // skipped and the bar says how many.
+  const canShare = isWebBuild();
+  const [shareDialog, setShareDialog] = useState<"selected" | "manage" | null>(null);
+  const pickedArtifactIds = [...picked].filter((k) => k.startsWith("artifact:")).map((k) => k.slice("artifact:".length));
+  const pickedDocCount = picked.size - pickedArtifactIds.length;
 
   const crumbs = folder ? folder.split("/") : [];
   const label = node ? node.label : t("library.unfiled", "未归档");
@@ -527,6 +537,18 @@ function FolderContent(props: Props & { project: LibraryProjectTree; view: Libra
               }
               testId="folder"
             />
+            {canShare && (
+              <button
+                type="button"
+                className={styles.upload_btn}
+                title={t("artifacts.share_manage", "分享链接管理")}
+                onClick={() => setShareDialog("manage")}
+                data-library-share-manage
+              >
+                <Link2 size={13} strokeWidth={1.6} />
+                {t("library.share_links", "分享链接")}
+              </button>
+            )}
             <UploadVerbs verbs={verbs} showRefile={!node && view.unfiledTotal > 0} />
           </span>
         </div>
@@ -625,6 +647,25 @@ function FolderContent(props: Props & { project: LibraryProjectTree; view: Libra
             }
             testId="selection"
           />
+          {canShare && (
+            <button
+              type="button"
+              className={styles.upload_btn}
+              title={
+                pickedDocCount > 0
+                  ? t("library.share_selected_skip_docs", "知识库文档不能分享，已跳过 {{n}} 份", { n: pickedDocCount })
+                  : t("library.share_selected_hint", "把勾选的产出生成一个只读分享链接")
+              }
+              disabled={pickedArtifactIds.length === 0}
+              onClick={() => setShareDialog("selected")}
+              data-library-share-selected
+            >
+              <Link2 size={13} strokeWidth={1.6} />
+              {pickedDocCount > 0 && pickedArtifactIds.length > 0
+                ? t("library.share_selected_n", "分享所选（{{n}} 份产出）", { n: pickedArtifactIds.length })
+                : t("artifacts.share_selected", "分享所选")}
+            </button>
+          )}
           <button
             type="button"
             className={styles.select_close}
@@ -660,6 +701,17 @@ function FolderContent(props: Props & { project: LibraryProjectTree; view: Libra
           })}
         </div>
       )}
+      {shareDialog === "selected" && pickedArtifactIds.length > 0 && (
+        <ShareSelectedDialog
+          artifactIds={pickedArtifactIds}
+          defaultTitle={t("library.export_selection_name", "{{name}}（{{n}} 项）", {
+            name: label,
+            n: pickedArtifactIds.length,
+          })}
+          onClose={() => setShareDialog(null)}
+        />
+      )}
+      {shareDialog === "manage" && <ShareManagerDialog onClose={() => setShareDialog(null)} />}
     </div>
   );
 }

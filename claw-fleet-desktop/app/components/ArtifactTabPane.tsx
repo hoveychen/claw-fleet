@@ -16,6 +16,7 @@ import { usePending } from "../hooks/usePending";
 import { useDelayedFlag } from "../hooks/useDelayedFlag";
 import { Skeleton, SkeletonCard, TopProgress } from "./loading";
 import { ArtifactStage, type Artifact } from "./ArtifactsView";
+import { ArtifactShareDialog } from "./ArtifactShares";
 import { LibrarySummary } from "./LibrarySummary";
 import { timeAgo } from "./timeAgo";
 import styles from "./TabPanes.module.css";
@@ -40,6 +41,7 @@ export function ArtifactTabPane({ doc, tail }: { doc: AuxDoc; tail: AuxCardTail 
   const [artifact, setArtifact] = useState<Artifact | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [sharing, setSharing] = useState(false);
   const id = doc.ref;
 
   useEffect(() => {
@@ -107,7 +109,14 @@ export function ArtifactTabPane({ doc, tail }: { doc: AuxDoc; tail: AuxCardTail 
     onExport: () => void doExport(),
     onOpenPage: () => requestArtifactNav(id),
     onDelete: doDelete,
+    // Public links exist only in the browser build — see `canShare` in
+    // ArtifactsView for why this is `isWebBuild()` and not `!isTauriHost()`.
+    // Offered once the artifact is known: a missing one has nothing to share.
+    onShare: isWebBuild() && artifact ? () => setSharing(true) : undefined,
   });
+  const shareDialog = sharing && artifact && (
+    <ArtifactShareDialog artifactId={artifact.id} title={title} onClose={() => setSharing(false)} />
+  );
 
   if (!artifact) {
     // Before the first fetch settles, "deleted" would be a lie — so the card
@@ -173,6 +182,7 @@ export function ArtifactTabPane({ doc, tail }: { doc: AuxDoc; tail: AuxCardTail 
       <div className={styles.body}>
         <ArtifactStage artifact={artifact} />
       </div>
+      {shareDialog}
     </AuxPane>
   );
 }
