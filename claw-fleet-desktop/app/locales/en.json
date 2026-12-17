@@ -145,7 +145,9 @@
         "note": "Doing"
       },
       "artifact": {
-        "note": "Note"
+        "note": "Note",
+        "ids": "Artifacts",
+        "expiry": "Expires in"
       }
     },
     "summary": {
@@ -210,7 +212,8 @@
         "get": "Artifact {{id}}",
         "delete": "Deleted artifact {{id}}",
         "folders": "Listed library folders",
-        "search": "Searched artifacts {{query}}"
+        "search": "Searched artifacts {{query}}",
+        "share": "Shared artifacts"
       },
       "inspect": {
         "list": "Listed running agents",
