@@ -555,6 +555,63 @@ impl TickState {
     }
 }
 
+/// How far the wall clock may run ahead of the monotonic clock between two
+/// reconciles before we call it a system sleep. A tick that is merely late
+/// advances both clocks alike, so only a suspend opens this gap.
+const SLEEP_DETECT_SLACK_MS: u64 = 30_000;
+
+/// How long reconcile stands down after a sleep: three timer naps (each timer
+/// heartbeats at most every 30s of monotonic time), the same margin the
+/// stranded verdict itself uses.
+const POST_SLEEP_HOLD: Duration = Duration::from_secs(90);
+
+/// Holds reconcile back right after the machine wakes.
+///
+/// Timers heartbeat `last_poll_at` in wall-clock ms but nap with
+/// `thread::sleep`, whose monotonic clock stops while the machine is suspended.
+/// After a lid-close longer than the 90s stranded grace, every live timer's
+/// heartbeat looks stale until its nap finishes, and a reconcile that runs
+/// first re-arms all of them. On 2026-12-17 a 2-minute clamshell sleep
+/// (14:57:37 → dark wake 14:59:32) was followed at 14:59:39 by "re-armed 6
+/// stranded watch timer(s)" whose originals were all still alive and later
+/// exited as superseded; the same happened again after the 15:20:53 wake.
+#[derive(Default)]
+struct SleepGuard {
+    last: Option<(u64, Instant)>,
+    hold_until: Option<Instant>,
+}
+
+impl SleepGuard {
+    const fn new() -> Self {
+        Self { last: None, hold_until: None }
+    }
+
+    fn should_reconcile(&mut self, wall_ms: u64, mono: Instant) -> bool {
+        if let Some((prev_wall, prev_mono)) = self.last {
+            let wall_elapsed = wall_ms.saturating_sub(prev_wall);
+            let mono_elapsed = mono.saturating_duration_since(prev_mono).as_millis() as u64;
+            if wall_elapsed > mono_elapsed + SLEEP_DETECT_SLACK_MS {
+                log_debug(&format!(
+                    "reconcile: system slept ~{}s; holding timer reconcile for {}s so live timers can heartbeat",
+                    (wall_elapsed - mono_elapsed) / 1000,
+                    POST_SLEEP_HOLD.as_secs()
+                ));
+                self.hold_until = Some(mono + POST_SLEEP_HOLD);
+            }
+        }
+        self.last = Some((wall_ms, mono));
+        match self.hold_until {
+            Some(until) if mono < until => false,
+            _ => {
+                self.hold_until = None;
+                true
+            }
+        }
+    }
+}
+
+static RECONCILE_SLEEP_GUARD: Mutex<SleepGuard> = Mutex::new(SleepGuard::new());
+
 /// Re-arm watch / schedule / loop timers whose detached process died. Until
 /// this ran on every tick, only a Stop hook did it, so a timer killed by a
 /// reboot waited for some session to end a turn: watch 36ae214f's deadline
@@ -566,6 +623,17 @@ pub fn reconcile_timers() {
     // The timer stores live under the real home, not the test's FLEET_HOME: a
     // unit-test tick would re-arm the developer's own watches.
     if cfg!(test) {
+        return;
+    }
+    let wall_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let proceed = RECONCILE_SLEEP_GUARD
+        .lock()
+        .map(|mut g| g.should_reconcile(wall_ms, Instant::now()))
+        .unwrap_or(true);
+    if !proceed {
         return;
     }
     for (kind, ids) in [
@@ -621,6 +689,31 @@ fn run_with_interval<F: Fn() -> Vec<SessionInfo>>(
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize as TestCounter;
+
+    #[test]
+    fn sleep_guard_runs_at_startup_and_on_steady_or_late_ticks() {
+        let mut g = SleepGuard::new();
+        let t0 = Instant::now();
+        assert!(g.should_reconcile(1_000_000, t0), "first call must reconcile (reboot recovery)");
+        assert!(g.should_reconcile(1_030_000, t0 + Duration::from_secs(30)));
+        // A tick 5 minutes late with no suspend: both clocks moved alike, so a
+        // timer that really died must still be re-armed.
+        assert!(g.should_reconcile(1_330_000, t0 + Duration::from_secs(330)));
+    }
+
+    #[test]
+    fn sleep_guard_holds_reconcile_after_a_suspend_then_resumes() {
+        let mut g = SleepGuard::new();
+        let t0 = Instant::now();
+        assert!(g.should_reconcile(1_000_000, t0));
+        // 2-minute lid close: wall clock jumps 150s, monotonic only 30s.
+        let wake = t0 + Duration::from_secs(30);
+        assert!(!g.should_reconcile(1_150_000, wake), "must hold right after wake");
+        assert!(!g.should_reconcile(1_180_000, wake + Duration::from_secs(30)));
+        assert!(!g.should_reconcile(1_210_000, wake + Duration::from_secs(60)));
+        assert!(g.should_reconcile(1_240_000, wake + POST_SLEEP_HOLD), "hold must end after one grace window");
+        assert!(g.should_reconcile(1_270_000, wake + POST_SLEEP_HOLD + Duration::from_secs(30)));
+    }
 
     /// One `tick` with an empty scan must not panic and must leave the shared
     /// session list holding exactly what `scan` returned. Auto-resume is
