@@ -656,7 +656,7 @@ fn db_fingerprint(db: &Path) -> [(u64, u64); 2] {
 
 type DbFingerprint = [(u64, u64); 2];
 
-/// What the 5s scan, the stuck-turn probe and the usage fold read from a
+/// What the 5s scan and the usage fold read from a
 /// conversation: everything except the decoded message bodies, which hold
 /// base64 images and whole tool outputs and are only needed by the detail view.
 #[derive(Clone, Debug, Default)]
@@ -863,9 +863,11 @@ pub struct RunMeta {
     /// resume of a conversation the user opened in agy by hand.
     #[serde(default)]
     pub entrypoint: Option<String>,
-    /// True when Fleet detected that the conversation DB already settled on a
-    /// terminal assistant turn while the headless `agy` process hung after an
-    /// upstream stream interruption, and closed the run out cleanly.
+    /// True on runs an older Fleet closed out as "stuck" (a 15s-quiet settled
+    /// turn) and SIGTERMed itself. That settler was removed on 2026-12-17: all
+    /// six of its recorded firings killed a run that was waiting on a background
+    /// command or an `invoke_subagent` child. Still read so those old records
+    /// keep reporting a clean end instead of the SIGTERM's `interrupted`.
     #[serde(default)]
     pub settled_clean: bool,
 }
@@ -2224,117 +2226,6 @@ pub fn is_known_session(session_id: &str) -> bool {
     runs_dir().is_some_and(|d| !load_runs_for_session(&d, id).is_empty())
 }
 
-/// How long a conversation DB and run `.out` must stay quiet after a terminal
-/// `PLANNER_RESPONSE`/`FINISH` step before a still-alive `agy` process is
-/// treated as a post-interrupt zombie that missed its own exit.
-const STUCK_FINISH_GRACE_MS: u64 = 15_000;
-
-/// Detect a Fleet-started `agy` run whose headless CLI process hung after an
-/// upstream stream interruption while agy's backend finished the turn in the
-/// conversation DB. Returns the terminal step's timestamp when all guards pass:
-///
-/// 1. The conversation's last step settled as a terminal assistant turn (no
-///    pending tool calls) *after* this run started (not a prior turn's tail).
-/// 2. Neither the DB/WAL nor the run's `.out` has been modified for at least
-///    [`STUCK_FINISH_GRACE_MS`], so a normally exiting turn settles on its own.
-fn stuck_finished_turn_ms(
-    last: &RunRecord,
-    conv_tail_end_ms: Option<u64>,
-    db_mtime_ms: Option<u64>,
-    out_mtime_ms: Option<u64>,
-    now: u64,
-) -> Option<u64> {
-    let turn_end = conv_tail_end_ms?;
-    if turn_end <= last.meta.started_ms {
-        return None;
-    }
-    let newest = turn_end
-        .max(db_mtime_ms.unwrap_or(0))
-        .max(out_mtime_ms.unwrap_or(0));
-    if now.saturating_sub(newest) < STUCK_FINISH_GRACE_MS {
-        return None;
-    }
-    Some(turn_end)
-}
-
-/// True when a subagent of `conv_id` that was active during this run is still
-/// mid-turn.
-///
-/// `invoke_subagent` children run inside the same `agy -p` process, which
-/// stays alive after the main turn's final reply until every child reports
-/// back (agy 1.5.0 changelog; measured on 1.5.31: 65s of silence on the main
-/// conversation's DB and stdout, then the child's message and a SUCCESS
-/// result). The children write only their own DBs, so the stuck-turn check
-/// must not read that silence as a hung process — on 2026-12-16 it SIGTERMed
-/// two runs of one session 25–30s after the main turn ended and every child
-/// died mid-task.
-///
-/// agy's `subagents/*.json` state stays `SUBAGENT_STATE_ALIVE` even after a
-/// child finishes, so the child's own conversation tail is the signal. A child
-/// whose DB was last written before this run started is left over from an
-/// earlier (killed) run and is ignored, so it cannot pin later runs forever.
-fn has_unsettled_subagent(agy_home: &Path, conv_id: &str, run_started_ms: u64) -> bool {
-    let dir = agy_home
-        .join("brain")
-        .join(conv_id)
-        .join(".system_generated")
-        .join("subagents");
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
-        }
-        let child = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .and_then(|v| v.get("conversationId").and_then(Value::as_str).map(str::to_string))
-            .or_else(|| path.file_stem().and_then(|s| s.to_str()).map(str::to_string));
-        let Some(child) = child else { continue };
-        if child.is_empty() || child.contains(['/', '\\']) || child.contains("..") {
-            continue;
-        }
-        let db = agy_home.join("conversations").join(format!("{child}.db"));
-        if !db.is_file() {
-            continue;
-        }
-        let last_write = mtime_ms(&db).max(mtime_ms(&wal_path(&db))).unwrap_or(0);
-        if last_write < run_started_ms {
-            continue;
-        }
-        if conversation_summary(&db, &child).tail_turn_ended_ms.is_none() {
-            return true;
-        }
-    }
-    false
-}
-
-/// Persist a clean close-out for a stuck-but-finished run *before* killing its
-/// hung CLI process so a trailing `error: interrupted` from SIGTERM/SIGKILL
-/// never turns a completed turn into a failure.
-fn settle_stuck_run_on_disk(
-    runs_dir: &Path,
-    run_id: &str,
-    session_id: &str,
-    pid: u32,
-    turn_end_ms: u64,
-) {
-    update_meta(runs_dir, run_id, |m| {
-        m.settled_clean = true;
-        m.ended_ms.get_or_insert(turn_end_ms);
-        m.exit_code = Some(0);
-        if m.conversation_id.is_none() {
-            m.conversation_id = Some(session_id.to_string());
-        }
-    });
-    crate::log_debug(&format!(
-        "agy: settling stuck finished run {run_id} (session {session_id}, pid {pid}, turn_end_ms={turn_end_ms})"
-    ));
-    let _ = crate::session::kill_pid_impl(pid);
-}
-
 /// Probe one agy session without running a full scan. Returns `None` when
 /// `session_id` does not belong to agy.
 pub fn probe_session(session_id: &str) -> Option<AgyProbe> {
@@ -2342,20 +2233,12 @@ pub fn probe_session(session_id: &str) -> Option<AgyProbe> {
     if id.is_empty() || id.contains(['/', '\\']) || id.contains("..") {
         return None;
     }
-    let dir = runs_dir();
-    let home = agy_home();
-    let (probe, stuck) = probe_session_at(
+    probe_session_at(
         id,
-        dir.as_deref(),
-        home.as_deref(),
+        runs_dir().as_deref(),
+        agy_home().as_deref(),
         &crate::session::is_process_alive,
-        now_ms(),
-        crate::codex_source::session_has_pending_decision(id),
-    );
-    if let (Some(d), Some((run_id, pid, turn_end_ms))) = (dir.as_deref(), stuck) {
-        settle_stuck_run_on_disk(d, &run_id, id, pid, turn_end_ms);
-    }
-    probe
+    )
 }
 
 fn load_runs_for_session(dir: &Path, session_id: &str) -> Vec<(RunRecord, Option<u64>)> {
@@ -2389,7 +2272,7 @@ fn probe_session_in(
     home: Option<&Path>,
     is_alive: &impl Fn(u32) -> bool,
 ) -> Option<AgyProbe> {
-    probe_session_at(session_id, runs_dir, home, is_alive, now_ms(), false).0
+    probe_session_at(session_id, runs_dir, home, is_alive)
 }
 
 fn probe_session_at(
@@ -2397,9 +2280,7 @@ fn probe_session_at(
     runs_dir: Option<&Path>,
     home: Option<&Path>,
     is_alive: &impl Fn(u32) -> bool,
-    now: u64,
-    has_pending_decision: bool,
-) -> (Option<AgyProbe>, Option<(String, u32, u64)>) {
+) -> Option<AgyProbe> {
     use crate::session_probe::TailVerdict;
 
     let matched_runs = runs_dir
@@ -2416,41 +2297,15 @@ fn probe_session_at(
 
     if let Some((last, out_mtime)) = matched_runs.last() {
         let running = !last.ended() && last.meta.pid.is_some_and(is_alive);
+        // A live process is in flight even when the conversation tail looks
+        // finished: `agy -p` stays up after the main reply until background
+        // commands and `invoke_subagent` children report back.
         if running {
-            if !has_pending_decision {
-                let conv_tail_end_ms = db_path
-                    .as_deref()
-                    .and_then(|p| conversation_summary(p, session_id).tail_turn_ended_ms);
-                if let Some(turn_end_ms) =
-                    stuck_finished_turn_ms(last, conv_tail_end_ms, db_mtime, *out_mtime, now)
-                        .filter(|_| {
-                            !home.is_some_and(|h| {
-                                has_unsettled_subagent(h, session_id, last.meta.started_ms)
-                            })
-                        })
-                {
-                    let stuck = last
-                        .meta
-                        .pid
-                        .map(|pid| (last.meta.run_id.clone(), pid, turn_end_ms));
-                    return (
-                        Some(AgyProbe {
-                            running: false,
-                            tail: TailVerdict::Ended,
-                            mtime_ms: Some(turn_end_ms),
-                        }),
-                        stuck,
-                    );
-                }
-            }
-            return (
-                Some(AgyProbe {
-                    running: true,
-                    tail: TailVerdict::InFlight,
-                    mtime_ms: out_mtime.or(Some(last.meta.started_ms)),
-                }),
-                None,
-            );
+            return Some(AgyProbe {
+                running: true,
+                tail: TailVerdict::InFlight,
+                mtime_ms: out_mtime.or(Some(last.meta.started_ms)),
+            });
         }
         let run_mtime = last
             .meta
@@ -2463,51 +2318,39 @@ fn probe_session_at(
             let summary_running = row.status.contains("RUNNING") && !row.killed;
             let summary_mtime = row.last_modified_ms.max(db_mtime);
             if summary_running && summary_mtime > run_mtime {
-                return (
-                    Some(AgyProbe {
-                        running: true,
-                        tail: TailVerdict::InFlight,
-                        mtime_ms: summary_mtime,
-                    }),
-                    None,
-                );
+                return Some(AgyProbe {
+                    running: true,
+                    tail: TailVerdict::InFlight,
+                    mtime_ms: summary_mtime,
+                });
             }
         }
         if let Some(err) = last.error_text() {
-            return (
-                Some(AgyProbe {
-                    running: false,
-                    tail: agy_error_verdict(last, &err),
-                    mtime_ms: run_mtime,
-                }),
-                None,
-            );
+            return Some(AgyProbe {
+                running: false,
+                tail: agy_error_verdict(last, &err),
+                mtime_ms: run_mtime,
+            });
         }
         if last.ended() {
-            return (
-                Some(AgyProbe {
-                    running: false,
-                    tail: TailVerdict::Ended,
-                    mtime_ms: run_mtime,
-                }),
-                None,
-            );
+            return Some(AgyProbe {
+                running: false,
+                tail: TailVerdict::Ended,
+                mtime_ms: run_mtime,
+            });
         }
         // Not ended and pid is gone: the turn died mid-flight without writing a result.
-        return (
-            Some(AgyProbe {
-                running: false,
-                tail: TailVerdict::InFlight,
-                mtime_ms: run_mtime,
-            }),
-            None,
-        );
+        return Some(AgyProbe {
+            running: false,
+            tail: TailVerdict::InFlight,
+            mtime_ms: run_mtime,
+        });
     }
 
     // No Fleet run records (expired or started in agy's own TUI): fall back to
     // agy's conversation database and summary index.
     if summary.is_none() && db_path.is_none() {
-        return (None, None);
+        return None;
     }
     let summary_running = summary
         .as_ref()
@@ -2516,18 +2359,15 @@ fn probe_session_at(
         .as_ref()
         .and_then(|r| r.last_modified_ms)
         .max(db_mtime);
-    (
-        Some(AgyProbe {
-            running: summary_running,
-            tail: if summary_running {
-                TailVerdict::InFlight
-            } else {
-                TailVerdict::Ended
-            },
-            mtime_ms: mtime,
-        }),
-        None,
-    )
+    Some(AgyProbe {
+        running: summary_running,
+        tail: if summary_running {
+            TailVerdict::InFlight
+        } else {
+            TailVerdict::Ended
+        },
+        mtime_ms: mtime,
+    })
 }
 
 /// Close out run records whose process is gone but whose end was never
@@ -2561,59 +2401,6 @@ fn settle_orphan_runs(dir: &Path, runs: &mut [RunRecord], is_alive: &impl Fn(u32
         r.meta.exit_code = Some(code);
         if r.meta.conversation_id.is_none() {
             r.meta.conversation_id = conv;
-        }
-    }
-}
-
-/// Close out still-alive Fleet runs whose conversation DB has already settled
-/// on a terminal assistant turn and stayed quiet past [`STUCK_FINISH_GRACE_MS`].
-/// This recovers from headless `agy` processes that hang after an upstream
-/// stream interruption while agy's backend finishes the turn.
-fn settle_stuck_runs(
-    dir: &Path,
-    conversations_dir: &Path,
-    runs: &mut [RunRecord],
-    is_alive: &impl Fn(u32) -> bool,
-    now: u64,
-) {
-    for r in runs.iter_mut() {
-        if r.ended() {
-            continue;
-        }
-        let Some(pid) = r.meta.pid else { continue };
-        if !is_alive(pid) {
-            continue;
-        }
-        let Some(conv_id) = r.conversation_id().map(str::to_string) else {
-            continue;
-        };
-        if crate::codex_source::session_has_pending_decision(&conv_id) {
-            continue;
-        }
-        let db = conversations_dir.join(format!("{conv_id}.db"));
-        if !db.is_file() {
-            continue;
-        }
-        let db_mtime = mtime_ms(&db).max(mtime_ms(&wal_path(&db)));
-        let out_mtime = mtime_ms(&dir.join(format!("{}.out", r.meta.run_id)));
-        let conv = conversation_summary(&db, &conv_id);
-        let Some(turn_end_ms) =
-            stuck_finished_turn_ms(r, conv.tail_turn_ended_ms, db_mtime, out_mtime, now)
-        else {
-            continue;
-        };
-        if conversations_dir
-            .parent()
-            .is_some_and(|h| has_unsettled_subagent(h, &conv_id, r.meta.started_ms))
-        {
-            continue;
-        }
-        settle_stuck_run_on_disk(dir, &r.meta.run_id, &conv_id, pid, turn_end_ms);
-        r.meta.settled_clean = true;
-        r.meta.ended_ms = Some(turn_end_ms);
-        r.meta.exit_code = Some(0);
-        if r.meta.conversation_id.is_none() {
-            r.meta.conversation_id = Some(conv_id);
         }
     }
 }
@@ -2686,15 +2473,6 @@ impl AgentSource for AgySource {
             Some(d) => {
                 let mut runs = run_cache::runs(&d).records.clone();
                 settle_orphan_runs(&d, &mut runs, &crate::session::is_process_alive);
-                if let Some(conv_dir) = home.as_ref().map(|h| h.join("conversations")) {
-                    settle_stuck_runs(
-                        &d,
-                        &conv_dir,
-                        &mut runs,
-                        &crate::session::is_process_alive,
-                        now_ms(),
-                    );
-                }
                 runs
             }
             None => Vec::new(),
@@ -4135,8 +3913,13 @@ AGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429): Individual quota reach
         assert_eq!(stale_wait[0].cost_speed_usd_per_min, 0.0);
     }
 
+    /// `agy -p` stays alive after the main reply while a background command or
+    /// an `invoke_subagent` child is still working; the main conversation and
+    /// stdout go quiet meanwhile. A live run whose conversation tail settled
+    /// long ago must keep reporting in-flight and its record must stay open —
+    /// Fleet used to SIGTERM such runs after 15s of quiet.
     #[test]
-    fn probe_session_treats_stuck_finished_run_as_ended_after_grace_period() {
+    fn live_run_with_long_settled_tail_stays_in_flight() {
         use crate::agy_conv::fixture::{sf, step};
         use crate::session_probe::TailVerdict;
 
@@ -4147,33 +3930,30 @@ AGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429): Individual quota reach
         std::fs::create_dir_all(&runs_dir).unwrap();
         std::fs::create_dir_all(&conv_dir).unwrap();
 
-        // Build a conversation DB with an abandoned PENDING step followed by a
-        // DONE terminal planner response (matching post-interrupt recovery).
-        let conv_id = "conv-stuck";
-        let db = conv_dir.join(format!("{conv_id}.db"));
-        let conn = rusqlite::Connection::open(&db).unwrap();
+        let conv_id = "conv-waiting";
+        let conn = rusqlite::Connection::open(conv_dir.join(format!("{conv_id}.db"))).unwrap();
         conn.execute(
             "CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER, has_subtrajectory INTEGER, step_format INTEGER, step_payload BLOB, metadata BLOB)",
             [],
         )
         .unwrap();
-        let turn_end_ms: u64 = 1_796_192_000_000;
-        let p_pending = step(1, turn_end_ms - 60_000, 23, &sf(1, "a.rs"), &[]);
-        let p_done = step(3, turn_end_ms, 20, &sf(1, "all done"), &[]);
-        conn.execute(
-            "INSERT INTO steps VALUES (0, 1, 0, 0, ?1, X'')",
-            [&p_pending],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO steps VALUES (1, 3, 0, 0, ?1, X'')",
-            [&p_done],
-        )
-        .unwrap();
+        // Terminal reply ("waiting for the background task") an hour before now.
+        let turn_end_ms = now_ms() - 3_600_000;
+        let reply = step(3, turn_end_ms, 20, &sf(1, "Waiting for `sleep 40` to finish."), &[]);
+        conn.execute("INSERT INTO steps VALUES (0, 3, 0, 0, ?1, X'')", [&reply])
+            .unwrap();
         drop(conn);
+        // Backdate the DB (and WAL, if any) so the whole conversation has been
+        // quiet for an hour, as it is while agy waits on background work.
+        let quiet_since = std::time::UNIX_EPOCH + std::time::Duration::from_millis(turn_end_ms);
+        for f in [format!("{conv_id}.db"), format!("{conv_id}.db-wal")] {
+            if let Ok(fh) = std::fs::File::options().write(true).open(conv_dir.join(f)) {
+                fh.set_modified(quiet_since).unwrap();
+            }
+        }
 
         let meta = RunMeta {
-            run_id: "r-stuck".into(),
+            run_id: "r-waiting".into(),
             kind: "new".into(),
             workspace: "/tmp/ws".into(),
             prompt: "do task".into(),
@@ -4183,193 +3963,15 @@ AGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429): Individual quota reach
             ..Default::default()
         };
         write_meta(&runs_dir, &meta).unwrap();
-        std::fs::write(
-            runs_dir.join("r-stuck.out"),
-            format!(r#"{{"event":"init","conversation_id":"{conv_id}"}}"#),
-        )
-        .unwrap();
 
-        // Use a `now` well past both turn_end_ms and the temp files' real mtime.
-        let file_mtime = mtime_ms(&db)
-            .unwrap_or(0)
-            .max(mtime_ms(&runs_dir.join("r-stuck.out")).unwrap_or(0));
-        let quiet_base = turn_end_ms.max(file_mtime);
+        let probe = probe_session_in(conv_id, Some(&runs_dir), Some(&agy_home), &|pid| pid == 7777)
+            .expect("must probe the conversation");
+        assert!(probe.running);
+        assert_eq!(probe.tail, TailVerdict::InFlight);
 
-        // 1. Within grace window: still treated as running so normal exit wins.
-        let (within, stuck_within) = probe_session_at(
-            conv_id,
-            Some(&runs_dir),
-            Some(&agy_home),
-            &|pid| pid == 7777,
-            quiet_base + STUCK_FINISH_GRACE_MS - 1_000,
-            false,
-        );
-        assert_eq!(within.as_ref().map(|p| (p.running, &p.tail)), Some((true, &TailVerdict::InFlight)));
-        assert!(stuck_within.is_none());
-
-        // 2. Past grace window: detected as cleanly ended and flagged to settle.
-        let (past, stuck_past) = probe_session_at(
-            conv_id,
-            Some(&runs_dir),
-            Some(&agy_home),
-            &|pid| pid == 7777,
-            quiet_base + STUCK_FINISH_GRACE_MS + 1_000,
-            false,
-        );
-        let p = past.expect("must probe stuck conversation");
-        assert!(!p.running);
-        assert_eq!(p.tail, TailVerdict::Ended);
-        assert_eq!(p.mtime_ms, Some(turn_end_ms));
-        assert_eq!(stuck_past, Some(("r-stuck".to_string(), 7777, turn_end_ms)));
-
-        // 3. Pending decision card protects the live process from settling.
-        let (parked, stuck_parked) = probe_session_at(
-            conv_id,
-            Some(&runs_dir),
-            Some(&agy_home),
-            &|pid| pid == 7777,
-            quiet_base + STUCK_FINISH_GRACE_MS + 1_000,
-            true,
-        );
-        assert_eq!(parked.as_ref().map(|p| p.running), Some(true));
-        assert!(stuck_parked.is_none());
-
-        // 4. Previous turn's tail (turn_end_ms <= started_ms) must never close a newer resume run.
-        let newer = RunMeta {
-            run_id: "r-newer".into(),
-            kind: "resume".into(),
-            workspace: "/tmp/ws".into(),
-            prompt: "follow up".into(),
-            started_ms: turn_end_ms + 5_000,
-            pid: Some(8888),
-            conversation_id: Some(conv_id.into()),
-            ..Default::default()
-        };
-        write_meta(&runs_dir, &newer).unwrap();
-        let (resumed, stuck_resumed) = probe_session_at(
-            conv_id,
-            Some(&runs_dir),
-            Some(&agy_home),
-            &|pid| pid == 8888,
-            quiet_base + STUCK_FINISH_GRACE_MS + 60_000,
-            false,
-        );
-        assert_eq!(resumed.as_ref().map(|p| p.running), Some(true));
-        assert!(stuck_resumed.is_none());
-    }
-
-    /// Write a conversation DB holding exactly one step.
-    fn write_one_step_conv(db: &Path, status: u64, created_ms: u64, body_field: u64, text: &str) {
-        use crate::agy_conv::fixture::{sf, step};
-        let conn = rusqlite::Connection::open(db).unwrap();
-        conn.execute(
-            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER, has_subtrajectory INTEGER, step_format INTEGER, step_payload BLOB, metadata BLOB)",
-            [],
-        )
-        .unwrap();
-        let payload = step(status, created_ms, body_field, &sf(1, text), &[]);
-        conn.execute(
-            "INSERT INTO steps VALUES (0, ?1, 0, 0, ?2, X'')",
-            rusqlite::params![status as i64, payload],
-        )
-        .unwrap();
-    }
-
-    /// Lay out a main conversation whose turn has settled, plus one subagent
-    /// (registered the way agy registers it) and a still-alive run; return
-    /// `(runs_dir, agy_home, now_past_grace)`.
-    fn stuck_run_with_subagent(
-        tmp: &Path,
-        child_in_flight: bool,
-        child_predates_run: bool,
-    ) -> (PathBuf, PathBuf, u64) {
-        let runs_dir = tmp.join("runs");
-        let agy_home = tmp.join("agy");
-        let conv_dir = agy_home.join("conversations");
-        let sub_dir = agy_home.join("brain/conv-main/.system_generated/subagents");
-        std::fs::create_dir_all(&runs_dir).unwrap();
-        std::fs::create_dir_all(&conv_dir).unwrap();
-        std::fs::create_dir_all(&sub_dir).unwrap();
-        std::fs::write(
-            sub_dir.join("conv-child.json"),
-            r#"{"conversationId":"conv-child","state":"SUBAGENT_STATE_ALIVE","spawnStepIndex":3}"#,
-        )
-        .unwrap();
-
-        let child_db = conv_dir.join("conv-child.db");
-        let base = now_ms();
-        if child_in_flight {
-            // A tool call still pending: the child is mid-turn.
-            write_one_step_conv(&child_db, 1, base, 23, "a.rs");
-        } else {
-            write_one_step_conv(&child_db, 3, base, 20, "child report");
-        }
-        let child_mtime = mtime_ms(&child_db).unwrap();
-        let started_ms = if child_predates_run { child_mtime + 1_000 } else { child_mtime - 10_000 };
-        let turn_end_ms = started_ms.max(child_mtime) + 2_000;
-        write_one_step_conv(&conv_dir.join("conv-main.db"), 3, turn_end_ms, 20, "dispatched");
-
-        write_meta(
-            &runs_dir,
-            &RunMeta {
-                run_id: "r-sub".into(),
-                kind: "new".into(),
-                workspace: "/tmp/ws".into(),
-                prompt: "dispatch a subagent".into(),
-                started_ms,
-                pid: Some(4242),
-                conversation_id: Some("conv-main".into()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        std::fs::write(runs_dir.join("r-sub.out"), r#"{"event":"init","conversation_id":"conv-main"}"#)
-            .unwrap();
-        let quiet_base = turn_end_ms
-            .max(mtime_ms(&conv_dir.join("conv-main.db")).unwrap_or(0))
-            .max(mtime_ms(&runs_dir.join("r-sub.out")).unwrap_or(0));
-        (runs_dir, agy_home, quiet_base + STUCK_FINISH_GRACE_MS + 1_000)
-    }
-
-    #[test]
-    fn stuck_check_spares_run_waiting_on_in_flight_subagent() {
-        let tmp = tempfile::tempdir().unwrap();
-        let (runs_dir, agy_home, now) = stuck_run_with_subagent(tmp.path(), true, false);
-        assert!(has_unsettled_subagent(&agy_home, "conv-main", now - 60_000));
-
-        let (probe, stuck) =
-            probe_session_at("conv-main", Some(&runs_dir), Some(&agy_home), &|pid| pid == 4242, now, false);
-        assert_eq!(probe.map(|p| p.running), Some(true));
-        assert!(stuck.is_none(), "a run waiting on its subagent must not be killed");
-
-        let meta: RunMeta =
-            serde_json::from_slice(&std::fs::read(runs_dir.join("r-sub.json")).unwrap()).unwrap();
-        let mut runs = vec![RunRecord {
-            meta,
-            outcome: RunOutcome::default(),
-            stderr_tail: None,
-        }];
-        settle_stuck_runs(&runs_dir, &agy_home.join("conversations"), &mut runs, &|pid| pid == 4242, now);
-        assert!(runs[0].meta.ended_ms.is_none(), "settle_stuck_runs must spare it too");
-    }
-
-    #[test]
-    fn stuck_check_still_settles_once_subagent_has_reported() {
-        let tmp = tempfile::tempdir().unwrap();
-        let (runs_dir, agy_home, now) = stuck_run_with_subagent(tmp.path(), false, false);
-        let (probe, stuck) =
-            probe_session_at("conv-main", Some(&runs_dir), Some(&agy_home), &|pid| pid == 4242, now, false);
-        assert_eq!(probe.map(|p| p.running), Some(false));
-        assert!(stuck.is_some());
-    }
-
-    #[test]
-    fn stuck_check_ignores_dead_subagent_left_from_an_earlier_run() {
-        let tmp = tempfile::tempdir().unwrap();
-        let (runs_dir, agy_home, now) = stuck_run_with_subagent(tmp.path(), true, true);
-        let (_, stuck) =
-            probe_session_at("conv-main", Some(&runs_dir), Some(&agy_home), &|pid| pid == 4242, now, false);
-        assert!(stuck.is_some(), "a child last written before this run must not pin it");
+        let after = load_runs_for_session(&runs_dir, conv_id);
+        let r = &after.last().expect("run record").0;
+        assert!(!r.meta.settled_clean && r.meta.ended_ms.is_none() && r.meta.exit_code.is_none());
     }
 
     #[test]
