@@ -1698,6 +1698,11 @@ export const LIVE_ROUTES: Record<string, (a: Record<string, unknown>) => LiveReq
     path: "/schedule_update",
     body: a.update,
   }),
+  update_loop: (a) => ({
+    method: "POST",
+    path: "/loop_update",
+    body: a.update,
+  }),
 
   upsert_remote_workspace: (a) => ({
     method: "POST",

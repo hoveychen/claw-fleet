@@ -2580,6 +2580,17 @@ impl LocalBackend {
         Ok(rec)
     }
 
+    /// Edit a loop (interval / prompt / title / model / effort / agent source)
+    /// and re-arm its timer, for the same reason as [`Self::update_schedule`].
+    pub fn update_loop(
+        &self,
+        update: crate::agent_loop::LoopUpdate,
+    ) -> Result<crate::agent_loop::LoopRecord, String> {
+        let rec = crate::agent_loop::apply_update(&update)?;
+        let _ = crate::agent_loop::arm_timer(&rec);
+        Ok(rec)
+    }
+
     /// Create a routine — a one-shot schedule or a recurring loop — and arm
     /// its timer. See [`claw_fleet_core::routines`].
     pub fn create_routine(

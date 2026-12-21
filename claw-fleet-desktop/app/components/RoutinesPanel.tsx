@@ -39,6 +39,7 @@ interface LoopRecord {
   iterationsDone: number;
   maxIterations?: number;
   model?: string;
+  effort?: string;
   agentSource?: string;
   lastSessionId?: string;
   history?: LoopIteration[];
@@ -70,6 +71,18 @@ interface ScheduleUpdate {
   fireAt?: number;
   prompt?: string;
   /** `""` clears the title back to showing the prompt. */
+  title?: string;
+  model?: string;
+  effort?: string;
+  agentSource?: string;
+}
+
+// Mirrors the Rust `LoopUpdate` serde record (camelCase). `interval` is the
+// human form (`30m` / `6h` / `1d`); `""` clears title/model/effort/agentSource.
+interface LoopUpdate {
+  id: string;
+  interval?: string;
+  prompt?: string;
   title?: string;
   model?: string;
   effort?: string;
@@ -214,13 +227,11 @@ export function RoutinesPanel({ projectPath }: { projectPath: string | null }) {
   const runNow = useCallback(
     (task: FutureTask) => {
       const rec = task.rec;
-      const effort =
-        task.kind === "schedule" ? (task.rec as ScheduleRecord).effort : undefined;
       requestNewSession({
         prompt: rec.prompt,
         workspace: rec.workspacePath,
         model: rec.model ?? "",
-        effort: effort ?? "",
+        effort: rec.effort ?? "",
         tool: rec.agentSource || "claude",
       });
     },
@@ -257,8 +268,8 @@ export function RoutinesPanel({ projectPath }: { projectPath: string | null }) {
     [chatWorkspace, t],
   );
 
-  // Edit an existing pending schedule (prompt / time / model / effort / source).
-  const [editing, setEditing] = useState<ScheduleRecord | null>(null);
+  // Edit a loop or a pending schedule (prompt / timing / model / effort / source).
+  const [editing, setEditing] = useState<FutureTask | null>(null);
   const [sources, setSources] = useState<SourceInfo[]>([]);
   useEffect(() => {
     invoke<SourceInfo[]>("get_sources_config").then(setSources).catch(() => {});
@@ -319,7 +330,7 @@ export function RoutinesPanel({ projectPath }: { projectPath: string | null }) {
       )}
       {editing && (
         <EditModal
-          rec={editing}
+          task={editing}
           toolChoices={agentToolsForSources(sources)}
           onSaved={() => {
             setEditing(null);
@@ -353,8 +364,8 @@ export function RoutinesPanel({ projectPath }: { projectPath: string | null }) {
                 : () => runNow(task)
             }
             onEdit={
-              task.kind === "schedule" && task.rec.status === "pending"
-                ? () => setEditing(task.rec)
+              task.kind === "loop" || task.rec.status === "pending"
+                ? () => setEditing(task)
                 : undefined
             }
             onOpenSession={openFiredSession}
@@ -563,45 +574,76 @@ function CreateModal({
 }
 
 // ── Edit modal ───────────────────────────────────────────────────────────────
-// Unlike create, editing IS a form: it changes an existing schedule's full
-// content (prompt / time / model / effort / source) via update_schedule.
+// Unlike create, editing IS a form: it changes an existing loop's or pending
+// schedule's full content (prompt / timing / model / effort / source) via
+// update_loop / update_schedule. A loop edits its interval, a schedule its time.
+
+/** Seconds → the shortest exact `parse_interval` form (`90m`, `6h`, `1d`). */
+function intervalText(secs: number): string {
+  if (secs % 86400 === 0) return `${secs / 86400}d`;
+  if (secs % 3600 === 0) return `${secs / 3600}h`;
+  if (secs % 60 === 0) return `${secs / 60}m`;
+  return `${secs}s`;
+}
 
 function EditModal({
-  rec,
+  task,
   toolChoices,
   onSaved,
   onCancel,
 }: {
-  rec: ScheduleRecord;
+  task: FutureTask;
   toolChoices: { value: string; label: string }[];
   onSaved: () => void;
   onCancel: () => void;
 }) {
   const { t } = useTranslation();
+  const rec = task.rec;
+  const isLoop = task.kind === "loop";
   const [prompt, setPrompt] = useState(rec.prompt);
   const [title, setTitle] = useState(rec.title ?? "");
-  const [fireLocal, setFireLocal] = useState(toLocalInput(new Date(rec.fireAt)));
+  const [fireLocal, setFireLocal] = useState(
+    task.kind === "schedule" ? toLocalInput(new Date(task.rec.fireAt)) : "",
+  );
+  const initialInterval = task.kind === "loop" ? intervalText(task.rec.intervalSecs) : "";
+  const [interval, setIntervalText] = useState(initialInterval);
   const [model, setModel] = useState(rec.model ?? "");
   const [effort, setEffort] = useState(rec.effort ?? "");
   const [tool, setTool] = useState(toolForAgentSource(rec.agentSource));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const ready = !!prompt.trim() && (isLoop ? !!interval.trim() : !!fireLocal);
   const save = async () => {
-    if (saving || !prompt.trim() || !fireLocal) return;
+    if (saving || !ready) return;
     setSaving(true);
     setError(null);
-    const update: ScheduleUpdate = {
-      id: rec.id,
-      fireAt: new Date(fireLocal).getTime(), // datetime-local parsed as local time
-      prompt: prompt.trim(),
-      title: title.trim(), // "" clears back to showing the prompt
-      model, // "" clears back to inherit-default
-      effort,
-      agentSource: tool,
-    };
     try {
-      await invoke("update_schedule", { update });
+      if (isLoop) {
+        const update: LoopUpdate = {
+          id: rec.id,
+          // Only send an interval the user changed: a new one reschedules the
+          // next fire a full interval from now.
+          interval: interval.trim() !== initialInterval ? interval.trim() : undefined,
+          prompt: prompt.trim(),
+          title: title.trim(),
+          model,
+          effort,
+          agentSource: tool,
+        };
+        await invoke("update_loop", { update });
+      } else {
+        const update: ScheduleUpdate = {
+          id: rec.id,
+          fireAt: new Date(fireLocal).getTime(), // datetime-local parsed as local time
+          prompt: prompt.trim(),
+          title: title.trim(), // "" clears back to showing the prompt
+          model, // "" clears back to inherit-default
+          effort,
+          agentSource: tool,
+        };
+        await invoke("update_schedule", { update });
+      }
       onSaved();
     } catch (e) {
       setError(String(e));
@@ -631,13 +673,35 @@ function EditModal({
           onChange={(e) => setPrompt(e.target.value)}
           rows={5}
         />
-        <label className={styles.field_label}>{t("schedule.fire_at", "触发时间")}</label>
-        <input
-          className={styles.time_input}
-          type="datetime-local"
-          value={fireLocal}
-          onChange={(e) => setFireLocal(e.target.value)}
-        />
+        {isLoop ? (
+          <>
+            <label className={styles.field_label}>{t("routines.every", "每隔")}</label>
+            <input
+              className={styles.time_input}
+              type="text"
+              value={interval}
+              placeholder="30m / 6h / 1d"
+              onChange={(e) => setIntervalText(e.target.value)}
+            />
+            <div className={styles.presets}>
+              {INTERVAL_PRESETS.map((p) => (
+                <button key={p} className={styles.preset} onClick={() => setIntervalText(p)}>
+                  {p}
+                </button>
+              ))}
+            </div>
+          </>
+        ) : (
+          <>
+            <label className={styles.field_label}>{t("schedule.fire_at", "触发时间")}</label>
+            <input
+              className={styles.time_input}
+              type="datetime-local"
+              value={fireLocal}
+              onChange={(e) => setFireLocal(e.target.value)}
+            />
+          </>
+        )}
         <label className={styles.field_label}>{t("schedule.run_options", "运行选项")}</label>
         <div className={styles.pills_row}>
           <SessionOptionPills
@@ -667,7 +731,7 @@ function EditModal({
           <button
             className={styles.btn_primary}
             onClick={save}
-            disabled={saving || !prompt.trim() || !fireLocal}
+            disabled={saving || !ready}
           >
             {saving && <Spinner size={12} className={styles.btn_spinner} />}
             {saving ? t("schedule.saving", "保存中") : t("schedule.save", "保存")}

@@ -368,7 +368,59 @@ pub fn update(
     effort: Option<&str>,
 ) -> Result<LoopRecord, String> {
     let dir = loops_dir().ok_or("cannot determine home dir")?;
-    update_in(&dir, id, interval_secs, prompt, title, max, model, effort, now_ms())
+    update_in(&dir, id, interval_secs, prompt, title, max, model, effort, None, now_ms())
+}
+
+/// A requested change to a loop, as the desktop edit form and `fleet serve`'s
+/// `/loop_update` send it. Mirrors [`crate::schedule::ScheduleUpdate`]: every
+/// field is optional (`None` leaves it), and for `title` / `model` / `effort` /
+/// `agent_source` an empty string clears back to the default. `interval` is the
+/// human form (`30m`, `6h`, `1d`) parsed by [`parse_interval`]. Crosses the HTTP
+/// boundary, hence `Serialize + Deserialize` in camelCase.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LoopUpdate {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_iterations: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_source: Option<String>,
+}
+
+/// Apply a [`LoopUpdate`]. The caller re-arms the timer from the returned
+/// record, exactly as after [`update`].
+pub fn apply_update(u: &LoopUpdate) -> Result<LoopRecord, String> {
+    let dir = loops_dir().ok_or("cannot determine home dir")?;
+    apply_update_in(&dir, u, now_ms())
+}
+
+fn apply_update_in(dir: &Path, u: &LoopUpdate, now: u64) -> Result<LoopRecord, String> {
+    let interval_secs = match u.interval.as_deref().map(str::trim) {
+        Some(i) if !i.is_empty() => Some(parse_interval(i)?),
+        _ => None,
+    };
+    update_in(
+        dir,
+        &u.id,
+        interval_secs,
+        u.prompt.as_deref(),
+        u.title.as_deref(),
+        u.max_iterations,
+        u.model.as_deref(),
+        u.effort.as_deref(),
+        u.agent_source.as_deref(),
+        now,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -381,6 +433,7 @@ fn update_in(
     max: Option<u32>,
     model: Option<&str>,
     effort: Option<&str>,
+    agent_source: Option<&str>,
     now: u64,
 ) -> Result<LoopRecord, String> {
     let mut rec = get_in(dir, id).ok_or_else(|| format!("no loop with id {id}"))?;
@@ -423,7 +476,7 @@ fn update_in(
         effort: rec.effort.take(),
         agent_source: rec.agent_source.take(),
     };
-    crate::agent_source::apply_knob_update(&mut knobs, model, effort, None);
+    crate::agent_source::apply_knob_update(&mut knobs, model, effort, agent_source);
     rec.model = knobs.model;
     rec.effort = knobs.effort;
     rec.agent_source = knobs.agent_source;
@@ -1100,6 +1153,7 @@ mod tests {
             Some(3),
             None,
             None,
+            None,
             1_000_000,
         )
         .unwrap();
@@ -1128,6 +1182,7 @@ mod tests {
             None,
             Some("claude-opus-5-5"),
             Some("xhigh"),
+            None,
             0,
         )
         .unwrap();
@@ -1135,14 +1190,58 @@ mod tests {
         assert_eq!(u.effort.as_deref(), Some("xhigh"));
         assert_eq!(u.generation, 1);
         // A codex model re-points the loop at codex and drops the carried effort.
-        let u = update_in(d.path(), "l1", None, None, None, None, Some("gpt-5.6-sol"), None, 0)
+        let u = update_in(d.path(), "l1", None, None, None, None, Some("gpt-5.6-sol"), None, None, 0)
             .unwrap();
         assert_eq!(u.agent_source.as_deref(), Some("codex"));
         assert_eq!(u.effort, None);
         // An empty string clears back to the inherited default.
-        let u = update_in(d.path(), "l1", None, None, None, None, None, Some(""), 0).unwrap();
+        let u = update_in(d.path(), "l1", None, None, None, None, None, Some(""), None, 0).unwrap();
         assert_eq!(u.effort, None);
         assert_eq!(u.model.as_deref(), Some("gpt-5.6-sol"));
+    }
+
+    #[test]
+    fn apply_update_parses_interval_and_takes_an_explicit_source() {
+        let d = dir();
+        make(d.path(), "l1", 0);
+        let u = apply_update_in(
+            d.path(),
+            &LoopUpdate {
+                id: "l1".into(),
+                interval: Some("2h".into()),
+                model: Some("gpt-5.6-sol".into()),
+                effort: Some("high".into()),
+                // The desktop form names the tool itself; its choice wins over
+                // the model-derived harness.
+                agent_source: Some("claude-code".into()),
+                ..Default::default()
+            },
+            1_000,
+        )
+        .unwrap();
+        assert_eq!(u.interval_secs, 7200);
+        assert_eq!(u.next_fire_at, 1_000 + 7200 * 1000);
+        assert_eq!(u.agent_source.as_deref(), Some("claude-code"));
+        assert_eq!(u.effort.as_deref(), Some("high"));
+        // A blank interval leaves the schedule alone; a bad one is an error.
+        let u2 = apply_update_in(
+            d.path(),
+            &LoopUpdate { id: "l1".into(), interval: Some(" ".into()), ..Default::default() },
+            5_000,
+        )
+        .unwrap();
+        assert_eq!(u2.next_fire_at, u.next_fire_at);
+        assert!(apply_update_in(
+            d.path(),
+            &LoopUpdate { id: "l1".into(), interval: Some("soon".into()), ..Default::default() },
+            0,
+        )
+        .is_err());
+        // The record round-trips through the camelCase wire shape.
+        let wire: LoopUpdate =
+            serde_json::from_str(r#"{"id":"l1","maxIterations":3,"agentSource":""}"#).unwrap();
+        assert_eq!(wire.max_iterations, Some(3));
+        assert_eq!(wire.agent_source.as_deref(), Some(""));
     }
 
     #[test]
@@ -1150,31 +1249,31 @@ mod tests {
         let d = dir();
         make(d.path(), "l1", 0);
         // prompt only leaves interval + schedule alone
-        let u = update_in(d.path(), "l1", None, Some("p2"), None, None, None, None, 0).unwrap();
+        let u = update_in(d.path(), "l1", None, Some("p2"), None, None, None, None, None, 0).unwrap();
         assert_eq!(u.interval_secs, 300);
         assert_eq!(u.next_fire_at, 300_000);
         assert_eq!(u.prompt, "p2");
         // sub-minute interval rejected
-        assert!(update_in(d.path(), "l1", Some(10), None, None, None, None, None, 0)
+        assert!(update_in(d.path(), "l1", Some(10), None, None, None, None, None, None, 0)
             .unwrap_err()
             .contains("minimum"));
         // empty prompt rejected
-        assert!(update_in(d.path(), "l1", None, Some("  "), None, None, None, None, 0)
+        assert!(update_in(d.path(), "l1", None, Some("  "), None, None, None, None, None, 0)
             .unwrap_err()
             .contains("cannot be empty"));
         // zero max rejected
-        assert!(update_in(d.path(), "l1", None, None, None, Some(0), None, None, 0)
+        assert!(update_in(d.path(), "l1", None, None, None, Some(0), None, None, None, 0)
             .unwrap_err()
             .contains("at least 1"));
         // max clamped to ceiling
         assert_eq!(
-            update_in(d.path(), "l1", None, None, None, Some(99_999), None, None, 0)
+            update_in(d.path(), "l1", None, None, None, Some(99_999), None, None, None, 0)
                 .unwrap()
                 .max_iterations,
             Some(MAX_ITERATIONS)
         );
         // unknown id
-        assert!(update_in(d.path(), "nope", None, Some("x"), None, None, None, None, 0)
+        assert!(update_in(d.path(), "nope", None, Some("x"), None, None, None, None, None, 0)
             .unwrap_err()
             .contains("no loop with id"));
     }
@@ -1226,13 +1325,13 @@ mod tests {
             Some("每日更新日志")
         );
         // update sets it on a record that had none…
-        let u = update_in(d.path(), "l1", None, None, Some("补个名字"), None, None, None, 0).unwrap();
+        let u = update_in(d.path(), "l1", None, None, Some("补个名字"), None, None, None, None, 0).unwrap();
         assert_eq!(u.title.as_deref(), Some("补个名字"));
         // …and an empty string clears it back to the prompt fallback.
-        let u = update_in(d.path(), "l1", None, None, Some(""), None, None, None, 0).unwrap();
+        let u = update_in(d.path(), "l1", None, None, Some(""), None, None, None, None, 0).unwrap();
         assert_eq!(u.title, None, r#"Some("") clears the title"#);
         // Omitting the field leaves an existing title alone.
-        let u = update_in(d.path(), "l2", None, Some("p2"), None, None, None, None, 0).unwrap();
+        let u = update_in(d.path(), "l2", None, Some("p2"), None, None, None, None, None, 0).unwrap();
         assert_eq!(
             u.title.as_deref(),
             Some("每日更新日志"),
