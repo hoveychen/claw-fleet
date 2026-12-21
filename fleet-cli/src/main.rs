@@ -700,6 +700,17 @@ pub(crate) enum LoopCommands {
         /// at 500).
         #[arg(long)]
         max: Option<u32>,
+        /// Model each iteration runs on (e.g. `claude-opus-5-5`, `gpt-5.6-sol`).
+        /// Overrides the value inherited from this session, and a model
+        /// belonging to another harness also switches the loop to that harness
+        /// (`gpt-…`/`profile:…` → codex, `claude-…` → claude,
+        /// `<provider>/<model>` → dsh).
+        #[arg(long)]
+        model: Option<String>,
+        /// Reasoning effort each iteration runs at (`low`/`medium`/`high`/
+        /// `xhigh`/`max`). Overrides the inherited value.
+        #[arg(long)]
+        effort: Option<String>,
         /// Optional non-LLM gate: a shell command checked at each interval tick.
         /// The iteration spawns only when it exits 0; otherwise the tick is
         /// skipped (no session, no iteration consumed) and re-checked next
@@ -723,7 +734,8 @@ pub(crate) enum LoopCommands {
         json: bool,
     },
     /// Adjust a loop in place. Pass any of --interval / --prompt / --title /
-    /// --max; a changed interval reschedules the next fire one interval from now.
+    /// --max / --model / --effort; a changed interval reschedules the next fire
+    /// one interval from now.
     Update {
         /// The loop id.
         id: String,
@@ -740,6 +752,14 @@ pub(crate) enum LoopCommands {
         /// New iteration cap (capped at 500).
         #[arg(long)]
         max: Option<u32>,
+        /// New model for later iterations. A model of another harness switches
+        /// the loop to that harness. Pass an empty string to clear it back to
+        /// the CLI default.
+        #[arg(long)]
+        model: Option<String>,
+        /// New reasoning effort. Pass an empty string to clear it.
+        #[arg(long)]
+        effort: Option<String>,
     },
     /// Stop a loop by its id (from `fleet loop list`).
     Stop {

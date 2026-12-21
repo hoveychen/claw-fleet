@@ -961,6 +961,59 @@ impl LaunchRoute {
     }
 }
 
+/// The spawn knobs a stored schedule or loop record carries.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SpawnKnobs {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub agent_source: Option<String>,
+}
+
+/// Apply an edit to a stored record's spawn knobs (shared by `schedule::update`
+/// and `agent_loop::update`). For each field `None` leaves it, `Some("")` (or
+/// whitespace) clears it back to "inherit the CLI default", `Some(x)` sets it.
+///
+/// A new model that belongs to another harness re-points the record at that
+/// harness — otherwise the fired session would be launched by the old tool with
+/// a model it cannot serve ("model not found"). Only when the caller did not
+/// name a source itself: the desktop editor sends tool and model together, and
+/// its choice wins. On such a switch a carried-over effort is cleared (it may
+/// not exist on the new ladder); an effort named in the same edit still wins.
+pub fn apply_knob_update(
+    knobs: &mut SpawnKnobs,
+    model: Option<&str>,
+    effort: Option<&str>,
+    agent_source: Option<&str>,
+) {
+    let norm = |s: &str| {
+        let t = s.trim();
+        (!t.is_empty()).then(|| t.to_string())
+    };
+    if let Some(m) = model {
+        knobs.model = norm(m);
+        if agent_source.is_none() {
+            let target = knobs
+                .model
+                .as_deref()
+                .and_then(source_for_model)
+                .filter(|t| {
+                    normalize_tool(t)
+                        != normalize_tool(knobs.agent_source.as_deref().unwrap_or("claude-code"))
+                });
+            if let Some(target) = target {
+                knobs.agent_source = Some(target.to_string());
+                knobs.effort = None;
+            }
+        }
+    }
+    if let Some(e) = effort {
+        knobs.effort = norm(e);
+    }
+    if let Some(s) = agent_source {
+        knobs.agent_source = norm(s);
+    }
+}
+
 /// Resolve the launch route for a successor created from `ctx`.
 ///
 /// The override rule the CLI and the MCP tools both used to open-code was

@@ -364,9 +364,11 @@ pub fn update(
     prompt: Option<&str>,
     title: Option<&str>,
     max: Option<u32>,
+    model: Option<&str>,
+    effort: Option<&str>,
 ) -> Result<LoopRecord, String> {
     let dir = loops_dir().ok_or("cannot determine home dir")?;
-    update_in(&dir, id, interval_secs, prompt, title, max, now_ms())
+    update_in(&dir, id, interval_secs, prompt, title, max, model, effort, now_ms())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -377,6 +379,8 @@ fn update_in(
     prompt: Option<&str>,
     title: Option<&str>,
     max: Option<u32>,
+    model: Option<&str>,
+    effort: Option<&str>,
     now: u64,
 ) -> Result<LoopRecord, String> {
     let mut rec = get_in(dir, id).ok_or_else(|| format!("no loop with id {id}"))?;
@@ -412,6 +416,17 @@ fn update_in(
         }
         rec.max_iterations = Some(m.min(MAX_ITERATIONS));
     }
+    // Spawn knobs, same rules as `schedule::update`: `Some("")` clears to the
+    // inherited default, and a model of another harness re-points the loop.
+    let mut knobs = crate::agent_source::SpawnKnobs {
+        model: rec.model.take(),
+        effort: rec.effort.take(),
+        agent_source: rec.agent_source.take(),
+    };
+    crate::agent_source::apply_knob_update(&mut knobs, model, effort, None);
+    rec.model = knobs.model;
+    rec.effort = knobs.effort;
+    rec.agent_source = knobs.agent_source;
     rec.generation += 1;
     write_record(dir, &rec)?;
     Ok(rec)
@@ -1083,6 +1098,8 @@ mod tests {
             Some("new prompt"),
             None,
             Some(3),
+            None,
+            None,
             1_000_000,
         )
         .unwrap();
@@ -1098,35 +1115,66 @@ mod tests {
     }
 
     #[test]
+    fn update_sets_model_effort_and_switches_harness() {
+        let d = dir();
+        make(d.path(), "l1", 0);
+        // Same harness: model and effort are set, source stays claude.
+        let u = update_in(
+            d.path(),
+            "l1",
+            None,
+            None,
+            None,
+            None,
+            Some("claude-opus-5-5"),
+            Some("xhigh"),
+            0,
+        )
+        .unwrap();
+        assert_eq!(u.model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(u.effort.as_deref(), Some("xhigh"));
+        assert_eq!(u.generation, 1);
+        // A codex model re-points the loop at codex and drops the carried effort.
+        let u = update_in(d.path(), "l1", None, None, None, None, Some("gpt-5.6-sol"), None, 0)
+            .unwrap();
+        assert_eq!(u.agent_source.as_deref(), Some("codex"));
+        assert_eq!(u.effort, None);
+        // An empty string clears back to the inherited default.
+        let u = update_in(d.path(), "l1", None, None, None, None, None, Some(""), 0).unwrap();
+        assert_eq!(u.effort, None);
+        assert_eq!(u.model.as_deref(), Some("gpt-5.6-sol"));
+    }
+
+    #[test]
     fn update_partial_and_validation() {
         let d = dir();
         make(d.path(), "l1", 0);
         // prompt only leaves interval + schedule alone
-        let u = update_in(d.path(), "l1", None, Some("p2"), None, None, 0).unwrap();
+        let u = update_in(d.path(), "l1", None, Some("p2"), None, None, None, None, 0).unwrap();
         assert_eq!(u.interval_secs, 300);
         assert_eq!(u.next_fire_at, 300_000);
         assert_eq!(u.prompt, "p2");
         // sub-minute interval rejected
-        assert!(update_in(d.path(), "l1", Some(10), None, None, None, 0)
+        assert!(update_in(d.path(), "l1", Some(10), None, None, None, None, None, 0)
             .unwrap_err()
             .contains("minimum"));
         // empty prompt rejected
-        assert!(update_in(d.path(), "l1", None, Some("  "), None, None, 0)
+        assert!(update_in(d.path(), "l1", None, Some("  "), None, None, None, None, 0)
             .unwrap_err()
             .contains("cannot be empty"));
         // zero max rejected
-        assert!(update_in(d.path(), "l1", None, None, None, Some(0), 0)
+        assert!(update_in(d.path(), "l1", None, None, None, Some(0), None, None, 0)
             .unwrap_err()
             .contains("at least 1"));
         // max clamped to ceiling
         assert_eq!(
-            update_in(d.path(), "l1", None, None, None, Some(99_999), 0)
+            update_in(d.path(), "l1", None, None, None, Some(99_999), None, None, 0)
                 .unwrap()
                 .max_iterations,
             Some(MAX_ITERATIONS)
         );
         // unknown id
-        assert!(update_in(d.path(), "nope", None, Some("x"), None, None, 0)
+        assert!(update_in(d.path(), "nope", None, Some("x"), None, None, None, None, 0)
             .unwrap_err()
             .contains("no loop with id"));
     }
@@ -1178,13 +1226,13 @@ mod tests {
             Some("每日更新日志")
         );
         // update sets it on a record that had none…
-        let u = update_in(d.path(), "l1", None, None, Some("补个名字"), None, 0).unwrap();
+        let u = update_in(d.path(), "l1", None, None, Some("补个名字"), None, None, None, 0).unwrap();
         assert_eq!(u.title.as_deref(), Some("补个名字"));
         // …and an empty string clears it back to the prompt fallback.
-        let u = update_in(d.path(), "l1", None, None, Some(""), None, 0).unwrap();
+        let u = update_in(d.path(), "l1", None, None, Some(""), None, None, None, 0).unwrap();
         assert_eq!(u.title, None, r#"Some("") clears the title"#);
         // Omitting the field leaves an existing title alone.
-        let u = update_in(d.path(), "l2", None, Some("p2"), None, None, 0).unwrap();
+        let u = update_in(d.path(), "l2", None, Some("p2"), None, None, None, None, 0).unwrap();
         assert_eq!(
             u.title.as_deref(),
             Some("每日更新日志"),

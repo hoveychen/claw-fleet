@@ -511,41 +511,22 @@ fn update_in(dir: &Path, u: &ScheduleUpdate, now: u64) -> Result<ScheduleRecord,
     if let Some(t) = &u.title {
         rec.title = norm_knob(t);
     }
-    // Spawn knobs: Some("") clears to inherit-default (None); Some(x) sets; None leaves.
-    if let Some(m) = &u.model {
-        rec.model = norm_knob(m);
-        // A new model that belongs to another harness re-points the schedule at
-        // that harness — otherwise the fired session would be launched by the
-        // old tool with a model it cannot serve ("model not found"). Only when
-        // the caller did not name a source itself: the desktop editor sends the
-        // tool and the model together, and its choice wins.
-        if u.agent_source.is_none() {
-            let target = rec
-                .model
-                .as_deref()
-                .and_then(crate::agent_source::source_for_model)
-                .filter(|t| {
-                    crate::agent_source::normalize_tool(t)
-                        != crate::agent_source::normalize_tool(
-                            rec.agent_source.as_deref().unwrap_or("claude-code"),
-                        )
-                });
-            if let Some(target) = target {
-                rec.agent_source = Some(target.to_string());
-                // The effort ladders differ per harness (Claude has xhigh/max,
-                // Codex has minimal), so a carried-over level may not exist on
-                // the new one. An effort named in this same update still wins,
-                // being applied just below.
-                rec.effort = None;
-            }
-        }
-    }
-    if let Some(e) = &u.effort {
-        rec.effort = norm_knob(e);
-    }
-    if let Some(s) = &u.agent_source {
-        rec.agent_source = norm_knob(s);
-    }
+    // Spawn knobs: Some("") clears to inherit-default (None); Some(x) sets; None
+    // leaves. A model of another harness re-points the record at that harness.
+    let mut knobs = crate::agent_source::SpawnKnobs {
+        model: rec.model.take(),
+        effort: rec.effort.take(),
+        agent_source: rec.agent_source.take(),
+    };
+    crate::agent_source::apply_knob_update(
+        &mut knobs,
+        u.model.as_deref(),
+        u.effort.as_deref(),
+        u.agent_source.as_deref(),
+    );
+    rec.model = knobs.model;
+    rec.effort = knobs.effort;
+    rec.agent_source = knobs.agent_source;
     rec.generation += 1;
     write_record(dir, &rec)?;
     Ok(rec)

@@ -312,7 +312,7 @@ fn watch_tool_def() -> Value {
 fn loop_tool_def() -> Value {
     json!({
         "name": "fleet__loop",
-        "description": "A recurring / cron-style scheduler (CLI alias: `fleet cron`): re-runs a prompt on an interval by spawning a fresh detached LOCAL session each time. Reach for this for any 'do X every N minutes / hourly / daily / periodically / on a schedule' need. Durable — survives the session, unlike Claude Code's own `/loop`, ScheduleWakeup, or CronCreate, which silently die in a headless `claude -p` turn. Because each tick is a local session, local creds (e.g. muveectl) are present. Tip: `until` is a cheap non-LLM gate — a shell probe run each tick that only spawns the (paid) LLM session when it exits 0, so you can poll often yet pay for an LLM only when there is real work. Use this instead of the `fleet loop` CLI. Actions: create (--prompt and --interval required; --title strongly recommended, --max/--until optional), stop, list, update, get, run.",
+        "description": "A recurring / cron-style scheduler (CLI alias: `fleet cron`): re-runs a prompt on an interval by spawning a fresh detached LOCAL session each time. Reach for this for any 'do X every N minutes / hourly / daily / periodically / on a schedule' need. Durable — survives the session, unlike Claude Code's own `/loop`, ScheduleWakeup, or CronCreate, which silently die in a headless `claude -p` turn. Because each tick is a local session, local creds (e.g. muveectl) are present. Tip: `until` is a cheap non-LLM gate — a shell probe run each tick that only spawns the (paid) LLM session when it exits 0, so you can poll often yet pay for an LLM only when there is real work. Use this instead of the `fleet loop` CLI. Actions: create (--prompt and --interval required; --title strongly recommended, --model/--effort/--max/--until optional), stop, list, update, get, run.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -322,6 +322,8 @@ fn loop_tool_def() -> Value {
                 "interval": {"type": "string", "description": "Interval between runs, e.g. 5m / 1h. Required for create."},
                 "max": {"type": "integer", "description": "Optional cap on iterations."},
                 "until": {"type": "string", "description": "Optional non-LLM gate: a shell command checked at each interval tick. The iteration spawns only when it exits 0; otherwise the tick is skipped (no session, no iteration consumed) and re-checked next interval."},
+                "model": {"type": "string", "description": "Model each iteration runs on (create/update; else inherits this session's). Naming another harness's model fires on THAT harness: `gpt-…` / `profile:<name>` → codex, `claude-…` → claude, `<provider>/<model>` → dsh. Effort then resets to that harness's default unless you pass one. On update, an empty string clears it back to the CLI default."},
+                "effort": {"type": "string", "description": "Reasoning effort each iteration runs at (create/update; else inherits this session's). On update, an empty string clears it."},
                 "id": {"type": "string", "description": "Loop id. Required for stop/update/get/run."},
                 "workspace": workspace_arg_schema("each iteration runs in (create only)")
             },
@@ -1638,6 +1640,13 @@ fn handle_loop(args: &Value, sid: Option<&str>) -> Result<String, String> {
             let max = args.get("max").and_then(Value::as_u64).map(|v| v as u32);
             let until = arg(args, "until").filter(|c| !c.trim().is_empty());
             let ctx = crate::session::inherit_launch_context(sid);
+            // A model naming another harness re-points every iteration at that
+            // harness (see `agent_source::route_launch`).
+            let route = crate::agent_source::route_launch(
+                &ctx,
+                arg(args, "model").as_deref(),
+                arg(args, "effort").as_deref(),
+            )?;
             let workspace = crate::session_launch::resolve_workspace_override(
                 workspace_arg(args)?.as_deref(),
                 &ctx.workspace,
@@ -1648,9 +1657,9 @@ fn handle_loop(args: &Value, sid: Option<&str>) -> Result<String, String> {
                 arg(args, "title").as_deref(),
                 interval_secs,
                 max,
-                ctx.model.as_deref(),
-                ctx.effort.as_deref(),
-                ctx.source.as_deref(),
+                route.model.as_deref(),
+                route.effort.as_deref(),
+                Some(route.agent_source.as_str()),
                 sid,
                 until.as_deref(),
             )?;
@@ -1659,10 +1668,11 @@ fn handle_loop(args: &Value, sid: Option<&str>) -> Result<String, String> {
                 Err(e) => format!("但计时器启动失败: {e}(Fleet 桌面端或 fleet serve 运行时会在 30 秒内补上)"),
             };
             Ok(format!(
-                "ok: loop {} created — in {}, model={}. {armed}。停止用 action=stop id={}。",
+                "ok: loop {} created — in {}, model={}{}. {armed}。停止用 action=stop id={}。",
                 rec.id,
                 crate::wiki::workspace_name_of(&rec.workspace_path),
                 rec.model.as_deref().unwrap_or("<CLI 默认>"),
+                route.switch_note(),
                 rec.id
             ))
         }
@@ -1689,9 +1699,19 @@ fn handle_loop(args: &Value, sid: Option<&str>) -> Result<String, String> {
                 arg(args, "prompt").as_deref(),
                 arg(args, "title").as_deref(),
                 max,
+                // Raw strings, not `arg()`: an empty string is the documented
+                // "clear back to the default" signal and must reach the core.
+                args.get("model").and_then(Value::as_str),
+                args.get("effort").and_then(Value::as_str),
             )?;
             let _ = agent_loop::arm_timer(&rec);
-            Ok(format!("ok: loop {} updated。计时器已重挂。", rec.id))
+            Ok(format!(
+                "ok: loop {} updated — model={}, effort={}, source={}。计时器已重挂。",
+                rec.id,
+                rec.model.as_deref().unwrap_or("<CLI 默认>"),
+                rec.effort.as_deref().unwrap_or("<默认>"),
+                rec.agent_source.as_deref().unwrap_or("claude-code"),
+            ))
         }
         "get" => {
             let id = req(args, "id")?;
