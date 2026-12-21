@@ -540,9 +540,56 @@ fn handle_tool_call(params: &Value) -> Result<Value, JsonRpcError> {
     result
 }
 
+/// Refuse a call naming an argument its tool's schema does not declare, when
+/// that schema says `additionalProperties: false`.
+///
+/// Clients do not enforce the schema: on 2026-12-21 an agent passed `model` to
+/// `fleet__loop action=update` (which had no such field), got "ok: loop
+/// updated", and told the boss the model had changed when it had not. A loud
+/// error lets the agent correct itself instead of reporting a no-op as done.
+fn refuse_unknown_args(name: &str, args: &Value) -> Option<Value> {
+    let (unknown, accepted) = unknown_args(&tools_list_result(true, false), name, args)?;
+    Some(tool_error(format!(
+        "{name}: unknown argument(s) {}; nothing was done. This tool accepts: {}.",
+        unknown.join(", "),
+        accepted.join(", "),
+    )))
+}
+
+/// `(unknown, accepted)` argument names for a call to `name`, or `None` when
+/// every argument is declared, the tool is not listed, or its schema allows
+/// extra properties.
+fn unknown_args(tools: &Value, name: &str, args: &Value) -> Option<(Vec<String>, Vec<String>)> {
+    let given = args.as_object()?;
+    let schema = tools["tools"]
+        .as_array()?
+        .iter()
+        .find(|t| t["name"].as_str() == Some(name))?
+        .get("inputSchema")?;
+    if schema.get("additionalProperties") != Some(&Value::Bool(false)) {
+        return None;
+    }
+    let props = schema.get("properties")?.as_object()?;
+    let mut unknown: Vec<String> = given
+        .keys()
+        .filter(|k| !props.contains_key(k.as_str()))
+        .cloned()
+        .collect();
+    if unknown.is_empty() {
+        return None;
+    }
+    unknown.sort();
+    let mut accepted: Vec<String> = props.keys().cloned().collect();
+    accepted.sort();
+    Some((unknown, accepted))
+}
+
 fn dispatch_tool_call(name: &str, params: &Value) -> Result<Value, JsonRpcError> {
     let args = params.get("arguments").cloned().unwrap_or(Value::Null);
     if let Some(refusal) = refuse_if_incognito(name, &args) {
+        return Ok(refusal);
+    }
+    if let Some(refusal) = refuse_unknown_args(name, &args) {
         return Ok(refusal);
     }
     match name {
@@ -3262,6 +3309,40 @@ mod tests {
         // A token whose launch is over (or that Fleet never minted) is not enough.
         assert!(!listing_is_fleet_owned(false, Some("tok-old"), |_| false));
         assert!(listing_is_fleet_owned(true, None, |_| false));
+    }
+
+    #[test]
+    fn unknown_args_flags_undeclared_keys_on_strict_schemas() {
+        let tools = tools_list_result(true, false);
+        // Declared keys pass, including the model/effort knobs on fleet__loop.
+        assert_eq!(
+            unknown_args(
+                &tools,
+                "fleet__loop",
+                &json!({"action": "update", "id": "x", "model": "claude-opus-5-5", "effort": "high"})
+            ),
+            None
+        );
+        let (unknown, accepted) = unknown_args(
+            &tools,
+            "fleet__loop",
+            &json!({"action": "update", "id": "x", "modle": "claude-opus-5-5"}),
+        )
+        .expect("a misspelled key must be flagged");
+        assert_eq!(unknown, vec!["modle".to_string()]);
+        assert!(accepted.contains(&"model".to_string()));
+        // Unknown tool or non-object args: nothing to say.
+        assert_eq!(unknown_args(&tools, "fleet__nope", &json!({"a": 1})), None);
+        assert_eq!(unknown_args(&tools, "fleet__loop", &Value::Null), None);
+    }
+
+    #[test]
+    fn refuse_unknown_args_returns_a_tool_error() {
+        let v = refuse_unknown_args("fleet__schedule", &json!({"action": "list", "harness": "codex"}))
+            .expect("refused");
+        assert_eq!(v["isError"], json!(true));
+        assert!(v.to_string().contains("harness"));
+        assert!(refuse_unknown_args("fleet__schedule", &json!({"action": "list"})).is_none());
     }
 
     #[test]

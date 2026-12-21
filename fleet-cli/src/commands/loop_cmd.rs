@@ -97,6 +97,8 @@ pub(crate) fn cmd_loop(action: LoopCommands, session: Option<&str>) {
             prompt,
             title,
             max,
+            model,
+            effort,
         } => {
             let interval_secs = match interval.as_deref() {
                 Some(i) => match agent_loop::parse_interval(i) {
@@ -108,16 +110,26 @@ pub(crate) fn cmd_loop(action: LoopCommands, session: Option<&str>) {
                 },
                 None => None,
             };
-            match agent_loop::update(&id, interval_secs, prompt.as_deref(), title.as_deref(), max) {
+            match agent_loop::update(
+                &id,
+                interval_secs,
+                prompt.as_deref(),
+                title.as_deref(),
+                max,
+                model.as_deref(),
+                effort.as_deref(),
+            ) {
                 Ok(rec) => {
                     // Re-arm so the new schedule/generation takes effect; the old
                     // timer exits as superseded on its next wake.
                     let _ = agent_loop::arm_timer(&rec);
                     println!(
-                        "ok: loop {} updated — every {}, next in {}. 计时器已重挂。",
+                        "ok: loop {} updated — every {}, next in {}, model={}, effort={}. 计时器已重挂。",
                         rec.id,
                         fmt_interval_secs(rec.interval_secs),
                         fmt_duration_ms(rec.due_in_ms(now_ms_wall())),
+                        rec.model.as_deref().unwrap_or("<CLI 默认>"),
+                        rec.effort.as_deref().unwrap_or("<默认>"),
                     );
                 }
                 Err(e) => {
@@ -150,6 +162,8 @@ pub(crate) fn cmd_loop(action: LoopCommands, session: Option<&str>) {
             prompt,
             title,
             max,
+            model: model_flag,
+            effort: effort_flag,
             until,
         } => {
             let interval_secs = match agent_loop::parse_interval(&interval) {
@@ -185,6 +199,20 @@ pub(crate) fn cmd_loop(action: LoopCommands, session: Option<&str>) {
                 }
             };
             let until = until.as_deref().filter(|c| !c.trim().is_empty());
+            // An explicit --model/--effort overrides the inherited value, and a
+            // model naming another harness re-points every iteration at that
+            // harness (see `agent_source::route_launch`).
+            let route = match claw_fleet_core::agent_source::route_launch(
+                &ctx,
+                model_flag.as_deref(),
+                effort_flag.as_deref(),
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    std::process::exit(2);
+                }
+            };
 
             match agent_loop::create(
                 &workspace_path,
@@ -192,9 +220,9 @@ pub(crate) fn cmd_loop(action: LoopCommands, session: Option<&str>) {
                 title.as_deref(),
                 interval_secs,
                 max,
-                ctx.model.as_deref(),
-                ctx.effort.as_deref(),
-                ctx.source.as_deref(),
+                route.model.as_deref(),
+                route.effort.as_deref(),
+                Some(route.agent_source.as_str()),
                 sid.as_deref(),
                 until,
             ) {
@@ -208,13 +236,14 @@ pub(crate) fn cmd_loop(action: LoopCommands, session: Option<&str>) {
                     // reconcile will pick it up — so warn, don't fail.
                     match agent_loop::arm_timer(&rec) {
                         Ok(pid) => println!(
-                            "ok: loop {} created — every {}, next in {}, in {}, model={}.{} \
+                            "ok: loop {} created — every {}, next in {}, in {}, model={}{}.{} \
                              计时器已启动 (pid {})。停止用 `fleet loop stop {}`。",
                             rec.id,
                             fmt_interval_secs(rec.interval_secs),
                             fmt_interval_secs(rec.interval_secs),
                             claw_fleet_core::wiki::workspace_name_of(&rec.workspace_path),
                             rec.model.as_deref().unwrap_or("<CLI 默认>"),
+                            route.switch_note(),
                             gate,
                             pid,
                             rec.id,
