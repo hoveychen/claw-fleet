@@ -1,8 +1,7 @@
 use super::*;
 
 // ── Future-task commands (agent loops + one-shot schedules) ───────────────────
-// Display + cancel for both; schedules additionally support edit (the desktop
-// "编辑" (Edit) form). The project page creates either directly as a routine
+// Display, cancel and edit for both (the desktop "编辑" (Edit) form). The project page creates either directly as a routine
 // (`create_routine`); agents still create theirs with `fleet loop|schedule`.
 
 #[tauri::command(async)]
@@ -35,6 +34,14 @@ pub(crate) fn update_schedule(
     state: tauri::State<'_, AppState>,
 ) -> Result<claw_fleet_core::schedule::ScheduleRecord, String> {
     state.backend.update_schedule(update)
+}
+
+#[tauri::command(async)]
+pub(crate) fn update_loop(
+    update: claw_fleet_core::agent_loop::LoopUpdate,
+    state: tauri::State<'_, AppState>,
+) -> Result<claw_fleet_core::agent_loop::LoopRecord, String> {
+    state.backend.update_loop(update)
 }
 
 #[tauri::command(async)]

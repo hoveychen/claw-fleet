@@ -1100,6 +1100,22 @@ async function handleIPC(
         agentSource: u.agentSource || undefined,
       };
     }
+    case "update_loop": {
+      // Echo back a plausibly-updated loop so the edit form round-trips in mock mode.
+      const u = (args?.update ?? {}) as Record<string, unknown>;
+      return {
+        id: u.id ?? "1a2b3c4d",
+        workspacePath: "/Users/demo/workspace/claw-fleet",
+        prompt: u.prompt ?? "",
+        title: u.title || undefined,
+        intervalSecs: 86400,
+        nextFireAt: Date.now() + 86400 * 1000,
+        iterationsDone: 0,
+        model: u.model || undefined,
+        effort: u.effort || undefined,
+        agentSource: u.agentSource || undefined,
+      };
+    }
     case "list_memories":
       return qaMode
         ? MOCK_MEMORIES.map((workspace) => ({

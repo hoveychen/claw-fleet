@@ -1771,6 +1771,7 @@ pub fn run() {
             cancel_loop,
             cancel_schedule,
             update_schedule,
+            update_loop,
             create_routine,
             list_projects,
             set_project_archived,

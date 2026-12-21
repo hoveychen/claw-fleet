@@ -94,6 +94,35 @@ pub(crate) fn route_schedule_update(
     }
 }
 
+/// Edit a loop: apply the JSON [`crate::agent_loop::LoopUpdate`] body, re-arm
+/// the timer on this host and return the updated record. Mirrors
+/// `LocalBackend::update_loop`.
+pub(crate) fn route_loop_update(
+    ctx: &ServeCtx,
+    mut request: tiny_http::Request,
+    query: &std::collections::HashMap<String, String>,
+    json_header: tiny_http::Header,
+    path: &str,
+) {
+    let mut body_bytes = Vec::new();
+    let _ = std::io::Read::read_to_end(&mut request.as_reader(), &mut body_bytes);
+    let (status, body) = match serde_json::from_slice::<crate::agent_loop::LoopUpdate>(&body_bytes) {
+        Ok(update) => match crate::agent_loop::apply_update(&update) {
+            Ok(rec) => {
+                let _ = crate::agent_loop::arm_timer(&rec);
+                (200, serde_json::to_string(&rec).unwrap_or_default())
+            }
+            Err(e) => (500, serde_json::json!({ "error": e }).to_string()),
+        },
+        Err(e) => (400, serde_json::json!({ "error": e.to_string() }).to_string()),
+    };
+    let _ = request.respond(
+        tiny_http::Response::from_string(body)
+            .with_status_code(status)
+            .with_header(json_header),
+    );
+}
+
 /// `POST /routines` — body is a [`crate::routines::RoutineSpec`]; answers the
 /// [`crate::routines::CreatedRoutine`].
 pub(crate) fn route_routine_create(

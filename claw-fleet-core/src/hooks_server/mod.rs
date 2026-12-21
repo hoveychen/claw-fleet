@@ -1430,6 +1430,10 @@ fn handle_request(
                 route_schedule_update(ctx, request, &query, json_header, path)
             }
 
+            crate::routes::LOOP_UPDATE => {
+                route_loop_update(ctx, request, &query, json_header, path)
+            }
+
             crate::routes::LIVE_THINKING => {
                 route_live_thinking(ctx, request, &query, json_header, path)
             }
@@ -2431,6 +2435,7 @@ mod method_gate_tests {
         routes::TEST_DECISION_VIA_CLAUDE_CLI,
         routes::LOOP_CANCEL,
         routes::SCHEDULE_CANCEL,
+        routes::LOOP_UPDATE,
         routes::ROUTINES,
         routes::GUARD_RESPOND,
         routes::FLEET_ASK_RESPOND,
