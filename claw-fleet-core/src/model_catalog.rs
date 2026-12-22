@@ -1000,9 +1000,11 @@ mod tests {
             "claude-fable-5-2",
             "claude-fable-5-1",
             "claude-fable-5",
+            "claude-opus-5-6",
             "claude-opus-5-5",
             "claude-opus-5",
             "claude-opus-4-8",
+            "claude-sonnet-5-6",
             "claude-sonnet-5-5",
             "claude-sonnet-5",
             "claude-sonnet-4-6",
@@ -1265,20 +1267,24 @@ mod tests {
         let old = picker_catalog_for(|_| true, |f| (f == "claude-code").then(|| install("2.1.280")));
         assert_eq!(old[0].cli_version.as_deref(), Some("2.1.280"));
         assert_eq!(old[0].upgrade_command.as_deref(), Some("claude update"));
-        let sonnet = pick(&old, "claude-sonnet-5-5");
-        assert_eq!(sonnet.min_cli_version.as_deref(), Some("2.1.284"));
-        assert!(sonnet.needs_cli_upgrade);
-        assert!(!pick(&old, "claude-opus-5-5").needs_cli_upgrade, "280 is Opus 5.5's floor");
+        assert!(!pick(&old, "claude-opus-5").needs_cli_upgrade, "280 is past Opus 5's floor");
 
         let mid = picker_catalog_for(|_| true, |f| (f == "claude-code").then(|| install("2.1.284")));
-        assert!(!pick(&mid, "claude-sonnet-5-5").needs_cli_upgrade);
         assert!(pick(&mid, "claude-haiku-5-5").needs_cli_upgrade, "Haiku 5.5 needs 2.1.293");
 
         let late = picker_catalog_for(|_| true, |f| (f == "claude-code").then(|| install("2.1.319")));
         assert!(!pick(&late, "claude-haiku-5-5").needs_cli_upgrade);
         assert!(pick(&late, "claude-fable-5-2").needs_cli_upgrade, "Fable 5.2 needs 2.1.321");
 
-        let new = picker_catalog_for(|_| true, |f| (f == "claude-code").then(|| install("2.1.321")));
+        let pre56 = picker_catalog_for(|_| true, |f| (f == "claude-code").then(|| install("2.1.353")));
+        assert!(!pick(&pre56, "claude-fable-5-2").needs_cli_upgrade);
+        for id in ["claude-opus-5-6", "claude-sonnet-5-6"] {
+            let m = pick(&pre56, id);
+            assert_eq!(m.min_cli_version.as_deref(), Some("2.1.354"), "{id}");
+            assert!(m.needs_cli_upgrade, "{id} needs 2.1.354");
+        }
+
+        let new = picker_catalog_for(|_| true, |f| (f == "claude-code").then(|| install("2.1.354")));
         assert!(new[0].models.iter().all(|m| !m.needs_cli_upgrade));
 
         // An unreadable version flags nothing.
@@ -1305,8 +1311,10 @@ mod tests {
             .iter()
             .flat_map(|h| h.models.iter().map(|m| m.id.as_str()))
             .collect();
-        assert!(all.contains(&"claude-opus-5-5"));
-        // Opus 5 is *not* superseded — it is a full price tier cheaper on 5.5,
+        assert!(all.contains(&"claude-opus-5-6"));
+        // Opus 5.5 is the same price as 5.6, so it folds into the 5.6 row.
+        assert!(!all.contains(&"claude-opus-5-5"));
+        // Opus 5 is *not* superseded — it is a full price tier cheaper on 5.5+,
         // so both stay listed rather than folding into one "same price" row.
         assert!(all.contains(&"claude-opus-5"));
         assert!(!all.contains(&"opus"), "bare alias leaked into the menu");
@@ -1314,8 +1322,9 @@ mod tests {
             !all.contains(&"claude-opus-4-8"),
             "superseded row leaked into the menu"
         );
-        // Sonnet 5 *is* superseded: same price as 5.5, so only 5.5 is offered.
-        assert!(all.contains(&"claude-sonnet-5-5"));
+        // Sonnet 5 and 5.5 *are* superseded: same price as 5.6, so only 5.6 is offered.
+        assert!(all.contains(&"claude-sonnet-5-6"));
+        assert!(!all.contains(&"claude-sonnet-5-5"));
         assert!(!all.contains(&"claude-sonnet-5"));
         // Haiku 5.5 is a tenth of 4.5's price, so both stay listed.
         assert!(all.contains(&"claude-haiku-5-5"));

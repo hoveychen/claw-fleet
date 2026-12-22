@@ -74,6 +74,14 @@ pub const COST_TIER_15_75: ModelCosts = ModelCosts {
 // than the input/10 every other tier here uses — the Claude Code catalog names
 // this tier `tier_4_20_cache_read_0_20` for exactly that reason (read from the
 // 2.1.280 binary, 2026-09-22). Do not "normalise" it to 0.40.
+// Sonnet 5.5 / 5.6: Sonnet 5's $2/$10 and cache writes, but cache reads at
+// input/20 ($0.10) like Opus 5.5 — the pricing page's footnote 2 (checked
+// 2026-12-22). Sonnet 5 itself still reads cache at $0.20.
+pub const COST_TIER_2_10_READ_0_10: ModelCosts = ModelCosts {
+    cache_read: 0.10,
+    ..COST_TIER_2_10
+};
+
 pub const COST_TIER_4_20: ModelCosts = ModelCosts {
     input: 4.0,
     output: 20.0,
@@ -447,8 +455,9 @@ pub fn get_model_costs(model: &str) -> ModelCosts {
     // at the $5/$25 tier Opus 5 uses, silently overcharging by 25%. Parsed the
     // same way as `opus-4-` above, so the dated `claude-opus-5-5-20260901`
     // still matches while `claude-opus-5-20260801` (where `-2` is a year, not
-    // a minor) falls through to the major-digit branch.
-    if single_digit_minor(&m, "opus-5-") == Some(5) {
+    // a minor) falls through to the major-digit branch. Opus 5.6 keeps 5.5's
+    // rates, cache reads included (verified 2026-12-22).
+    if matches!(single_digit_minor(&m, "opus-5-"), Some(5 | 6)) {
         return COST_TIER_4_20;
     }
 
@@ -463,10 +472,16 @@ pub fn get_model_costs(model: &str) -> ModelCosts {
         }
     }
 
-    // Sonnet 5 and 5.5 are both $2/$10. `sonnet-5` followed by anything but
-    // another digit, so `claude-sonnet-5`, `claude-sonnet-5-5`, `-5[1m]` and
-    // dated ids match but a hypothetical `sonnet-50` would not. A future 5.x
-    // minor at a different price needs a `single_digit_minor` branch first.
+    // Sonnet 5.5 / 5.6 share Sonnet 5's $2/$10 but read cache at half its
+    // rate, so the minor is decided first. A dated `claude-sonnet-5-20260601`
+    // (where `-2` is a year) falls through to the Sonnet 5 branch below.
+    if matches!(single_digit_minor(&m, "sonnet-5-"), Some(5 | 6)) {
+        return COST_TIER_2_10_READ_0_10;
+    }
+
+    // Sonnet 5 is $2/$10. `sonnet-5` followed by anything but another digit,
+    // so `claude-sonnet-5`, `-5[1m]` and dated ids match but a hypothetical
+    // `sonnet-50` would not.
     if let Some(start) = m.find("sonnet-5") {
         let next = m.as_bytes().get(start + "sonnet-5".len());
         if next.map_or(true, |c| !c.is_ascii_digit()) {
@@ -936,16 +951,34 @@ mod tests {
             "Claude-Sonnet-5",
             "claude-sonnet-5[1m]",
             "claude-sonnet-5-20260601",
-            // Sonnet 5.5 shares Sonnet 5's price, so the `sonnet-5` branch
-            // covers it without a minor-version split.
+            // Sonnet 5.5 / 5.6 share Sonnet 5's input/output price.
             "claude-sonnet-5-5",
             "claude-sonnet-5-5[1m]",
+            "claude-sonnet-5-6",
+            "claude-sonnet-5-6[1m]",
+            "claude-sonnet-5-6-20261201",
         ] {
             let cost = turn_cost_usd(model, &usage);
             assert!((cost - 12.0).abs() < 1e-9, "{model} -> {cost}, want 12.0");
         }
         // Earlier Sonnets keep $3/$15.
         assert!((turn_cost_usd("claude-sonnet-4-6", &usage) - 18.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn sonnet_5_5_and_5_6_read_cache_at_half_sonnet_5() {
+        let reads = TurnUsage {
+            cache_read_tokens: 1_000_000,
+            ..Default::default()
+        };
+        for model in ["claude-sonnet-5-5", "claude-sonnet-5-6", "claude-sonnet-5-6[1m]"] {
+            let cost = turn_cost_usd(model, &reads);
+            assert!((cost - 0.10).abs() < 1e-9, "{model} cache read -> {cost}, want 0.10");
+        }
+        for model in ["claude-sonnet-5", "claude-sonnet-5-20260601"] {
+            let cost = turn_cost_usd(model, &reads);
+            assert!((cost - 0.20).abs() < 1e-9, "{model} cache read -> {cost}, want 0.20");
+        }
     }
 
     #[test]
@@ -1126,6 +1159,10 @@ mod tests {
             "Claude-Opus-5-5",
             "claude-opus-5-5[1m]",
             "claude-opus-5-5-20260901",
+            // Opus 5.6 keeps 5.5's price.
+            "claude-opus-5-6",
+            "claude-opus-5-6[1m]",
+            "claude-opus-5-6-20261201",
         ] {
             let cost = turn_cost_usd(model, &usage);
             assert!(
