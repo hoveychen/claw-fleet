@@ -90,12 +90,22 @@ legacy_note_zh = "5.1 上强制 tool_choice `any`/`tool` 会 400，5 没这限�
 legacy_note_en = "forced `tool_choice` `any`/`tool` returns 400 on 5.1; 5 has no such restriction"
 
 [[model]]
+id = "claude-opus-5-6"
+label = "Opus 5.6"
+family = "claude-code"
+tier = "premium"
+efforts = ["low", "medium", "high", "xhigh", "max"]
+min_cli_version = "2.1.354"
+
+# Same price as 5.6 ($4/$20, cache reads $0.20), so it folds into the 5.6 row.
+[[model]]
 id = "claude-opus-5-5"
 label = "Opus 5.5"
 family = "claude-code"
 tier = "premium"
 efforts = ["low", "medium", "high", "xhigh", "max"]
 min_cli_version = "2.1.280"
+superseded_by = "claude-opus-5-6"
 
 # Opus 5 **没有**写 superseded_by：5.5 比它便宜（$4/$20 对 $5/$25），而折行的
 # 渲染文案写死的是「前代同价仍可选」，折进去那句就成了假话。价格不同的两代各占
@@ -118,14 +128,24 @@ min_cli_version = "2.1.154"
 superseded_by = "claude-opus-5"
 
 [[model]]
+id = "claude-sonnet-5-6"
+label = "Sonnet 5.6"
+family = "claude-code"
+tier = "standard"
+efforts = ["low", "medium", "high", "xhigh", "max"]
+min_cli_version = "2.1.354"
+
+# Same price as 5.6 ($2/$10, cache reads $0.10), so it folds into the 5.6 row.
+[[model]]
 id = "claude-sonnet-5-5"
 label = "Sonnet 5.5"
 family = "claude-code"
 tier = "standard"
 efforts = ["low", "medium", "high", "xhigh", "max"]
 min_cli_version = "2.1.284"
+superseded_by = "claude-sonnet-5-6"
 
-# Sonnet 5 与 5.5 同价（$2/$10，缓存 $2.50/$4/$0.20），所以折进 5.5 那一行。
+# Sonnet 5 shares 5.6's $2/$10 (its cache reads are $0.20 vs $0.10), so it folds into the newest row.
 [[model]]
 id = "claude-sonnet-5"
 label = "Sonnet 5"
@@ -133,7 +153,7 @@ family = "claude-code"
 tier = "standard"
 efforts = ["low", "medium", "high", "xhigh", "max"]
 min_cli_version = "2.1.197"
-superseded_by = "claude-sonnet-5-5"
+superseded_by = "claude-sonnet-5-6"
 
 [[model]]
 id = "claude-sonnet-4-6"
@@ -142,7 +162,7 @@ family = "claude-code"
 tier = "standard"
 efforts = ["low", "medium", "high", "xhigh", "max"]
 min_cli_version = "2.1.45"
-superseded_by = "claude-sonnet-5-5"
+superseded_by = "claude-sonnet-5-6"
 
 # Haiku 5.5 is a tenth of 4.5's price ($0.10/$0.50 vs $1/$5, plus a 5x tier for
 # prompts over 100K), so 4.5 is not superseded by it: each keeps its own row.
