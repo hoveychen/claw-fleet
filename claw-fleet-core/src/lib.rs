@@ -25,6 +25,7 @@ pub mod chat_workspace;
 pub mod claude_analyze;
 pub mod claude_binary;
 pub mod claude_cli;
+mod claude_fold;
 pub mod claude_host;
 pub(crate) mod claude_md_block;
 pub mod claude_md_lock;
