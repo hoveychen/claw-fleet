@@ -2374,6 +2374,9 @@ fn run_backfill_check(
         }
     }
 
+    // So the next launch does not read today's transcripts from the start again.
+    crate::claude_fold::persist();
+
     // ── Pass 2: Generate lessons for recent days (slow) ──────────────────────
     // This is separated so that slow/failing AI generation never blocks
     // basic report availability.  Starts at 1 (yesterday) because today's

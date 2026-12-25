@@ -318,7 +318,10 @@ pub struct TodayUsageBreakdown {
 }
 
 /// Mutable accumulator for one receipt line while folding turns.
-#[derive(Default, Debug, Clone)]
+///
+/// Serialized for [`crate::claude_fold`]'s saved folds; changing a field means
+/// bumping the version there.
+#[derive(Default, Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct LineAcc {
     input: u64,
     cache_creation: u64,
@@ -328,12 +331,27 @@ pub(crate) struct LineAcc {
     cache_creation_1h: u64,
     cache_read: u64,
     output: u64,
+    /// As bits: serde_json's default float parsing can be off by one in the last
+    /// place, and a resumed fold must end where an uninterrupted one does.
+    #[serde(with = "f64_bits")]
     cost: f64,
     /// Calls whose price could not be established. Counted separately from
     /// `cost` because folding them in as `0.0` makes "we could not price this"
     /// indistinguishable from "this was free" — only dsh routes can produce
     /// them, and only they ever set this.
     unpriced: u32,
+}
+
+mod f64_bits {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(v: &f64, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_u64(v.to_bits())
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+        u64::deserialize(d).map(f64::from_bits)
+    }
 }
 
 impl LineAcc {
@@ -3805,6 +3823,48 @@ mod range_breakdown_tests {
             !new_day.keys().any(|d| d.is_empty()),
             "range trend leaked an undated turn"
         );
+    }
+
+    /// The same comparison over a snapshot of real transcripts, each folded in
+    /// two steps with a restart in between. Not run by default:
+    /// `FLEET_FOLD_CORPUS=<dir> cargo test … real_transcripts -- --ignored`.
+    #[test]
+    #[ignore]
+    fn real_transcripts_reproduce_the_receipt_folder_across_a_restart() {
+        let dir = std::env::var("FLEET_FOLD_CORPUS").expect("FLEET_FOLD_CORPUS");
+        let files: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let compare = || {
+            let (mut models, mut cost) = (0, 0.0);
+            while let Some(path) = files.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                let raw = std::fs::read(path).unwrap();
+                let fold = crate::claude_fold::testing::fold_across_a_restart(&raw, raw.len() * 6 / 10);
+                let (mut want_model, mut want_day) = Default::default();
+                fold_session_turns_range(
+                    &String::from_utf8_lossy(&raw),
+                    "claude-code",
+                    0,
+                    i64::MAX,
+                    &mut want_model,
+                    &mut want_day,
+                );
+                let (mut got_model, mut got_day) = Default::default();
+                sum_cells_window(&fold.cells, "claude-code", "1970", "9999", &mut got_model, &mut got_day);
+                assert_eq!(snap(&want_model), snap(&got_model), "{path:?}");
+                assert_eq!(snap_day(&want_day), snap_day(&got_day), "{path:?}");
+                models += got_model.len();
+                cost += got_model.values().map(|a| a.cost).sum::<f64>();
+            }
+            (models, cost)
+        };
+        let totals: Vec<_> = std::thread::scope(|s| {
+            let workers: Vec<_> = (0..4).map(|_| s.spawn(compare)).collect();
+            workers.into_iter().map(|w| w.join().unwrap()).collect()
+        });
+        let models: usize = totals.iter().map(|t| t.0).sum();
+        let cost: f64 = totals.iter().map(|t| t.1).sum();
+        println!("{} files, {models} file-models, ${cost:.2}", files.len());
+        assert!(models > 0);
     }
 
     /// Cache writes carry a TTL and Anthropic prices the two tiers differently:
