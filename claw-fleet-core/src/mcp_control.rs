@@ -2617,8 +2617,10 @@ mod tests {
     /// otherwise an agent reads "nothing published" and stops looking.
     #[test]
     fn wiki_scoped_empty_results_mention_the_all_flag() {
-        // Reads the wiki under FLEET_HOME, which other tests swap out.
-        let _guard = crate::session::fleet_home_lock();
+        // A search opens and syncs the library index under FLEET_HOME: point it
+        // at a scratch home, not at the developer's own ~/.fleet.
+        let home = tempfile::tempdir().unwrap();
+        let _guard = crate::paths::fleet_home_guard(home.path());
         let tmp = tempfile::tempdir().unwrap();
         let out = handle("fleet__wiki", &json!({"action": "list"}), None, tmp.path()).unwrap();
         assert!(out.contains("all:true"), "{out}");

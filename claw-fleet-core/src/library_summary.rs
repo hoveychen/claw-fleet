@@ -28,6 +28,7 @@
 //! ([`crate::wiki::write_summary_in`]) and an artifact's `meta.json`.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::LazyLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, OptionalExtension};
@@ -36,7 +37,7 @@ use serde_json::Value;
 
 use crate::artifacts;
 use crate::library::{Roots, ITEM_ARTIFACT, ITEM_DOC};
-use crate::library_index::LibraryIndex;
+use crate::library_index::{LibraryIndex, DUE_WHERE};
 use crate::library_ingest::{classify, Brain, LiveBrain};
 use crate::wiki;
 
@@ -91,10 +92,19 @@ enum Mode {
     Poster,
 }
 
-/// The SQL condition for "needs a summary": its summary does not describe the
-/// current version, and there is something to summarize.
-const DUE_WHERE: &str = "summary_version != version
-     AND ((body_state = 'done' AND body != '') OR artifact_kind IN ('image', 'video'))";
+/// The newest rows a worker may summarize now: ?1 oldest `updated_ms`, ?2 now,
+/// ?3 how many.
+pub(crate) static DUE_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT id, kind, item_id, title, version, artifact_kind, body, project FROM items
+         WHERE {DUE_WHERE}
+           AND updated_ms >= ?1
+           AND summary_claim_until_ms < ?2
+           AND summary_retry_ms <= ?2
+         ORDER BY updated_ms DESC
+         LIMIT ?3"
+    )
+});
 
 /// SQL for "summarized through a vision call" (an image or a video poster),
 /// for cost estimates.
@@ -191,15 +201,7 @@ fn due(index: &LibraryIndex, now: u64, limit: usize) -> Result<Vec<Due>, String>
     let floor = if backfill_enabled(index) { 0 } else { activated_ms(index) };
     let mut stmt = index
         .conn()
-        .prepare(&format!(
-            "SELECT id, kind, item_id, title, version, artifact_kind, body, project FROM items
-             WHERE {DUE_WHERE}
-               AND updated_ms >= ?1
-               AND summary_claim_until_ms < ?2
-               AND summary_retry_ms <= ?2
-             ORDER BY updated_ms DESC
-             LIMIT ?3"
-        ))
+        .prepare(&DUE_SQL)
         .map_err(|e| format!("prepare: {e}"))?;
     let rows = stmt
         .query_map(params![floor as i64, now as i64, limit as i64], |r| {

@@ -246,6 +246,63 @@ fn two_handles_on_one_database_both_sync_safely() {
     assert_eq!(e.find("walrus").len(), 20);
 }
 
+fn query_plan(idx: &LibraryIndex, sql: &str) -> String {
+    let mut stmt = idx.conn().prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+    // Unbound parameters read as NULL, which does not matter for a plan.
+    let mut rows = stmt.raw_query();
+    let mut plan = Vec::new();
+    while let Some(r) = rows.next().unwrap() {
+        plan.push(r.get::<_, String>(3).unwrap());
+    }
+    plan.join("; ")
+}
+
+/// The background worker runs these every 30 s on a fresh connection. A table
+/// scan there reads every indexed body from disk just to find nothing to do.
+#[test]
+fn the_worker_queries_never_scan_the_items_table() {
+    let e = env();
+    let idx = e.index();
+    e.publish("a", "A", "some text");
+    idx.sync(&e.roots).unwrap();
+    for (sql, index) in [
+        (KNOWN_SQL, "COVERING INDEX items_sync"),
+        (PENDING_SQL, "INDEX items_pending"),
+        (crate::library_summary::DUE_SQL.as_str(), "INDEX items_due"),
+    ] {
+        let plan = query_plan(&idx, sql);
+        assert!(plan.contains(index), "{sql}\n  planned as: {plan}");
+        assert!(!plan.contains("TEMP B-TREE"), "{sql}\n  sorts: {plan}");
+    }
+}
+
+#[test]
+fn a_database_from_before_the_worker_indexes_gains_them_and_keeps_its_rows() {
+    let e = env();
+    e.publish("a", "A", "narwhal text");
+    {
+        let idx = e.index();
+        idx.sync(&e.roots).unwrap();
+        idx.conn()
+            .execute_batch("DROP INDEX items_sync; DROP INDEX items_pending; DROP INDEX items_due;")
+            .unwrap();
+        // A mark only an untouched row keeps: a rebuild would reset it.
+        idx.conn().execute("UPDATE items SET summary_failures = 7", []).unwrap();
+    }
+    let idx = e.index();
+    let n: i64 = idx
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('items_sync', 'items_pending', 'items_due')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(n, 3);
+    let kept: i64 = idx.conn().query_row("SELECT summary_failures FROM items", [], |r| r.get(0)).unwrap();
+    assert_eq!(kept, 7, "the items table was rebuilt");
+}
+
 /// Read-only measurement against the real stores, with the index in a scratch
 /// directory: `FLEET_LIBRARY_MEASURE_DIR=<dir> cargo test -p claw-fleet-core
 /// --lib measure_real_store -- --ignored --nocapture`. Nothing under

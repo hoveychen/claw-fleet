@@ -244,6 +244,24 @@ fn clip_chars(s: String, max: usize) -> String {
     }
 }
 
+/// Every indexed row's identity and change marks, for [`LibraryIndex::sync`].
+/// Its columns are exactly those of the `items_sync` index.
+const KNOWN_SQL: &str = "SELECT id, filed, kind, dir, meta_sig, body_sig, project, folder FROM items";
+
+/// Artifacts waiting for text extraction. The state is a literal
+/// ([`BODY_PENDING`]), not a parameter: SQLite only matches the partial index
+/// `items_pending` against a constant.
+const PENDING_SQL: &str = "SELECT key, item_id, meta_sig FROM items
+     WHERE body_state = 'pending' ORDER BY updated_ms DESC LIMIT 200";
+
+/// The SQL condition for "needs a summary": its summary does not describe the
+/// current version, and there is something to summarize.
+///
+/// The partial index `items_due` is built from this text. `CREATE INDEX IF NOT
+/// EXISTS` leaves an existing index alone, so rename the index when changing it.
+pub(crate) const DUE_WHERE: &str = "summary_version != version
+     AND ((body_state = 'done' AND body != '') OR artifact_kind IN ('image', 'video'))";
+
 impl LibraryIndex {
     /// Open (or create) the index for the real stores.
     pub fn open() -> Result<Self, String> {
@@ -330,6 +348,20 @@ impl LibraryIndex {
              );",
         )
         .map_err(|e| format!("sqlite schema: {e}"))?;
+        // The background worker asks for these three sets every 30 s on a fresh
+        // connection, usually to find nothing. Columns stored after `body` can
+        // only be reached by walking the whole body, so without the indexes
+        // each pass read the entire database (60 MB) from disk. Additive, so
+        // an existing database gains them without a rebuild.
+        tx.execute_batch(&format!(
+            "CREATE INDEX IF NOT EXISTS items_sync
+                 ON items(kind, dir, id, filed, meta_sig, body_sig, project, folder);
+             CREATE INDEX IF NOT EXISTS items_pending
+                 ON items(updated_ms DESC) WHERE body_state = 'pending';
+             CREATE INDEX IF NOT EXISTS items_due
+                 ON items(updated_ms DESC) WHERE {DUE_WHERE};"
+        ))
+        .map_err(|e| format!("sqlite index: {e}"))?;
         if version < SCHEMA_VERSION {
             tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
                 .map_err(|e| format!("sqlite migrate stamp: {e}"))?;
@@ -384,7 +416,7 @@ impl LibraryIndex {
         {
             let mut stmt = self
                 .conn
-                .prepare("SELECT id, filed, kind, dir, meta_sig, body_sig, project, folder FROM items")
+                .prepare(KNOWN_SQL)
                 .map_err(|e| format!("prepare: {e}"))?;
             let rows = stmt
                 .query_map([], |r| {
@@ -545,13 +577,10 @@ impl LibraryIndex {
         let pending: Vec<(String, String, String)> = {
             let mut stmt = self
                 .conn
-                .prepare(
-                    "SELECT key, item_id, meta_sig FROM items
-                     WHERE body_state = ?1 ORDER BY updated_ms DESC LIMIT 200",
-                )
+                .prepare(PENDING_SQL)
                 .map_err(|e| format!("prepare: {e}"))?;
             let rows = stmt
-                .query_map(params![BODY_PENDING], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                 .map_err(|e| format!("query: {e}"))?;
             rows.flatten().collect()
         };
