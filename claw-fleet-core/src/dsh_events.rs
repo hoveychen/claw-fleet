@@ -1004,11 +1004,10 @@ impl DshEventWatcher {
         let spawned = std::thread::Builder::new()
             .name("dsh-events".into())
             .spawn(move || {
-                // The cookie is minted off the runtime: the exchange is one
-                // blocking HTTP round trip, and it has to succeed before the
-                // handshake is worth attempting at all.
-                let cookie = match DshClient::new(port, &token) {
-                    Ok(client) => client.cookie().to_string(),
+                // Built, and dropped, outside the runtime: a blocking client
+                // panics when dropped inside one.
+                let client = match DshClient::new(port, &token) {
+                    Ok(client) => client,
                     Err(e) => {
                         crate::log_debug(&format!("dsh events: no session cookie: {e}"));
                         // This watcher will never open a socket, so it will
@@ -1033,7 +1032,7 @@ impl DshEventWatcher {
                 };
                 rt.block_on(run_mux(
                     port,
-                    cookie,
+                    &client,
                     thread_states,
                     thread_decisions,
                     thread_stop,
@@ -1239,7 +1238,7 @@ fn open_stream(streams: &mut HashMap<String, StreamKind>, kind: StreamKind) -> S
 /// launch path's `turn/end` waiter must not be lost to a server restart.
 async fn run_mux(
     port: u16,
-    cookie: String,
+    client: &DshClient,
     states: SharedLive,
     decisions: Arc<crate::dsh_decisions::DecisionBridge>,
     stop: Arc<AtomicBool>,
@@ -1252,6 +1251,7 @@ async fn run_mux(
         while let Ok(session_id) = follow_rx.try_recv() {
             wanted.insert(session_id);
         }
+        let cookie = client.cookie();
         match connect(port, &cookie).await {
             Ok(ws) => {
                 states.set_unreachable(false);
@@ -1261,15 +1261,37 @@ async fn run_mux(
                 // Reads that need a cut from this socket can stop waiting for
                 // one until a later attempt connects.
                 states.set_unreachable(true);
-                crate::log_debug(&format!("dsh events: {e}"));
+                crate::log_debug(&format!("dsh events: {}", e.message));
+                // Blocks this thread's runtime, which has nothing else to run
+                // while the socket is down.
+                if e.unauthorized {
+                    if let Err(e) = client.renew_cookie(&cookie) {
+                        crate::log_debug(&format!("dsh events: renew cookie: {e}"));
+                    }
+                }
             }
         }
         sleep_interruptible(RECONNECT_BACKOFF, &stop).await;
     }
 }
 
-async fn connect(port: u16, cookie: &str) -> Result<DshWs, String> {
-    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+struct ConnectError {
+    /// The handshake was answered 401: the cookie, not the server, is at fault.
+    unauthorized: bool,
+    message: String,
+}
+
+impl From<String> for ConnectError {
+    fn from(message: String) -> Self {
+        Self {
+            unauthorized: false,
+            message,
+        }
+    }
+}
+
+async fn connect(port: u16, cookie: &str) -> Result<DshWs, ConnectError> {
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Error as WsError};
 
     let url = format!("ws://127.0.0.1:{port}{REMOTE_MUX_PATH}");
     let mut request = url
@@ -1287,11 +1309,15 @@ async fn connect(port: u16, cookie: &str) -> Result<DshWs, String> {
 
     match tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async(request)).await {
         Ok(Ok((ws, _))) => Ok(ws),
-        Ok(Err(e)) => Err(format!("connect {url}: {e}")),
+        Ok(Err(e)) => Err(ConnectError {
+            unauthorized: matches!(&e, WsError::Http(r) if r.status().as_u16() == 401),
+            message: format!("connect {url}: {e}"),
+        }),
         Err(_) => Err(format!(
             "connect {url}: timed out after {}s",
             CONNECT_TIMEOUT.as_secs()
-        )),
+        )
+        .into()),
     }
 }
 
@@ -2298,5 +2324,22 @@ mod tests {
         let live = LiveView::default();
         live.apply(DshFrame::Ignored, 1_000);
         assert_eq!(live.tracked(), 0);
+    }
+
+    /// A 401 handshake is what makes the mux loop renew its cookie; a server
+    /// that is merely down must not trigger a login.
+    #[tokio::test]
+    async fn only_a_401_handshake_counts_as_unauthorized() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let gate = std::thread::spawn(move || {
+            let request = server.recv().unwrap();
+            let _ = request.respond(tiny_http::Response::empty(401));
+        });
+        let refused = connect(port, "a=1").await.err().expect("401");
+        assert!(refused.unauthorized, "{}", refused.message);
+        gate.join().unwrap();
+        let down = connect(1, "a=1").await.err().expect("refused");
+        assert!(!down.unauthorized);
     }
 }

@@ -45,11 +45,10 @@ fn live_start_serves_rpc_then_stops_on_drop() {
         token = server.launch_token().to_string();
     }
 
-    // Drop killed it: nothing may still answer on that port. Construction is
-    // enough to prove it — the token exchange is itself an HTTP round trip, so
-    // a dead port fails there rather than at the first call.
+    // Drop killed it: nothing may still answer on that port. It takes a call to
+    // prove it — construction reuses the stored cookie without a round trip.
     let refused = claw_fleet_core::dsh_client::DshClient::new(port, &token)
-        .map(|c| c.call("session/list", json!({ "_request": {} })));
+        .and_then(|c| c.call("session/list", json!({ "_request": {} })));
     assert!(
         refused.is_err(),
         "dropping DshServer must leave no unauthenticated port behind (port {port} still answers)"

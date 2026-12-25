@@ -693,6 +693,9 @@ pub fn extract_session_metrics(jsonl_content: &str) -> SessionMetricsRaw {
 /// Extract the non-token activity that belongs to one local calendar day.
 /// Token and cost fields come from `today_usage::sessions_usage_for_date`; this
 /// companion fold keeps report-only tool/search counters on the same boundary.
+/// Production reads them off [`crate::claude_fold`]; this whole-file form is the
+/// reference the tests compare it against.
+#[cfg(test)]
 fn extract_session_activity_for_date(
     jsonl_content: &str,
     date: &str,
@@ -792,13 +795,17 @@ pub fn generate_report_from_sessions(
     let mut session_data: Vec<SessionData> = Vec::new();
     let daily_usage = crate::today_usage::sessions_usage_for_date(sessions, date);
     for ((i, si), model_lines) in sessions.iter().enumerate().zip(daily_usage) {
-        let jsonl_content = if si.agent_source == "claude-code" {
-            std::fs::read_to_string(&si.jsonl_path).unwrap_or_default()
+        let (tool_calls, web_search_requests) = if si.agent_source == "claude-code" {
+            crate::claude_fold::with_fold(&si.jsonl_path, |fold| {
+                fold.days
+                    .get(date)
+                    .map(|day| (day.tool_calls.clone(), day.web_search_requests))
+            })
+            .flatten()
+            .unwrap_or_default()
         } else {
-            String::new()
+            Default::default()
         };
-        let (tool_calls, web_search_requests) =
-            extract_session_activity_for_date(&jsonl_content, date);
 
         let mut metrics = SessionMetricsRaw {
             input_tokens: 0,
@@ -2002,43 +2009,12 @@ fn make_session_info_for_date(
 
     let jsonl_path = file_path.to_string_lossy().to_string();
 
-    // Confirm activity and extract title from the same disk read.
-    let content = std::fs::read_to_string(file_path).unwrap_or_default();
-    let mut ai_title: Option<String> = None;
-    let mut slug: Option<String> = None;
-    let mut active_on_date = false;
-    for line in content.lines() {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
-            if v.get("type").and_then(Value::as_str) == Some("assistant")
-                && v.get("message")
-                    .and_then(|m| m.get("stop_reason"))
-                    .is_some_and(|reason| !reason.is_null())
-                && v.get("timestamp")
-                    .and_then(Value::as_str)
-                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                    .map(|dt| {
-                        dt.with_timezone(&chrono::Local)
-                            .format("%Y-%m-%d")
-                            .to_string()
-                    })
-                    .as_deref()
-                    == Some(date)
-            {
-                active_on_date = true;
-            }
-            if v.get("type").and_then(|t| t.as_str()) == Some("ai-title") {
-                if let Some(t) = v.get("aiTitle").and_then(|t| t.as_str()) {
-                    ai_title = Some(t.to_string());
-                }
-            }
-            if let Some(s) = v.get("slug").and_then(|s| s.as_str()) {
-                slug = Some(s.to_string());
-            }
-        }
-    }
-    if !active_on_date {
-        return None;
-    }
+    let (ai_title, slug) = crate::claude_fold::with_fold(&jsonl_path, |fold| {
+        fold.days
+            .contains_key(date)
+            .then(|| (fold.ai_title.clone(), fold.slug.clone()))
+    })
+    .flatten()?;
 
     Some(crate::session::SessionInfo {
         id: session_id,
@@ -2397,6 +2373,9 @@ fn run_backfill_check(
             ));
         }
     }
+
+    // So the next launch does not read today's transcripts from the start again.
+    crate::claude_fold::persist();
 
     // ── Pass 2: Generate lessons for recent days (slow) ──────────────────────
     // This is separated so that slow/failing AI generation never blocks
@@ -3144,6 +3123,70 @@ mod tests {
 
         // Cleanup
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The report reads titles, tools and tokens off the incremental fold. Over
+    /// a transcript that grows between two reports they must equal a whole-file
+    /// recomputation each time.
+    #[test]
+    fn report_inputs_follow_a_growing_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("grow.jsonl");
+        let turn = |id: &str, ts: String, tool: &str| {
+            serde_json::json!({
+                "type": "assistant", "timestamp": ts, "slug": "s",
+                "message": {"id": id, "model": "claude-opus-5-5", "stop_reason": "tool_use",
+                    "content": [{"type": "tool_use", "name": tool}],
+                    "usage": {"input_tokens": 1, "output_tokens": 2,
+                        "server_tool_use": {"web_search_requests": 3}}}
+            })
+            .to_string()
+        };
+        let now = chrono::Local::now();
+        let today = now.format("%Y-%m-%d").to_string();
+        let mut text = String::new();
+        for (id, tool) in [("m1", "Bash"), ("m2", "Edit"), ("m2", "Edit"), ("m3", "Bash")] {
+            text.push_str(&turn(id, now.to_rfc3339(), tool));
+            text.push('\n');
+            std::fs::write(&path, &text).unwrap();
+            let si = make_session_info_for_date(&path, &today, "/w", "w", false).unwrap();
+            assert_eq!(si.slug.as_deref(), Some("s"));
+            let report = generate_report_from_sessions(&today, "UTC", &[&si]);
+            let (tools, searches) = extract_session_activity_for_date(&text, &today);
+            assert_eq!(report.metrics.tool_call_breakdown, tools);
+            assert_eq!(report.metrics.total_web_search_requests, searches);
+        }
+        assert!(make_session_info_for_date(&path, "2020-01-01", "/w", "w", false).is_none());
+    }
+
+    /// Compare the incremental fold with whole-file recomputation over a
+    /// snapshot of real transcripts, and time both. Not run by default:
+    /// `FLEET_FOLD_CORPUS=<dir> cargo test … real_transcripts -- --ignored`.
+    #[test]
+    #[ignore]
+    fn real_transcripts_match_whole_file_recomputation() {
+        let dir = std::env::var("FLEET_FOLD_CORPUS").expect("FLEET_FOLD_CORPUS");
+        let (mut files, mut days, mut bytes) = (0, 0, 0);
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let raw = std::fs::read(entry.path()).unwrap();
+            let text = String::from_utf8_lossy(&raw);
+            bytes += raw.len();
+            files += 1;
+            let path = entry.path().to_string_lossy().to_string();
+            let folded: HashMap<String, (HashMap<String, u32>, u64)> =
+                crate::claude_fold::with_fold(&path, |f| {
+                    f.days
+                        .iter()
+                        .map(|(d, a)| (d.clone(), (a.tool_calls.clone(), a.web_search_requests)))
+                        .collect()
+                })
+                .unwrap();
+            for (date, got) in folded {
+                days += 1;
+                assert_eq!(got, extract_session_activity_for_date(&text, &date), "{path} {date}");
+            }
+        }
+        println!("{files} files, {days} file-days, {bytes} bytes");
     }
 
     // ── Lessons tests ────────────────────────────────────────────────────────

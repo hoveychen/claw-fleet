@@ -10,7 +10,7 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::time::UNIX_EPOCH;
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -108,7 +108,8 @@ impl SearchIndex {
         if db_version < SCHEMA_VERSION {
             conn.execute_batch(
                 "DROP TABLE IF EXISTS session_fts;
-                 DROP TABLE IF EXISTS index_meta;",
+                 DROP TABLE IF EXISTS index_meta;
+                 DROP TABLE IF EXISTS index_spans;",
             )
             .map_err(|e| format!("sqlite migrate drop: {e}"))?;
         }
@@ -130,7 +131,14 @@ impl SearchIndex {
                  raw UNINDEXED,
                  line_no UNINDEXED,
                  tokenize='unicode61'
-             );",
+             );
+
+             CREATE TABLE IF NOT EXISTS index_spans (
+                 last_rowid  INTEGER PRIMARY KEY,
+                 first_rowid INTEGER NOT NULL,
+                 jsonl_path  TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS index_spans_path ON index_spans(jsonl_path);",
         )
         .map_err(|e| format!("sqlite schema: {e}"))?;
 
@@ -220,6 +228,7 @@ impl SearchIndex {
         let chunk = String::from_utf8_lossy(&buf[..consumed]);
 
         let mut new_lines = 0i64;
+        let mut first_rowid: Option<i64> = None;
 
         let tx = self
             .conn
@@ -256,9 +265,20 @@ impl SearchIndex {
                     params![session_id, jsonl_path, segmented, text, line_no],
                 )
                 .map_err(|e| format!("fts insert: {e}"))?;
+                if first_rowid.is_none() {
+                    first_rowid = Some(tx.last_insert_rowid());
+                }
             }
 
             new_lines += 1;
+        }
+
+        // FTS5 hands out max + 1 and the first insert took the write lock, so
+        // this transaction's rows are one unbroken run.
+        if let Some(first) = first_rowid {
+            let last = tx.last_insert_rowid();
+            cover_unlisted_rows(&tx, first)?;
+            add_span(&tx, first, last, jsonl_path)?;
         }
 
         // Update metadata.
@@ -284,20 +304,37 @@ impl SearchIndex {
     }
 
     /// Remove all indexed data for a session.
+    ///
+    /// The rows are found through `index_spans`. `session_fts.jsonl_path` is
+    /// UNINDEXED, so deleting by path alone walks the whole table: about 0.55 GB
+    /// read per removed session on a 740 MB index (2026-12-25), and one goes
+    /// every few minutes as transcripts age out of the session list.
     pub fn remove_session(&self, jsonl_path: &str) -> Result<(), String> {
-        self.conn
-            .execute(
-                "DELETE FROM session_fts WHERE jsonl_path = ?1",
-                params![jsonl_path],
-            )
-            .map_err(|e| format!("fts delete: {e}"))?;
-        self.conn
-            .execute(
-                "DELETE FROM index_meta WHERE jsonl_path = ?1",
-                params![jsonl_path],
-            )
-            .map_err(|e| format!("meta delete: {e}"))?;
-        Ok(())
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
+            .map_err(|e| format!("tx: {e}"))?;
+        cover_unlisted_rows(&tx, i64::MAX)?;
+        let spans: Vec<(i64, i64)> = tx
+            .prepare("SELECT first_rowid, last_rowid FROM index_spans WHERE jsonl_path = ?1")
+            .and_then(|mut stmt| {
+                stmt.query_map(params![jsonl_path], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect()
+            })
+            .map_err(|e| format!("spans query: {e}"))?;
+        for (first, last) in spans {
+            tx.execute(DELETE_SPAN_ROWS, params![first, last, jsonl_path])
+                .map_err(|e| format!("fts delete: {e}"))?;
+        }
+        tx.execute(
+            "DELETE FROM index_spans WHERE jsonl_path = ?1",
+            params![jsonl_path],
+        )
+        .map_err(|e| format!("spans delete: {e}"))?;
+        tx.execute(
+            "DELETE FROM index_meta WHERE jsonl_path = ?1",
+            params![jsonl_path],
+        )
+        .map_err(|e| format!("meta delete: {e}"))?;
+        tx.commit().map_err(|e| format!("commit: {e}"))
     }
 
     /// Drop what an older build indexed for an incognito transcript, with
@@ -503,6 +540,71 @@ impl SearchIndex {
     }
 }
 
+// ── Row spans ────────────────────────────────────────────────────────────────
+
+/// The path test is a safety net: a build without spans may have deleted rows
+/// and let their rowids be handed out again.
+const DELETE_SPAN_ROWS: &str =
+    "DELETE FROM session_fts WHERE rowid BETWEEN ?1 AND ?2 AND jsonl_path = ?3";
+
+/// Record that `jsonl_path` owns the rows `first..=last`, extending its
+/// previous span when the two touch.
+fn add_span(conn: &Connection, first: i64, last: i64, jsonl_path: &str) -> Result<(), String> {
+    let extended = conn
+        .execute(
+            "UPDATE index_spans SET last_rowid = ?1 WHERE last_rowid = ?2 AND jsonl_path = ?3",
+            params![last, first - 1, jsonl_path],
+        )
+        .map_err(|e| format!("span extend: {e}"))?;
+    if extended == 0 {
+        conn.execute(
+            "INSERT OR REPLACE INTO index_spans(last_rowid, first_rowid, jsonl_path)
+             VALUES (?1, ?2, ?3)",
+            params![last, first, jsonl_path],
+        )
+        .map_err(|e| format!("span insert: {e}"))?;
+    }
+    Ok(())
+}
+
+/// List rows below `before` that no span covers: everything in a database from
+/// before `index_spans` existed, and whatever a still-running older build has
+/// appended since. Rowids only grow, so those all sit above the last span and
+/// finding none costs two key lookups.
+fn cover_unlisted_rows(conn: &Connection, before: i64) -> Result<(), String> {
+    let covered: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(last_rowid), 0) FROM index_spans",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("spans max: {e}"))?;
+    let mut runs: Vec<(i64, i64, String)> = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT rowid, jsonl_path FROM session_fts
+                 WHERE rowid > ?1 AND rowid < ?2 ORDER BY rowid",
+            )
+            .map_err(|e| format!("unlisted prepare: {e}"))?;
+        let mut rows = stmt
+            .query(params![covered, before])
+            .map_err(|e| format!("unlisted query: {e}"))?;
+        while let Some(row) = rows.next().map_err(|e| format!("unlisted row: {e}"))? {
+            let rowid: i64 = row.get(0).map_err(|e| format!("unlisted rowid: {e}"))?;
+            let path: String = row.get(1).map_err(|e| format!("unlisted path: {e}"))?;
+            match runs.last_mut() {
+                Some((_, last, p)) if *p == path => *last = rowid,
+                _ => runs.push((rowid, rowid, path)),
+            }
+        }
+    }
+    for (first, last, path) in runs {
+        add_span(conn, first, last, &path)?;
+    }
+    Ok(())
+}
+
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
 /// Extract all searchable text from a single JSONL line.
@@ -645,6 +747,104 @@ mod tests {
     /// and the saved `byte_offset` was still set to the full file size. The next
     /// pass therefore resumed *past* the fragment, so the second half of that
     /// record was never re-read and the line stayed permanently unindexed.
+    fn count(idx: &SearchIndex, sql: &str) -> i64 {
+        idx.conn.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    fn append_turn(path: &std::path::Path, text: &str) {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+        writeln!(f, r#"{{"type":"user","message":{{"content":"{text}"}}}}"#).unwrap();
+    }
+
+    #[test]
+    fn removing_a_session_takes_only_its_rows_even_when_interleaved() {
+        let dir = tempfile::tempdir().unwrap();
+        let idx = SearchIndex::open_at(&dir.path().join("i.db")).unwrap();
+        let (a, b) = (dir.path().join("a.jsonl"), dir.path().join("b.jsonl"));
+        for round in 0..3 {
+            append_turn(&a, &format!("apple {round}"));
+            append_turn(&a, &format!("apricot {round}"));
+            idx.index_session(a.to_str().unwrap(), "a").unwrap();
+            append_turn(&b, &format!("banana {round}"));
+            idx.index_session(b.to_str().unwrap(), "b").unwrap();
+        }
+        assert_eq!(count(&idx, "SELECT count(*) FROM session_fts"), 9);
+
+        let live = HashSet::from([b.to_str().unwrap().to_string()]);
+        idx.cleanup_stale(&live).unwrap();
+
+        assert!(idx.search("apple", 5).unwrap().is_empty());
+        assert_eq!(count(&idx, "SELECT count(*) FROM session_fts"), 3);
+        assert_eq!(count(&idx, "SELECT count(*) FROM index_meta"), 1);
+        assert_eq!(count(&idx, "SELECT count(*) FROM index_spans"), 3);
+        // A returning transcript is indexed again from the top.
+        idx.index_session(a.to_str().unwrap(), "a").unwrap();
+        assert_eq!(count(&idx, "SELECT count(*) FROM session_fts"), 9);
+    }
+
+    #[test]
+    fn consecutive_appends_to_one_transcript_share_a_span() {
+        let dir = tempfile::tempdir().unwrap();
+        let idx = SearchIndex::open_at(&dir.path().join("i.db")).unwrap();
+        let a = dir.path().join("a.jsonl");
+        for round in 0..5 {
+            append_turn(&a, &format!("apple {round}"));
+            idx.index_session(a.to_str().unwrap(), "a").unwrap();
+        }
+        assert_eq!(count(&idx, "SELECT count(*) FROM index_spans"), 1);
+    }
+
+    /// A database from before `index_spans`, and rows an older build appends
+    /// while this one runs, must still be removable.
+    #[test]
+    fn rows_written_without_a_span_are_still_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let idx = SearchIndex::open_at(&dir.path().join("i.db")).unwrap();
+        let paths: Vec<_> = ["a", "b", "c"]
+            .iter()
+            .map(|n| dir.path().join(format!("{n}.jsonl")))
+            .collect();
+        for p in &paths[..2] {
+            append_turn(p, "legacy");
+            idx.index_session(p.to_str().unwrap(), "s").unwrap();
+        }
+        idx.conn.execute_batch("DELETE FROM index_spans;").unwrap();
+        // A new write above the unlisted rows must not hide them.
+        append_turn(&paths[2], "fresh");
+        idx.index_session(paths[2].to_str().unwrap(), "s").unwrap();
+        // An older build adds one more, again without a span.
+        idx.conn
+            .execute(
+                "INSERT INTO session_fts(session_id, jsonl_path, content, raw, line_no)
+                 VALUES ('s', ?1, 'legacy', 'legacy', 2)",
+                params![paths[0].to_str().unwrap()],
+            )
+            .unwrap();
+
+        idx.remove_session(paths[0].to_str().unwrap()).unwrap();
+        assert_eq!(count(&idx, "SELECT count(*) FROM session_fts"), 2);
+        idx.remove_session(paths[1].to_str().unwrap()).unwrap();
+        assert_eq!(count(&idx, "SELECT count(*) FROM session_fts"), 1);
+        assert_eq!(idx.search("fresh", 5).unwrap().len(), 1);
+    }
+
+    /// A span left behind by a build that does not know spans may point at
+    /// rowids since handed to another transcript.
+    #[test]
+    fn an_outdated_span_does_not_take_another_transcripts_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let idx = SearchIndex::open_at(&dir.path().join("i.db")).unwrap();
+        let b = dir.path().join("b.jsonl");
+        append_turn(&b, "banana");
+        idx.index_session(b.to_str().unwrap(), "b").unwrap();
+        idx.conn
+            .execute_batch("INSERT INTO index_spans VALUES (50, 1, '/gone.jsonl');")
+            .unwrap();
+        idx.remove_session("/gone.jsonl").unwrap();
+        assert_eq!(idx.search("banana", 5).unwrap().len(), 1);
+    }
+
     #[test]
     fn a_half_written_line_is_indexed_once_it_is_complete() {
         use std::io::Write;

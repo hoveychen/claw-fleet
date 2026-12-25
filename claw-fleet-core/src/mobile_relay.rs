@@ -8455,15 +8455,15 @@ mod tests {
     }
 
     /// The two dsh reads the phone cannot do for itself must be *dispatchable*.
-    /// Whether they succeed depends on a `dsh web` this machine may not be able
-    /// to start, so the assertion is only that the method is routed at all —
+    /// Whether they succeed depends on a `dsh web`, which this test must not
+    /// start: a real one signs in to the user's own `~/.dsh`. So the assertion is only that the method is routed at all —
     /// "unknown method" is the regression this pins (the phone's dsh sessions
     /// silently fell back to Claude's model list and a jsonl token panel before
     /// these existed). The catalogue/breakdown parsing is tested in `dsh_source`.
     #[test]
     fn dsh_reads_are_dispatched_even_when_dsh_is_unreachable() {
-        // These three methods reach `DshSource::with_client`, which may start a
-        // real `dsh web` and *register* it — so this test writes to the dsh
+        // These three methods reach `DshSource::with_client`, which starts and
+        // *registers* a `dsh web` when it finds a binary — so this test writes to the dsh
         // registry under whatever FLEET_HOME is current. Without a home of its
         // own under the shared lock, that is a neighbouring test's temp
         // registry. Traced at `--test-threads=16` on 2026-09-13: this test
@@ -8477,6 +8477,11 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         let prev = std::env::var_os("FLEET_HOME");
         std::env::set_var("FLEET_HOME", &home);
+        let prev_bin = std::env::var_os("FLEET_DSH_BIN");
+        // It has to exist: a missing override falls back to the installed dsh.
+        let inert = home.join("dsh");
+        std::fs::write(&inert, "").unwrap();
+        std::env::set_var("FLEET_DSH_BIN", &inert);
 
         for (method, params) in [
             ("dsh_models", json!({})),
@@ -8491,6 +8496,10 @@ mod tests {
             }
         }
 
+        match prev_bin {
+            Some(v) => std::env::set_var("FLEET_DSH_BIN", v),
+            None => std::env::remove_var("FLEET_DSH_BIN"),
+        }
         match prev {
             Some(v) => std::env::set_var("FLEET_HOME", v),
             None => std::env::remove_var("FLEET_HOME"),

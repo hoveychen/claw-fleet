@@ -25,6 +25,7 @@ pub mod chat_workspace;
 pub mod claude_analyze;
 pub mod claude_binary;
 pub mod claude_cli;
+mod claude_fold;
 pub mod claude_host;
 pub(crate) mod claude_md_block;
 pub mod claude_md_lock;
@@ -54,6 +55,7 @@ pub mod dsh_attachments;
 pub mod dsh_balance;
 pub mod dsh_chat_preset;
 pub mod dsh_client;
+pub(crate) mod dsh_cookie;
 pub mod dsh_cost;
 pub mod dsh_decisions;
 pub mod dsh_events;
@@ -332,6 +334,7 @@ pub fn log_debug(msg: &str) {
         }
         None => msg,
     };
+    let msg = redact_url_tokens(msg);
     if let Some(log_path) = debug_log_path() {
         let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
         let line = format!("[{timestamp}] {msg}\n");
@@ -341,6 +344,35 @@ pub fn log_debug(msg: &str) {
             .open(&log_path)
             .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
     }
+}
+
+/// Mask the value of every `token` query parameter in `msg`.
+///
+/// Such a URL signs its reader in (dsh's launch URL, `fleet serve`'s), and the
+/// places that can put one in an error string are many — an HTTP library's
+/// `Display`, a child's stdout — so the log masks them all at its one exit.
+fn redact_url_tokens(msg: &str) -> std::borrow::Cow<'_, str> {
+    const KEY: &str = "token=";
+    let is_param = |at: usize| matches!(msg[..at].chars().next_back(), Some('?' | '&'));
+    let mut out = String::new();
+    let mut copied = 0;
+    for (at, _) in msg.match_indices(KEY) {
+        if at < copied || !is_param(at) {
+            continue;
+        }
+        let value = at + KEY.len();
+        let len = msg[value..]
+            .find(|c: char| c.is_whitespace() || "&#)\"'<>".contains(c))
+            .unwrap_or(msg.len() - value);
+        out.push_str(&msg[copied..value]);
+        out.push_str("***");
+        copied = value + len;
+    }
+    if copied == 0 {
+        return msg.into();
+    }
+    out.push_str(&msg[copied..]);
+    out.into()
 }
 
 /// Where [`log_debug`] writes. Production: `~/.fleet/claw-fleet-debug.log`.
@@ -358,6 +390,18 @@ fn debug_log_path() -> Option<std::path::PathBuf> {
 
 #[cfg(test)]
 mod log_debug_tests {
+    #[test]
+    fn url_tokens_are_masked() {
+        let mask = |s| super::redact_url_tokens(s).into_owned();
+        assert_eq!(
+            mask("error for url (http://127.0.0.1:3080/?token=K2--JS_bx): refused"),
+            "error for url (http://127.0.0.1:3080/?token=***): refused"
+        );
+        assert_eq!(mask("GET /events?a=1&token=abc&b=2"), "GET /events?a=1&token=***&b=2");
+        // Not a URL parameter: the codex launch id is what a diagnosis greps for.
+        assert_eq!(mask("codex exec (token=abc)"), "codex exec (token=abc)");
+    }
+
     /// `cargo test` must never append fixture noise to the real
     /// `~/.fleet/claw-fleet-debug.log`. Probe is time-unique so reruns don't
     /// trip over lines an older (pre-fix) run leaked into the real file.

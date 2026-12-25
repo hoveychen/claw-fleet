@@ -36,9 +36,11 @@
 //!    that stdout line is the token's only exit from the process. `GET
 //!    /?token=…` answers 303 with a `Set-Cookie` bound to the request's
 //!    authority, and `/api` accepts that cookie — and *only* that cookie. It
-//!    does not read `?token=` itself, so [`DshClient::new`] performs the
-//!    exchange once at construction and replays the cookie on every request.
+//!    does not read `?token=` itself, so [`DshClient::new`] takes the machine's
+//!    shared cookie from [`crate::dsh_cookie`], exchanging the token only when
+//!    there is none, and replays it on every request.
 
+use std::sync::Mutex;
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -183,15 +185,18 @@ fn cookie_pair(set_cookie: &str) -> Option<String> {
 /// Blocking client for one `dsh web` instance on loopback.
 pub struct DshClient {
     base: String,
+    port: u16,
+    launch_token: String,
     http: reqwest::blocking::Client,
     /// The `name=value` minted by the launch-token exchange, replayed on every
-    /// request. Without it `/api` answers 401.
-    cookie: String,
+    /// request. Without it `/api` answers 401. Replaced by [`Self::renew_cookie`].
+    cookie: Mutex<String>,
 }
 
 impl DshClient {
     /// Build a client for `127.0.0.1:<port>`, trading `launch_token` for the
-    /// session cookie `/api` requires.
+    /// session cookie `/api` requires unless a Fleet process on this machine
+    /// already did. `Ok` is therefore no proof that the server is up; a call is.
     ///
     /// The host is fixed: dsh's `/api` fence only admits loopback authorities
     /// (or an explicitly declared `--trusted-host`), and Fleet always runs the
@@ -211,26 +216,52 @@ impl DshClient {
         })
         .map_err(DshRpcError::Transport)??;
 
-        let cookie = Self::exchange_token(&http, port, launch_token)?;
+        let cookie = crate::dsh_cookie::obtain(port, launch_token, None, |previous| {
+            Self::exchange_token(&http, port, launch_token, previous)
+        })?;
         Ok(Self {
             base: api_base(port),
+            port,
+            launch_token: launch_token.to_string(),
             http,
-            cookie,
+            cookie: Mutex::new(cookie),
         })
     }
 
-    /// Trade the launch token for an authority-bound session cookie.
+    /// Replace the cookie after the server answered 401 to `rejected`.
+    pub(crate) fn renew_cookie(&self, rejected: &str) -> Result<String, DshRpcError> {
+        let fresh =
+            crate::dsh_cookie::obtain(self.port, &self.launch_token, Some(rejected), |previous| {
+                Self::exchange_token(&self.http, self.port, &self.launch_token, previous)
+            })?;
+        *self
+            .cookie
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = fresh.clone();
+        Ok(fresh)
+    }
+
+    /// Trade the launch token for an authority-bound session cookie. Sending
+    /// `previous` along makes dsh renew that device record instead of adding one.
     fn exchange_token(
         http: &reqwest::blocking::Client,
         port: u16,
         launch_token: &str,
+        previous: Option<&str>,
     ) -> Result<String, DshRpcError> {
         let url = format!("http://127.0.0.1:{port}/?token={launch_token}");
         let header = off_runtime(|| {
-            let resp = http
-                .get(&url)
-                .send()
-                .map_err(|e| DshRpcError::Transport(format!("token exchange: {e}")))?;
+            let mut request = http.get(&url);
+            if let Some(cookie) = previous {
+                request = request.header(reqwest::header::COOKIE, cookie);
+            }
+            // reqwest prints the URL in its errors, and this one is a secret.
+            let resp = request.send().map_err(|e| {
+                DshRpcError::Transport(format!(
+                    "token exchange on port {port}: {}",
+                    e.without_url()
+                ))
+            })?;
             let status = resp.status();
             let set_cookie = resp
                 .headers()
@@ -263,11 +294,12 @@ impl DshClient {
     ///
     /// Exposed for the one carrier that cannot go through [`Self::call`]: the
     /// `/api/remote.mux` WebSocket sits behind the same authentication gate but
-    /// is opened by [`crate::dsh_events`] with its own handshake, and the
-    /// exchange that mints this cookie is one-per-token — running it a second
-    /// time for the socket would be a second round trip for the same answer.
-    pub fn cookie(&self) -> &str {
-        &self.cookie
+    /// is opened by [`crate::dsh_events`] with its own handshake.
+    pub fn cookie(&self) -> String {
+        self.cookie
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Invoke one unary method and return its `result.value`.
@@ -275,23 +307,14 @@ impl DshClient {
         let rpc_id = uuid::Uuid::new_v4().to_string();
         let body = build_request(&rpc_id, method, &payload);
 
-        let (status, text) = off_runtime(|| {
-            let resp = self
-                .http
-                .post(format!("{}/{}", self.base, method))
-                .header("content-type", "application/json")
-                .header(reqwest::header::COOKIE, &self.cookie)
-                .body(body)
-                .send()
-                .map_err(|e| DshRpcError::Transport(format!("{method}: {e}")))?;
-
-            let status = resp.status();
-            let text = resp
-                .text()
-                .map_err(|e| DshRpcError::Transport(format!("{method} body: {e}")))?;
-            Ok((status, text))
-        })
-        .map_err(DshRpcError::Transport)??;
+        let cookie = self.cookie();
+        let (mut status, mut text) = self.post(method, &body, &cookie)?;
+        // Rejected at the gate, before dispatch: the call has not run, so
+        // repeating it is safe whatever the method does.
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            let fresh = self.renew_cookie(&cookie)?;
+            (status, text) = self.post(method, &body, &fresh)?;
+        }
 
         if !status.is_success() {
             return Err(DshRpcError::Transport(format!(
@@ -309,6 +332,32 @@ impl DshClient {
         }
 
         parse_response(&rpc_id, &text)
+    }
+
+    /// One `/api` round trip: the HTTP status and body, uninterpreted.
+    fn post(
+        &self,
+        method: &str,
+        body: &str,
+        cookie: &str,
+    ) -> Result<(reqwest::StatusCode, String), DshRpcError> {
+        off_runtime(|| {
+            let resp = self
+                .http
+                .post(format!("{}/{}", self.base, method))
+                .header("content-type", "application/json")
+                .header(reqwest::header::COOKIE, cookie)
+                .body(body.to_string())
+                .send()
+                .map_err(|e| DshRpcError::Transport(format!("{method}: {e}")))?;
+
+            let status = resp.status();
+            let text = resp
+                .text()
+                .map_err(|e| DshRpcError::Transport(format!("{method} body: {e}")))?;
+            Ok((status, text))
+        })
+        .map_err(DshRpcError::Transport)?
     }
 
     /// Decide one pending waterfall.
@@ -384,6 +433,182 @@ impl DshClient {
 mod tests {
     use super::*;
 
+    /// The part of dsh's gate that decides whether a login adds a device record,
+    /// as measured on 0.3.0-rc.4: an exchange presenting a valid cookie renews
+    /// it, any other one adds a record, and valid cookies outlive a restart.
+    #[derive(Default)]
+    struct Gate {
+        token: String,
+        valid: Vec<String>,
+        records: usize,
+        exchanges: usize,
+        calls: usize,
+    }
+
+    struct FakeDsh {
+        port: u16,
+        server: std::sync::Arc<tiny_http::Server>,
+        gate: std::sync::Arc<Mutex<Gate>>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl FakeDsh {
+        fn start(token: &str) -> Self {
+            let server = std::sync::Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+            let port = server.server_addr().to_ip().unwrap().port();
+            let gate = std::sync::Arc::new(Mutex::new(Gate {
+                token: token.into(),
+                ..Gate::default()
+            }));
+            let (srv, state) = (server.clone(), gate.clone());
+            let thread = std::thread::spawn(move || {
+                for mut request in srv.incoming_requests() {
+                    let cookie = request
+                        .headers()
+                        .iter()
+                        .find(|h| h.field.equiv("cookie"))
+                        .map(|h| h.value.to_string());
+                    let mut gate = state.lock().unwrap();
+                    let known = cookie.is_some_and(|c| gate.valid.contains(&c));
+                    let respond = |status: u16, body: String| {
+                        tiny_http::Response::from_string(body).with_status_code(status)
+                    };
+                    let response = if let Some(token) = request.url().strip_prefix("/?token=") {
+                        if token != gate.token {
+                            respond(401, String::new())
+                        } else {
+                            gate.exchanges += 1;
+                            if !known {
+                                gate.records += 1;
+                            }
+                            let cookie = format!("dsh-auth=v{}", gate.exchanges);
+                            gate.valid.push(cookie.clone());
+                            respond(303, String::new()).with_header(
+                                format!("Set-Cookie: {cookie}; Path=/; HttpOnly")
+                                    .parse::<tiny_http::Header>()
+                                    .unwrap(),
+                            )
+                        }
+                    } else if known {
+                        gate.calls += 1;
+                        let sent: Value = serde_json::from_reader(request.as_reader()).unwrap();
+                        respond(
+                            200,
+                            json!({"type": "server-response", "rpcId": sent["rpcId"],
+                                   "result": {"ok": true, "value": {}}})
+                            .to_string(),
+                        )
+                    } else {
+                        respond(401, String::new())
+                    };
+                    drop(gate);
+                    let _ = request.respond(response);
+                }
+            });
+            Self {
+                port,
+                server,
+                gate,
+                thread: Some(thread),
+            }
+        }
+
+        /// (device records, exchanges, calls that got past the gate)
+        fn counts(&self) -> (usize, usize, usize) {
+            let gate = self.gate.lock().unwrap();
+            (gate.records, gate.exchanges, gate.calls)
+        }
+    }
+
+    impl Drop for FakeDsh {
+        fn drop(&mut self) {
+            self.server.unblock();
+            let _ = self.thread.take().unwrap().join();
+        }
+    }
+
+    fn one_call(port: u16, token: &str) -> Result<(), DshRpcError> {
+        DshClient::new(port, token)?
+            .call("settings/describe", json!({}))
+            .map(|_| ())
+    }
+
+    /// Nothing is cached in memory, so clients built in one process share state
+    /// exactly the way clients of separate processes do: through the store.
+    #[test]
+    fn many_clients_log_in_once() {
+        let home = tempfile::tempdir().unwrap();
+        let _guard = crate::paths::fleet_home_guard(home.path());
+        let dsh = FakeDsh::start("secret-token");
+        for _ in 0..20 {
+            one_call(dsh.port, "secret-token").unwrap();
+        }
+        assert_eq!(dsh.counts(), (1, 1, 20));
+
+        let store = crate::session::get_fleet_dir().unwrap().join("dsh-cookies.json");
+        let text = std::fs::read_to_string(&store).unwrap();
+        assert!(!text.contains("secret-token"), "only a hash of the token is kept");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&store).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn concurrent_first_clients_log_in_once() {
+        let home = tempfile::tempdir().unwrap();
+        let _guard = crate::paths::fleet_home_guard(home.path());
+        let dsh = FakeDsh::start("t");
+        let port = dsh.port;
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(move || one_call(port, "t").unwrap());
+            }
+        });
+        assert_eq!(dsh.counts(), (1, 1, 8));
+    }
+
+    #[test]
+    fn a_restarted_server_renews_the_record_instead_of_adding_one() {
+        let home = tempfile::tempdir().unwrap();
+        let _guard = crate::paths::fleet_home_guard(home.path());
+        let dsh = FakeDsh::start("first");
+        one_call(dsh.port, "first").unwrap();
+        dsh.gate.lock().unwrap().token = "second".into();
+        one_call(dsh.port, "second").unwrap();
+        one_call(dsh.port, "second").unwrap();
+        assert_eq!(dsh.counts(), (1, 2, 3));
+    }
+
+    #[test]
+    fn a_rejected_cookie_is_replaced_once_and_for_every_client() {
+        let home = tempfile::tempdir().unwrap();
+        let _guard = crate::paths::fleet_home_guard(home.path());
+        let dsh = FakeDsh::start("t");
+        let early = DshClient::new(dsh.port, "t").unwrap();
+        let late = DshClient::new(dsh.port, "t").unwrap();
+        // What clearing dsh's credentials file does.
+        dsh.gate.lock().unwrap().valid.clear();
+        early.call("settings/describe", json!({})).unwrap();
+        late.call("settings/describe", json!({})).unwrap();
+        one_call(dsh.port, "t").unwrap();
+        assert_eq!(dsh.counts(), (2, 2, 3));
+    }
+
+    #[test]
+    fn a_failed_exchange_never_names_the_token() {
+        let home = tempfile::tempdir().unwrap();
+        let _guard = crate::paths::fleet_home_guard(home.path());
+        let refused = one_call(1, "secret-token").unwrap_err().to_string();
+        assert!(!refused.contains("secret-token"), "{refused}");
+        let dsh = FakeDsh::start("other");
+        let denied = one_call(dsh.port, "secret-token").unwrap_err().to_string();
+        assert!(denied.contains("401"), "{denied}");
+        assert!(!denied.contains("secret-token"), "{denied}");
+    }
+
     /// tauri `(async)` commands run their sync bodies on tokio runtime workers,
     /// and that is where every UI-triggered dsh RPC executes. reqwest's blocking
     /// carrier refuses that context (`wait::enter` → "Cannot drop a runtime…"),
@@ -395,6 +620,8 @@ mod tests {
     /// the very first blocking request Fleet makes.
     #[test]
     fn client_survives_tokio_worker_context() {
+        let home = tempfile::tempdir().unwrap();
+        let _guard = crate::paths::fleet_home_guard(home.path());
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()

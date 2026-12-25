@@ -435,15 +435,9 @@ fn edit_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> Option<R> {
         let out = f(&mut registry);
         match serde_json::to_vec_pretty(&registry) {
             Ok(bytes) => {
-                if let Err(e) = crate::atomic_json::write_atomic(&path, &bytes) {
+                // The records carry launch tokens.
+                if let Err(e) = crate::atomic_json::write_atomic_private(&path, &bytes) {
                     crate::log_debug(&format!("dsh registry: write: {e}"));
-                } else {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt as _;
-                        let _ =
-                            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-                    }
                 }
             }
             Err(e) => crate::log_debug(&format!("dsh registry: serialize: {e}")),
@@ -579,6 +573,26 @@ fn roster_has_running_turn(listed: &serde_json::Value) -> bool {
     })
 }
 
+/// Pids of the live servers the registry at `path` names. `None` when it exists
+/// but cannot be read, so its servers are unknown. Never writes: `path` may
+/// belong to another Fleet home.
+fn registered_servers(path: &Path) -> Option<HashSet<u32>> {
+    let raw = match std::fs::read(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(HashSet::new()),
+        Err(_) => return None,
+    };
+    let registry: Registry = serde_json::from_slice(&raw).ok()?;
+    Some(
+        registry
+            .servers
+            .iter()
+            .filter(|record| is_live(&record.server))
+            .map(|record| record.server.pid)
+            .collect(),
+    )
+}
+
 /// Kill leaked `dsh web` servers the registry never heard of.
 ///
 /// The registry is blind to a whole class of leaks: a server spawned under a
@@ -597,6 +611,12 @@ fn roster_has_running_turn(listed: &serde_json::Value) -> bool {
 /// is machine-global and non-deterministic there (it would also cross-kill
 /// other tests' fixtures). Production calls both, side by side, at the one
 /// place a server is first started (`DshSource::with_client`).
+///
+/// "Registered" means in this process's registry *or* in the user's own one.
+/// A process under a throwaway `FLEET_HOME` cannot see the latter through
+/// [`registry_path`], and the user's real server is detached (ppid 1), so to
+/// such a process it looked exactly like a leak: on 2026-12-25 a unit test run
+/// killed it.
 pub fn sweep_unregistered_orphans() -> usize {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
@@ -609,15 +629,18 @@ pub fn sweep_unregistered_orphans() -> usize {
         ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
     );
 
-    let registered: HashSet<u32> = edit_registry(|registry| {
-        registry
-            .servers
-            .iter()
-            .filter(|record| is_live(&record.server))
-            .map(|record| record.server.pid)
-            .collect()
-    })
-    .unwrap_or_default();
+    let user_registry =
+        crate::session::user_home_dir().map(|h| h.join(".fleet").join(REGISTRY_FILE));
+    let mut registered = HashSet::new();
+    for path in registry_path().into_iter().chain(user_registry) {
+        match registered_servers(&path) {
+            Some(pids) => registered.extend(pids),
+            None => {
+                crate::log_debug("dsh sweep: a registry is unreadable, sweeping nothing");
+                return 0;
+            }
+        }
+    }
 
     let mut killed = 0;
     for (pid, process) in sys.processes() {
@@ -1583,6 +1606,33 @@ mod tests {
             assert_eq!(read_registry().servers.len(), 1);
             a.stop();
         });
+    }
+
+    /// What keeps a sweep under a temp home off the user's own server.
+    #[test]
+    fn registered_servers_reads_a_registry_of_another_home() {
+        let other = tempfile::tempdir().unwrap();
+        let path = other.path().join(REGISTRY_FILE);
+        assert_eq!(registered_servers(&path), Some(HashSet::new()));
+        let record = |server| ServerRecord {
+            server,
+            owner: dead(),
+            port: 1,
+            launch_token: None,
+            binary: None,
+            workspace: None,
+        };
+        let registry = Registry {
+            servers: vec![record(HolderEntry::capture(std::process::id())), record(dead())],
+            preferred_port: None,
+        };
+        std::fs::write(&path, serde_json::to_vec(&registry).unwrap()).unwrap();
+        assert_eq!(
+            registered_servers(&path),
+            Some(HashSet::from([std::process::id()]))
+        );
+        std::fs::write(&path, "torn").unwrap();
+        assert_eq!(registered_servers(&path), None);
     }
 
     #[test]

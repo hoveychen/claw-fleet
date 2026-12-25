@@ -318,8 +318,11 @@ pub struct TodayUsageBreakdown {
 }
 
 /// Mutable accumulator for one receipt line while folding turns.
-#[derive(Default, Debug, Clone)]
-struct LineAcc {
+///
+/// Serialized for [`crate::claude_fold`]'s saved folds; changing a field means
+/// bumping the version there.
+#[derive(Default, Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct LineAcc {
     input: u64,
     cache_creation: u64,
     /// The 1-hour-TTL subset of `cache_creation`, billed at 2× input instead of
@@ -328,6 +331,9 @@ struct LineAcc {
     cache_creation_1h: u64,
     cache_read: u64,
     output: u64,
+    /// As bits: serde_json's default float parsing can be off by one in the last
+    /// place, and a resumed fold must end where an uninterrupted one does.
+    #[serde(with = "f64_bits")]
     cost: f64,
     /// Calls whose price could not be established. Counted separately from
     /// `cost` because folding them in as `0.0` makes "we could not price this"
@@ -336,10 +342,22 @@ struct LineAcc {
     unpriced: u32,
 }
 
+mod f64_bits {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(v: &f64, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_u64(v.to_bits())
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+        u64::deserialize(d).map(f64::from_bits)
+    }
+}
+
 impl LineAcc {
     /// Fold one turn's tokens + cost into this accumulator. `cache_creation_1h`
     /// is the 1-hour-TTL *subset* of `cache_creation`, never additive on top.
-    fn add(
+    pub(crate) fn add(
         &mut self,
         input: u64,
         cache_creation: u64,
@@ -633,7 +651,7 @@ pub struct WorkspaceUsageLine {
 }
 
 /// Epoch-ms → `YYYY-MM-DD` in the user's local timezone.
-fn local_date_str(ms: i64) -> String {
+pub(crate) fn local_date_str(ms: i64) -> String {
     chrono::DateTime::from_timestamp_millis(ms)
         .unwrap_or_else(chrono::Utc::now)
         .with_timezone(&chrono::Local)
@@ -644,7 +662,7 @@ fn local_date_str(ms: i64) -> String {
 /// Parse an ISO-8601 / RFC-3339 timestamp (e.g. `2026-07-17T10:00:00.123Z` or
 /// with a `+HH:MM` offset) to epoch milliseconds. `None` if unparseable — such
 /// a turn can't be placed on the trend, so callers skip it.
-fn parse_iso_ms(s: &str) -> Option<i64> {
+pub(crate) fn parse_iso_ms(s: &str) -> Option<i64> {
     chrono::DateTime::parse_from_rfc3339(s)
         .ok()
         .map(|dt| dt.timestamp_millis())
@@ -799,193 +817,25 @@ fn fold_session_turns_range(
 
 /// One session's usage as `(date_bucket, model) -> acc`. The agent source is
 /// uniform per session, so it is applied at query time and kept out of the key.
-type SessionCells = std::collections::HashMap<(String, String), LineAcc>;
+pub(crate) type SessionCells = std::collections::HashMap<(String, String), LineAcc>;
 
 /// Project one Claude session's JSONL into `(date, model)` cells in a single
 /// pass. Turn selection, msg-id dedup, `last_model` tracking and per-turn cost
 /// are identical to [`fold_session_turns_range`]; the only addition is bucketing
 /// each folded turn by its local date (`""` when the turn carries no timestamp).
-/// Production folds incrementally through [`ClaudeFold`]; this whole-file form
+/// Production folds incrementally through [`crate::claude_fold`]; this whole-file form
 /// is the reference the tests compare it against.
 #[cfg(test)]
 fn fold_claude_session_cells(jsonl: &str) -> SessionCells {
-    let mut fold = ClaudeFold::default();
+    let mut fold = crate::claude_fold::ClaudeFold::default();
     fold.feed(jsonl);
     fold.cells
 }
 
-/// A Claude transcript folded up to some point: the cells so far plus what the
-/// fold needs to carry on — the message ids already counted (a streamed turn is
-/// written several times under one id) and the model in flight.
-#[derive(Default)]
-struct ClaudeFold {
-    cells: SessionCells,
-    seen: std::collections::HashSet<String>,
-    last_model: Option<String>,
-}
-
-impl ClaudeFold {
-    fn feed(&mut self, text: &str) {
-        use crate::model_cost::{turn_cost_usd, TurnUsage};
-        let ClaudeFold {
-            cells,
-            seen,
-            last_model,
-        } = self;
-    for line in text.lines() {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-                continue;
-            };
-            if v.get("type").and_then(|t| t.as_str()) != Some("assistant") {
-                continue;
-            }
-            let Some(msg) = v.get("message").and_then(|m| m.as_object()) else {
-                continue;
-            };
-            if msg.get("stop_reason").map_or(true, |s| s.is_null()) {
-                continue;
-            }
-            let msg_id = msg.get("id").and_then(|i| i.as_str()).unwrap_or_default();
-            if !msg_id.is_empty() && !seen.insert(msg_id.to_string()) {
-                continue;
-            }
-    
-            // Advance model tracking even for undated turns (matches the range folder).
-            // Placeholder ids (`<synthetic>` control turns, `unknown`) never open a
-            // line of their own; their usage folds under the real model in flight.
-            let turn_model = msg
-                .get("model")
-                .and_then(|m| m.as_str())
-                .filter(|m| crate::session::is_real_model_id(m));
-            if let Some(m) = turn_model {
-                *last_model = Some(m.to_string());
-            }
-    
-            // Empty date bucket = no timestamp: today includes it, range excludes it.
-            let date = v
-                .get("timestamp")
-                .and_then(|t| t.as_str())
-                .and_then(parse_iso_ms)
-                .map(local_date_str)
-                .unwrap_or_default();
-    
-            let usage = msg.get("usage");
-            let input = usage
-                .and_then(|u| u.get("input_tokens"))
-                .and_then(|t| t.as_u64())
-                .unwrap_or(0);
-            let output = usage
-                .and_then(|u| u.get("output_tokens"))
-                .and_then(|t| t.as_u64())
-                .unwrap_or(0);
-            let cache_creation = usage
-                .and_then(|u| u.get("cache_creation_input_tokens"))
-                .and_then(|t| t.as_u64())
-                .unwrap_or(0);
-            let cache_read = usage
-                .and_then(|u| u.get("cache_read_input_tokens"))
-                .and_then(|t| t.as_u64())
-                .unwrap_or(0);
-            let web_search = usage
-                .and_then(|u| u.get("server_tool_use"))
-                .and_then(|s| s.get("web_search_requests"))
-                .and_then(|t| t.as_u64())
-                .unwrap_or(0);
-    
-            let cache_creation_1h = crate::model_cost::parse_cache_creation_1h(usage);
-    
-            let model = turn_model
-                .map(|s| s.to_string())
-                .or_else(|| last_model.clone())
-                .unwrap_or_default();
-            let cost = turn_cost_usd(
-                &model,
-                &TurnUsage {
-                    input_tokens: input,
-                    output_tokens: output,
-                    cache_creation_tokens: cache_creation,
-                    cache_creation_1h_tokens: cache_creation_1h,
-                    cache_read_tokens: cache_read,
-                    web_search_requests: web_search,
-                },
-            );
-    
-            cells.entry((date, model)).or_default().add(
-                input,
-                cache_creation,
-                cache_creation_1h,
-                cache_read,
-                output,
-                cost,
-            );
-        }
-    }
-}
-
-/// Fold states kept between calls, so a transcript that grew is folded from
-/// where the last fold stopped instead of from byte zero (a busy session's
-/// transcript is several MB, and it was re-read whole every round it moved).
-/// Bounded: only the most recently folded transcripts keep their state, since
-/// each carries the id set of every turn it has seen.
-const CLAUDE_FOLD_KEEP: usize = 64;
-
+/// Project one Claude transcript into cells, reading only what was appended
+/// since the last call. See [`crate::claude_fold`].
 fn fold_claude_file(path: &str) -> SessionCells {
-    use std::io::{Read, Seek, SeekFrom};
-    static FOLDS: std::sync::Mutex<Option<std::collections::HashMap<String, (u64, u64, ClaudeFold)>>> =
-        std::sync::Mutex::new(None);
-    static TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return SessionCells::new();
-    };
-    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-    let prev = FOLDS
-        .lock()
-        .unwrap()
-        .get_or_insert_with(Default::default)
-        .remove(path)
-        .filter(|(off, _, _)| *off <= len);
-    let (mut offset, mut fold) = match prev {
-        Some((off, _, fold)) => (off, fold),
-        None => (0, ClaudeFold::default()),
-    };
-    let mut buf = Vec::new();
-    if file.seek(SeekFrom::Start(offset)).is_err() || file.read_to_end(&mut buf).is_err() {
-        return SessionCells::new();
-    }
-    // Complete lines only; a line still being written is folded next time.
-    // A last line with no newline after it counts as complete when it parses
-    // on its own — a half-written JSON line cannot — so a transcript that
-    // simply ends without a trailing newline still has its last turn counted,
-    // as the whole-file fold always did.
-    let mut complete = buf.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-    if complete < buf.len()
-        && serde_json::from_slice::<serde::de::IgnoredAny>(&buf[complete..]).is_ok()
-    {
-        complete = buf.len();
-    }
-    fold.feed(&String::from_utf8_lossy(&buf[..complete]));
-    offset += complete as u64;
-    let cells = fold.cells.clone();
-
-    let tick = TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let mut guard = FOLDS.lock().unwrap();
-    let folds = guard.get_or_insert_with(Default::default);
-    folds.insert(path.to_string(), (offset, tick, fold));
-    if folds.len() > CLAUDE_FOLD_KEEP {
-        if let Some(oldest) = folds
-            .iter()
-            .min_by_key(|(_, (_, t, _))| *t)
-            .map(|(k, _)| k.clone())
-        {
-            folds.remove(&oldest);
-        }
-    }
-    cells
+    crate::claude_fold::with_fold(path, |fold| fold.cells.clone()).unwrap_or_default()
 }
 
 /// Project one Codex session into a single `(creation-day, model)` cell. Codex
@@ -1260,6 +1110,8 @@ struct UsageBreakdownCache {
     /// In memory only: a restart starts every grace period over, which only
     /// delays an eviction.
     missing_since: std::collections::HashMap<String, std::time::Instant>,
+    /// The timezone rules `entries` were bucketed under; `None` until first use.
+    tz: Option<String>,
 }
 
 /// How long a session must stay out of the live list before its projection
@@ -1296,6 +1148,7 @@ impl UsageBreakdownCache {
     /// change. The fold (disk read + JSON parse — or, for dsh, a network round
     /// trip) is the expensive step this cache exists to skip.
     fn cells(&mut self, s: &SessionInfo) -> &SessionCells {
+        self.follow_timezone(crate::claude_fold::tz_key());
         let fp = Self::fingerprint(s);
         let stale = self
             .entries
@@ -1313,6 +1166,19 @@ impl UsageBreakdownCache {
             self.dirty = true;
         }
         &self.entries.get(&s.id).unwrap().cells
+    }
+
+    /// Drop every projection when the machine moved to another timezone: cells
+    /// are keyed by local date, and a session that already ended would keep its
+    /// old day boundaries until the next restart.
+    fn follow_timezone(&mut self, tz: String) {
+        if self.tz.as_ref() == Some(&tz) {
+            return;
+        }
+        if self.tz.replace(tz).is_some() {
+            self.entries.clear();
+            self.dirty = true;
+        }
     }
 
     /// Install pre-computed cells for `s`, bypassing the fold. Test-only: the
@@ -1449,7 +1315,7 @@ struct PersistedCache {
 /// unavailable. Deliberately the *name*, not the offset: an offset flips at every
 /// DST boundary without moving any cell, and flushing this cache costs a full
 /// re-fold of every transcript.
-fn local_tz_id() -> String {
+pub(crate) fn local_tz_id() -> String {
     iana_time_zone::get_timezone().unwrap_or_else(|_| chrono::Local::now().format("%z").to_string())
 }
 
@@ -1527,6 +1393,7 @@ impl UsageBreakdownCache {
             entries,
             dirty: false,
             missing_since: Default::default(),
+            tz: None,
         }
     }
 
@@ -3956,6 +3823,48 @@ mod range_breakdown_tests {
             !new_day.keys().any(|d| d.is_empty()),
             "range trend leaked an undated turn"
         );
+    }
+
+    /// The same comparison over a snapshot of real transcripts, each folded in
+    /// two steps with a restart in between. Not run by default:
+    /// `FLEET_FOLD_CORPUS=<dir> cargo test … real_transcripts -- --ignored`.
+    #[test]
+    #[ignore]
+    fn real_transcripts_reproduce_the_receipt_folder_across_a_restart() {
+        let dir = std::env::var("FLEET_FOLD_CORPUS").expect("FLEET_FOLD_CORPUS");
+        let files: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let compare = || {
+            let (mut models, mut cost) = (0, 0.0);
+            while let Some(path) = files.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                let raw = std::fs::read(path).unwrap();
+                let fold = crate::claude_fold::testing::fold_across_a_restart(&raw, raw.len() * 6 / 10);
+                let (mut want_model, mut want_day) = Default::default();
+                fold_session_turns_range(
+                    &String::from_utf8_lossy(&raw),
+                    "claude-code",
+                    0,
+                    i64::MAX,
+                    &mut want_model,
+                    &mut want_day,
+                );
+                let (mut got_model, mut got_day) = Default::default();
+                sum_cells_window(&fold.cells, "claude-code", "1970", "9999", &mut got_model, &mut got_day);
+                assert_eq!(snap(&want_model), snap(&got_model), "{path:?}");
+                assert_eq!(snap_day(&want_day), snap_day(&got_day), "{path:?}");
+                models += got_model.len();
+                cost += got_model.values().map(|a| a.cost).sum::<f64>();
+            }
+            (models, cost)
+        };
+        let totals: Vec<_> = std::thread::scope(|s| {
+            let workers: Vec<_> = (0..4).map(|_| s.spawn(compare)).collect();
+            workers.into_iter().map(|w| w.join().unwrap()).collect()
+        });
+        let models: usize = totals.iter().map(|t| t.0).sum();
+        let cost: f64 = totals.iter().map(|t| t.1).sum();
+        println!("{} files, {models} file-models, ${cost:.2}", files.len());
+        assert!(models > 0);
     }
 
     /// Cache writes carry a TTL and Anthropic prices the two tiers differently:
