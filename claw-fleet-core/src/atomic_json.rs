@@ -73,6 +73,30 @@ static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 /// the target. A reader therefore only ever sees the complete old file or the
 /// complete new file, never a truncated one.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_atomic_with(path, bytes, false)
+}
+
+/// [`write_atomic`] for secrets: the file is `0600` from the moment it exists,
+/// so there is no window in which the temp file or the target is readable by
+/// other users.
+pub fn write_atomic_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_atomic_with(path, bytes, true)
+}
+
+fn write_new(path: &Path, bytes: &[u8], private: bool) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    std::io::Write::write_all(&mut options.open(path)?, bytes)
+}
+
+fn write_atomic_with(path: &Path, bytes: &[u8], private: bool) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -80,7 +104,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut tmp_name = path.as_os_str().to_owned();
     tmp_name.push(format!(".tmp.{}.{}", std::process::id(), seq));
     let tmp = std::path::PathBuf::from(tmp_name);
-    if let Err(e) = std::fs::write(&tmp, bytes) {
+    if let Err(e) = write_new(&tmp, bytes, private) {
         // A failed write still leaves the created temp file behind.
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
