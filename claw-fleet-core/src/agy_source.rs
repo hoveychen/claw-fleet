@@ -650,8 +650,14 @@ fn wal_path(db: &Path) -> PathBuf {
 
 /// Change fingerprint of a conversation database: its own and its WAL's stat.
 /// agy's writes land in the WAL first, so the main file alone would miss them.
+///
+/// An empty WAL counts as none. Our own read-only open creates one, and it goes
+/// away again when agy next closes the database; counting its mtime made every
+/// conversation look changed each time and re-read all of them (1.5 GB per
+/// round on 2026-12-25).
 fn db_fingerprint(db: &Path) -> [(u64, u64); 2] {
-    [stat_pair(db), stat_pair(&wal_path(db))]
+    let wal = Some(stat_pair(&wal_path(db))).filter(|(len, _)| *len > 0);
+    [stat_pair(db), wal.unwrap_or_default()]
 }
 
 type DbFingerprint = [(u64, u64); 2];
@@ -2946,13 +2952,33 @@ mod tests {
             .contains("Eligibility"));
     }
 
+    /// Reading a WAL-mode database leaves an empty `-wal` behind, and agy
+    /// removes it again; neither changes the conversation.
+    #[test]
+    fn an_empty_wal_does_not_invalidate_the_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("c-wal.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.pragma_update(None, "journal_mode", "wal").unwrap();
+        conn.execute_batch("CREATE TABLE steps(idx INTEGER, status INTEGER, has_subtrajectory INTEGER, step_format INTEGER, step_payload BLOB, metadata BLOB);")
+            .unwrap();
+        drop(conn);
+        assert!(!wal_path(&db).exists());
+
+        let first = conversation_summary(&db, "c-wal");
+        assert!(wal_path(&db).exists(), "the read-only open is what creates it");
+        assert!(std::sync::Arc::ptr_eq(&first, &conversation_summary(&db, "c-wal")));
+        std::fs::remove_file(wal_path(&db)).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first, &conversation_summary(&db, "c-wal")));
+
+        std::fs::write(wal_path(&db), b"frames").unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&first, &conversation_summary(&db, "c-wal")));
+    }
+
     #[test]
     fn summary_matches_full_and_is_reused_while_unchanged() {
         let tmp = tempfile::tempdir().unwrap();
         let db = conv_fixture(tmp.path(), "c-sum");
-        // The first read-only open creates the WAL sidecar, which moves the
-        // fingerprint once; the reuse contract starts from there.
-        let _ = conversation_summary(&db, "c-sum");
         let a = conversation_summary(&db, "c-sum");
         let b = conversation_summary(&db, "c-sum");
         assert!(std::sync::Arc::ptr_eq(&a, &b), "unchanged database must not be re-decoded");
