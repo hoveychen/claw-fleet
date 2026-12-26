@@ -431,7 +431,7 @@ pub fn registry() -> std::sync::Arc<std::collections::HashMap<String, LaunchSpec
     let unplaced = unplaced.get_or_insert_with(HashMap::new);
     let pending: Vec<(String, SystemTime)> = sourceless
         .iter()
-        .filter_map(|id| notes.get(id).map(|(m, l, _)| (id, *m, *l)))
+        .filter_map(|id| notes.get(id).map(|n| (id, n.mtime, n.len)))
         .filter(|(id, m, l)| *m <= settled && unplaced.get(*id) != Some(&(*m, *l)))
         .map(|(id, m, _)| (id.clone(), m))
         .collect();
@@ -449,7 +449,15 @@ pub fn registry() -> std::sync::Arc<std::collections::HashMap<String, LaunchSpec
             if !filled.contains(id) {
                 unplaced.insert(id.clone(), (mtime, meta.len()));
             }
-            notes.insert(id.clone(), (mtime, meta.len(), spec));
+            notes.insert(
+                id.clone(),
+                Note {
+                    mtime,
+                    len: meta.len(),
+                    ino: None,
+                    spec,
+                },
+            );
             changed = true;
         }
     }
@@ -458,8 +466,8 @@ pub fn registry() -> std::sync::Arc<std::collections::HashMap<String, LaunchSpec
         _ => {
             let out: HashMap<String, LaunchSpec> = notes
                 .iter()
-                .filter(|(_, (_, _, s))| s.kind.as_deref() != Some("fork"))
-                .map(|(id, (_, _, s))| (id.clone(), s.clone()))
+                .filter(|(_, n)| n.spec.kind.as_deref() != Some("fork"))
+                .map(|(id, n)| (id.clone(), n.spec.clone()))
                 .collect();
             (Arc::new(out), sourceless_ids(&notes))
         }
@@ -473,26 +481,34 @@ pub fn registry() -> std::sync::Arc<std::collections::HashMap<String, LaunchSpec
     out
 }
 
-/// Every note [`registry`] read, keyed by id, with the `(mtime, len)` it was
-/// read at.
-type NoteMap =
-    std::collections::HashMap<String, (std::time::SystemTime, u64, LaunchSpec)>;
+/// One note [`registry`] read, with the stamp it was read at.
+struct Note {
+    mtime: std::time::SystemTime,
+    len: u64,
+    /// `None` after a rewrite by the fill pass, so the next listing looks again.
+    ino: Option<u64>,
+    spec: LaunchSpec,
+}
+
+/// Every note [`registry`] read, keyed by id.
+type NoteMap = std::collections::HashMap<String, Note>;
 
 /// Non-fork notes with no source, in no particular order.
 fn sourceless_ids(notes: &NoteMap) -> Vec<String> {
     notes
         .iter()
-        .filter(|(_, (_, _, s))| s.source.is_none() && s.kind.as_deref() != Some("fork"))
+        .filter(|(_, n)| n.spec.source.is_none() && n.spec.kind.as_deref() != Some("fork"))
         .map(|(id, _)| id.clone())
         .collect()
 }
 
-/// One full pass over the notes dir for [`registry`]: notes whose `(mtime,
-/// len)` match `old` are carried over, the rest are read. Also says whether
+/// One pass over the notes dir for [`registry`]: notes whose `(mtime, len)`
+/// match `old` are carried over, the rest are read. In a watched dir only the
+/// notes reported changed are `stat`ed (see `json_dir_cache::begin_listing`). Also says whether
 /// the result differs from `old` — a note was read, or one went away.
 fn list_notes(dir: &std::path::Path, mut old: NoteMap) -> (NoteMap, bool) {
     use std::time::SystemTime;
-    crate::json_dir_cache::begin_full_listing(dir);
+    let listing = crate::json_dir_cache::begin_listing(dir);
     let mut fresh = NoteMap::with_capacity(old.len());
     let Ok(entries) = fs::read_dir(dir) else {
         let changed = !old.is_empty();
@@ -506,14 +522,23 @@ fn list_notes(dir: &std::path::Path, mut old: NoteMap) -> (NoteMap, bool) {
         let Some(id) = name.strip_suffix(".json") else {
             continue;
         };
+        let ino = crate::json_dir_cache::entry_inode(&entry);
+        let prev = old.remove_entry(id);
+        if let Some((key, note)) = prev {
+            if listing.carries(&entry.file_name(), note.ino, ino) {
+                fresh.insert(key, note);
+                continue;
+            }
+            old.insert(key, note);
+        }
         let Ok(meta) = entry.metadata() else {
             continue;
         };
         let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
         let len = meta.len();
-        if let Some((key, (m, l, spec))) = old.remove_entry(id) {
-            if m == mtime && l == len {
-                fresh.insert(key, (mtime, len, spec));
+        if let Some((key, note)) = old.remove_entry(id) {
+            if note.mtime == mtime && note.len == len {
+                fresh.insert(key, Note { ino, ..note });
                 continue;
             }
         }
@@ -524,7 +549,15 @@ fn list_notes(dir: &std::path::Path, mut old: NoteMap) -> (NoteMap, bool) {
         else {
             continue;
         };
-        fresh.insert(id.to_string(), (mtime, len, spec));
+        fresh.insert(
+            id.to_string(),
+            Note {
+                mtime,
+                len,
+                ino,
+                spec,
+            },
+        );
     }
     // Whatever is left in `old` is gone from disk.
     (fresh, changed || !old.is_empty())

@@ -784,24 +784,88 @@ pub fn list() -> Vec<Artifact> {
 }
 
 pub fn list_in(root: &Path) -> Vec<Artifact> {
-    let Ok(entries) = fs::read_dir(root) else {
-        return Vec::new();
+    let mut out = if crate::json_dir_cache::is_gated(root) {
+        list_watched(root)
+    } else {
+        let Ok(entries) = fs::read_dir(root) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .filter_map(|e| read_listed(root, &e.path()))
+            .collect()
     };
-    let mut out: Vec<Artifact> = entries
-        .flatten()
-        .filter(|e| e.path().is_dir())
-        .filter_map(|e| read_meta(&e.path()).ok())
-        .map(|mut a| {
-            a.drifted = has_drifted(root, &a);
-            a
-        })
-        .collect();
     out.sort_by(|a, b| {
         b.created_ms
             .cmp(&a.created_ms)
             .then_with(|| b.id.cmp(&a.id))
     });
     out
+}
+
+/// One row of the listing, or `None` for anything that is not a stored artifact.
+fn read_listed(root: &Path, dir: &Path) -> Option<Artifact> {
+    if !dir.is_dir() {
+        return None;
+    }
+    let mut a = read_meta(dir).ok()?;
+    a.drifted = has_drifted(root, &a);
+    Some(a)
+}
+
+/// How often a watched store's listing looks at the blobs again for
+/// [`Artifact::drifted`]. A hard-linked blob drifts when its *source* path is
+/// written, which reports nothing under the store.
+const DRIFT_RECHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(300);
+
+#[derive(Default)]
+struct WatchedListing {
+    /// Every child of the store by name, with its inode; `None` when it is not
+    /// an artifact.
+    rows: std::collections::HashMap<std::ffi::OsString, (Option<u64>, Option<Artifact>)>,
+    /// `None` until the first listing.
+    drift_checked: Option<std::time::Instant>,
+}
+
+/// [`list_in`] for a store this process watches (`json_dir_cache::gate_tree`):
+/// only artifacts reported changed are read again. The list is polled every
+/// 15 s, and reading ~1900 `meta.json` files each time was ~15% of what the
+/// desktop read from disk (2026-12-26).
+fn list_watched(root: &Path) -> Vec<Artifact> {
+    use crate::json_dir_cache::{begin_listing, entry_inode, listing_fresh};
+    static CACHE: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, WatchedListing>>> =
+        std::sync::Mutex::new(None);
+    let mut lock = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let cache = lock
+        .get_or_insert_with(Default::default)
+        .entry(root.to_path_buf())
+        .or_default();
+    if cache.drift_checked.is_none() || !listing_fresh(root) {
+        let listing = begin_listing(root);
+        let mut old = std::mem::take(&mut cache.rows);
+        for entry in fs::read_dir(root).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let ino = entry_inode(&entry);
+            let row = match old.remove(&name) {
+                Some((old_ino, row)) if listing.carries(&name, old_ino, ino) => row,
+                _ => read_listed(root, &entry.path()),
+            };
+            cache.rows.insert(name, (ino, row));
+        }
+    }
+    let now = std::time::Instant::now();
+    match cache.drift_checked {
+        Some(t) if now.duration_since(t) < DRIFT_RECHECK_EVERY => {}
+        // The first listing just checked every blob.
+        None => cache.drift_checked = Some(now),
+        Some(_) => {
+            for a in cache.rows.values_mut().filter_map(|(_, a)| a.as_mut()) {
+                a.drifted = has_drifted(root, a);
+            }
+            cache.drift_checked = Some(now);
+        }
+    }
+    cache.rows.values().filter_map(|(_, a)| a.clone()).collect()
 }
 
 pub fn get(id: &str) -> Result<Artifact, String> {
@@ -1091,7 +1155,9 @@ pub fn delete_in(root: &Path, id: &str) -> Result<(), String> {
     if !dir.exists() {
         return Err(format!("artifact '{id}' not found"));
     }
-    fs::remove_dir_all(&dir).map_err(|e| format!("delete artifact '{id}': {e}"))
+    let removed = fs::remove_dir_all(&dir).map_err(|e| format!("delete artifact '{id}': {e}"));
+    crate::json_dir_cache::note_changed(&dir);
+    removed
 }
 
 /// One read-modify-write of an artifact's metadata. For ingesters that set
@@ -1468,8 +1534,10 @@ fn read_meta(dir: &Path) -> Result<Artifact, String> {
 /// Write-tmp-then-rename so a concurrent reader never sees a torn meta.json.
 fn write_meta(dir: &Path, artifact: &Artifact) -> Result<(), String> {
     let body = serde_json::to_vec_pretty(artifact).map_err(|e| e.to_string())?;
-    crate::atomic_json::write_atomic(&dir.join("meta.json"), &body)
-        .map_err(|e| format!("write meta.json: {e}"))
+    let path = dir.join("meta.json");
+    crate::atomic_json::write_atomic(&path, &body).map_err(|e| format!("write meta.json: {e}"))?;
+    crate::json_dir_cache::note_changed(&path);
+    Ok(())
 }
 
 fn now_ms() -> u64 {
@@ -2481,5 +2549,50 @@ with zipfile.ZipFile(sys.argv[1]) as z:
             a.workspace_name, "claude-fleet",
             "a worktree checkout must be chipped with the repo name"
         );
+    }
+
+    /// A watched store re-reads only what was reported changed; this process's
+    /// own writes and deletes show on the very next call.
+    #[test]
+    fn a_watched_store_rereads_only_changed_artifacts() {
+        let root = store();
+        let src = store();
+        let add = |name: &str| {
+            let f = write_file(src.path(), name, b"x");
+            add_in(root.path(), &f, None, None, src.path(), None).unwrap().id
+        };
+        let (a1, a2) = (add("one.txt"), add("two.txt"));
+        // Another process renaming the artifact: no `note_changed` from here.
+        let retitle = |id: &str, title: &str| {
+            let mut a = get_in(root.path(), id).unwrap();
+            a.title = title.into();
+            fs::write(
+                root.path().join(id).join("meta.json"),
+                serde_json::to_vec(&a).unwrap(),
+            )
+            .unwrap();
+        };
+        retitle(&a1, "one");
+        retitle(&a2, "two");
+        crate::json_dir_cache::gate_tree(root.path());
+        let titles = || {
+            let mut v: Vec<String> = list_in(root.path()).into_iter().map(|a| a.title).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(titles(), ["one", "two"]);
+
+        retitle(&a1, "uno");
+        retitle(&a2, "dos");
+        assert_eq!(titles(), ["one", "two"], "nothing reported, nothing read");
+        crate::json_dir_cache::note_changed(&root.path().join(&a1).join("meta.json"));
+        assert_eq!(titles(), ["two", "uno"], "only the reported one is read again");
+
+        let mut a = get_in(root.path(), &a1).unwrap();
+        a.title = "eins".into();
+        write_meta(&root.path().join(&a1), &a).unwrap();
+        assert_eq!(titles(), ["eins", "two"]);
+        delete_in(root.path(), &a2).unwrap();
+        assert_eq!(titles(), ["eins"]);
     }
 }

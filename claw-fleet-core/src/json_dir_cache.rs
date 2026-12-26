@@ -20,9 +20,15 @@
 //! a load reuses the last listing without touching the disk. In case an event
 //! was lost, the dir's own mtime is checked every [`GATE_CHECK_EVERY`] and a
 //! full listing still runs every [`GATE_FULL_EVERY`].
+//!
+//! A listing between two full ones `stat`s only the files a change was reported
+//! for and those whose inode moved; the names and inodes come from the directory
+//! itself (see [`begin_listing`]). One changed file used to cost a `stat` of
+//! every sibling, and on a machine short of memory those inodes come from disk
+//! each time: 20-50 MB per dir per pass with 12-20k files (2026-12-26).
 
-use std::collections::HashMap;
-use std::ffi::OsString;
+use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -34,6 +40,7 @@ use serde::de::DeserializeOwned;
 struct Stamp {
     mtime: Option<SystemTime>,
     len: u64,
+    ino: Option<u64>,
 }
 
 struct Entry<T> {
@@ -93,15 +100,16 @@ impl<T: DeserializeOwned + Clone> JsonDirCache<T> {
     /// the listing does — equal versions from two calls mean equal listings,
     /// so a poller can skip work (or an answer) when nothing changed.
     pub fn load_versioned(&self, dir: &Path) -> (u64, Arc<Vec<(String, T)>>) {
-        {
-            let lock = self.dirs.lock().unwrap();
-            if let Some(state) = lock.as_ref().and_then(|d| d.get(dir)) {
-                if listing_fresh(dir) {
-                    return (state.version, state.out.clone());
-                }
+        // Held across the listing: `begin_listing` hands the reported changes to
+        // this pass alone, so no other pass may store its result in between.
+        let mut lock = self.dirs.lock().unwrap();
+        let guard = lock.get_or_insert_with(HashMap::new);
+        if let Some(state) = guard.get(dir) {
+            if listing_fresh(dir) {
+                return (state.version, state.out.clone());
             }
         }
-        begin_full_listing(dir);
+        let listing = begin_listing(dir);
         let Ok(entries) = fs::read_dir(dir) else {
             // Remember "no such dir" as an empty listing rather than no state:
             // otherwise every load of a missing gated dir lists it again and
@@ -110,8 +118,6 @@ impl<T: DeserializeOwned + Clone> JsonDirCache<T> {
             // the dir is a change the gate's watcher reports, which ends it.
             // An already-empty listing keeps its version, so a `since` poller
             // is not handed the same empty list again and again.
-            let mut lock = self.dirs.lock().unwrap();
-            let guard = lock.get_or_insert_with(HashMap::new);
             let version = match guard.get(dir) {
                 Some(s) if s.out.is_empty() => s.version,
                 _ => next_version(),
@@ -127,8 +133,6 @@ impl<T: DeserializeOwned + Clone> JsonDirCache<T> {
             );
             return (version, out);
         };
-        let mut lock = self.dirs.lock().unwrap();
-        let guard = lock.get_or_insert_with(HashMap::new);
         let prev = guard.remove(dir);
         let had_prev = prev.is_some();
         let (mut old, prev_out, prev_version) = match prev {
@@ -147,14 +151,25 @@ impl<T: DeserializeOwned + Clone> JsonDirCache<T> {
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()).map(String::from) else {
                 continue;
             };
+            let ino = entry_inode(&entry);
+            let prev = old.remove(&name);
+            if let Some(e) = prev.as_ref().filter(|e| listing.carries(&name, e.stamp.ino, ino)) {
+                if e.value.is_some() {
+                    order.push((name.clone(), stem));
+                }
+                fresh.extend(prev.map(|e| (name, e)));
+                continue;
+            }
             let Ok(meta) = entry.metadata() else {
+                changed |= prev.is_some();
                 continue;
             };
             let stamp = Stamp {
                 mtime: meta.modified().ok(),
                 len: meta.len(),
+                ino,
             };
-            let cached = old.remove(&name).filter(|e| e.stamp == stamp);
+            let cached = prev.filter(|e| e.stamp == stamp);
             let value = match cached {
                 Some(e) => e.value,
                 None => {
@@ -260,18 +275,28 @@ impl<R> Default for DerivedIndex<R> {
 /// `enrich_rows` (sample, 2026-12-07).
 pub const GATE_CHECK_EVERY: Duration = Duration::from_secs(30);
 
-/// How long a gated dir's listing may be reused before a full one runs anyway,
-/// however quiet the dir looks. Covers an in-place rewrite (which leaves the
-/// dir mtime alone — an older `fleet` binary still writes that way) whose
-/// event was also lost.
-pub const GATE_FULL_EVERY: Duration = Duration::from_secs(300);
+/// How often a gated dir gets a full listing, one `stat` per file, however
+/// quiet it looks. Only an in-place rewrite (which leaves both the dir mtime
+/// and the inode alone) whose event was also lost has to wait for it. It was
+/// 300 s, and those passes were a good part of the ~7 GB an hour the desktop
+/// read (2026-12-26).
+pub const GATE_FULL_EVERY: Duration = Duration::from_secs(60 * 60);
 
 struct Gate {
     dir: PathBuf,
     /// Other spellings of `dir` an event may arrive under — the canonical
     /// path, when `~/.fleet` sits behind a symlink.
     aliases: Vec<PathBuf>,
+    /// Watched recursively, any file counts, and a change below a child is
+    /// reported as that child (see [`gate_tree`]).
+    tree: bool,
+    /// Something changed that no single child stands for: only a full listing
+    /// will do.
     dirty: bool,
+    /// The dir itself was reported, so its membership may have changed.
+    relist: bool,
+    /// Children reported changed since the last listing began.
+    changed: HashSet<OsString>,
     /// When the listing was last known current: a full listing, or a
     /// re-validation that found the dir's mtime unchanged.
     last_check: Option<Instant>,
@@ -285,32 +310,54 @@ struct Gate {
 }
 
 impl Gate {
-    fn covers(&self, path: &Path) -> bool {
-        std::iter::once(&self.dir).chain(&self.aliases).any(|d| {
-            if path.parent() == Some(d.as_path()) {
-                // Gated readers list only the `*.json` children. A sibling
-                // log or socket (`procs/` streams job output into `<id>.out`),
-                // or a `.tmp` before its rename, cannot change what they see —
-                // the rename itself reports the `.json` path.
-                return path.extension().is_some_and(|x| x == "json");
+    /// Record a change reported at `path`, if it can matter to this dir.
+    fn note(&mut self, path: &Path) {
+        for d in std::iter::once(&self.dir).chain(&self.aliases) {
+            if path == d {
+                self.relist = true;
+                return;
             }
-            path.starts_with(d) || d.starts_with(path)
-        })
+            if let Ok(rest) = path.strip_prefix(d) {
+                let mut parts = rest.components();
+                let Some(child) = parts.next() else { return };
+                if self.tree {
+                    self.changed.insert(child.as_os_str().to_os_string());
+                } else if parts.next().is_some() {
+                    self.dirty = true;
+                } else if path.extension().is_some_and(|x| x == "json") {
+                    // Gated readers list only the `*.json` children. A sibling
+                    // log or socket (`procs/` streams job output into
+                    // `<id>.out`), or a `.tmp` before its rename, cannot change
+                    // what they see — the rename itself reports the `.json` path.
+                    self.changed.insert(child.as_os_str().to_os_string());
+                }
+                return;
+            }
+            if d.starts_with(path) {
+                self.dirty = true;
+                return;
+            }
+        }
+    }
+
+    fn full_due(&self, now: Instant) -> bool {
+        self.last_full
+            .is_none_or(|t| now.saturating_duration_since(t) >= GATE_FULL_EVERY)
     }
 
     /// Whether the last listing can still be served at `now`, re-validating it
     /// against the dir's mtime once [`GATE_CHECK_EVERY`] has passed.
     fn fresh_at(&mut self, now: Instant) -> bool {
-        if self.dirty {
+        if self.dirty || self.relist || !self.changed.is_empty() {
             return false;
         }
-        let (Some(check), Some(full)) = (self.last_check, self.last_full) else {
+        let Some(check) = self.last_check else {
             return false;
         };
         if now.saturating_duration_since(check) < GATE_CHECK_EVERY {
             return true;
         }
-        if now.saturating_duration_since(full) >= GATE_FULL_EVERY {
+        if self.full_due(now) {
             return false;
         }
         let mtime = fs::metadata(&self.dir).and_then(|m| m.modified()).ok();
@@ -349,12 +396,36 @@ pub fn gateable_dirs() -> Vec<PathBuf> {
     .collect()
 }
 
+/// The dirs worth gating as [trees](gate_tree): the artifact store, whose
+/// metadata sits one level down, and the decision history, which is `*.jsonl`
+/// appended in place.
+pub fn gateable_trees() -> Vec<PathBuf> {
+    [
+        crate::artifacts::artifacts_dir(),
+        crate::decision_history::history_dir(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
 /// Promise that this process reports every change under `dir` through
 /// [`note_changed`] — call it only once a watcher on `dir` is running. From
 /// then on, loads of `dir` (by [`JsonDirCache`] and the launch-note registry)
 /// skip the disk while nothing changed. Starts dirty, so the first load after
 /// it is a full one.
 pub fn gate_dir(dir: &Path) {
+    add_gate(dir, false);
+}
+
+/// [`gate_dir`] for a dir whose children are not all `*.json` files: needs a
+/// recursive watcher. A change to a child, or to anything below it, names that
+/// child in the next [`begin_listing`].
+pub fn gate_tree(dir: &Path) {
+    add_gate(dir, true);
+}
+
+fn add_gate(dir: &Path, tree: bool) {
     let mut gates = GATES.lock().unwrap();
     if gates.iter().any(|g| g.dir == dir) {
         return;
@@ -367,7 +438,10 @@ pub fn gate_dir(dir: &Path) {
     gates.push(Gate {
         dir: dir.to_path_buf(),
         aliases,
+        tree,
         dirty: true,
+        relist: false,
+        changed: HashSet::new(),
         last_check: None,
         last_full: None,
         dir_mtime: None,
@@ -383,14 +457,13 @@ pub fn is_gated(dir: &Path) -> bool {
     GATES.lock().unwrap().iter().any(|g| g.dir == dir)
 }
 
-/// Something under (or above) `path` changed: the next load of every gated
-/// dir it touches lists the disk again. Writers in this process call it too,
+/// Something at, under or above `path` changed: the next load of every gated
+/// dir it touches lists the disk again, looking at the named child alone when
+/// there is one. Writers in this process call it too,
 /// so a load right after their own write does not wait on the watcher.
 pub fn note_changed(path: &Path) {
     for g in GATES.lock().unwrap().iter_mut() {
-        if g.covers(path) {
-            g.dirty = true;
-        }
+        g.note(path);
     }
 }
 
@@ -417,6 +490,41 @@ fn listing_fresh_at(dir: &Path, now: Instant) -> bool {
         .any(|g| g.dir == dir && g.fresh_at(now))
 }
 
+/// What a listing has to look at.
+pub enum Listing {
+    /// Every file.
+    Full,
+    /// These children, plus any whose inode moved since the last listing.
+    Changed(HashSet<OsString>),
+}
+
+impl Listing {
+    /// Whether what the last listing read for `name` still stands without a
+    /// `stat`. Every writer of a gated dir creates or renames a file into
+    /// place, so a write whose event was lost still shows as a new inode.
+    pub fn carries(&self, name: &OsStr, old_ino: Option<u64>, ino: Option<u64>) -> bool {
+        match self {
+            Listing::Full => false,
+            Listing::Changed(names) => ino.is_some() && ino == old_ino && !names.contains(name),
+        }
+    }
+}
+
+/// The inode `readdir` returned with `entry`, at no extra I/O. `None` where the
+/// platform has none, which makes every listing `stat` every file.
+pub fn entry_inode(entry: &fs::DirEntry) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirEntryExt;
+        Some(entry.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = entry;
+        None
+    }
+}
+
 /// The generation of `dir`'s current listing while that listing is
 /// [fresh](listing_fresh), else `None`. A value computed from loads of gated
 /// dirs can be reused for as long as every dir it read reports the same
@@ -432,22 +540,34 @@ pub fn listing_generation(dir: &Path) -> Option<u64> {
         .find_map(|g| (g.dir == dir && g.fresh_at(now)).then_some(g.generation))
 }
 
-/// Record that a full listing of `dir` starts now. Clears the dirty bit
-/// *before* the disk is read, so a change landing mid-listing is not lost: it
-/// sets the bit again and the next load lists once more.
-pub fn begin_full_listing(dir: &Path) {
-    begin_full_listing_at(dir, Instant::now())
+/// Record that a listing of `dir` starts now, and say what it has to look at.
+/// Clears the reported changes *before* the disk is read, so a change landing
+/// mid-listing is not lost: it is reported again and the next load lists once
+/// more. An ungated dir always gets a full listing.
+///
+/// The changes are handed out once: a reader must hold the lock over its cached
+/// listing from this call until the new one is stored.
+pub fn begin_listing(dir: &Path) -> Listing {
+    begin_listing_at(dir, Instant::now())
 }
 
-fn begin_full_listing_at(dir: &Path, now: Instant) {
-    for g in GATES.lock().unwrap().iter_mut() {
-        if g.dir == dir {
-            g.dirty = false;
-            g.last_check = Some(now);
-            g.last_full = Some(now);
-            g.dir_mtime = fs::metadata(dir).and_then(|m| m.modified()).ok();
-            g.generation += 1;
-        }
+fn begin_listing_at(dir: &Path, now: Instant) -> Listing {
+    let mut gates = GATES.lock().unwrap();
+    let Some(g) = gates.iter_mut().find(|g| g.dir == dir) else {
+        return Listing::Full;
+    };
+    let full = g.dirty || g.full_due(now);
+    let changed = std::mem::take(&mut g.changed);
+    g.dirty = false;
+    g.relist = false;
+    g.last_check = Some(now);
+    g.dir_mtime = fs::metadata(dir).and_then(|m| m.modified()).ok();
+    g.generation += 1;
+    if full {
+        g.last_full = Some(now);
+        Listing::Full
+    } else {
+        Listing::Changed(changed)
     }
 }
 
@@ -564,14 +684,14 @@ mod tests {
     fn gate_ignores_non_json_children_but_not_json_or_deeper_paths() {
         let gated = tempfile::tempdir().unwrap();
         gate_dir(gated.path());
-        begin_full_listing(gated.path());
+        let _ = begin_listing(gated.path());
         note_changed(&gated.path().join("p1.out"));
         note_changed(&gated.path().join("p1.sock"));
         note_changed(&gated.path().join("p1.json.tmp"));
         assert!(listing_fresh(gated.path()), "logs, sockets and temp files");
         note_changed(&gated.path().join("p1.json"));
         assert!(!listing_fresh(gated.path()));
-        begin_full_listing(gated.path());
+        let _ = begin_listing(gated.path());
         note_changed(&gated.path().join("sub").join("x.out"));
         assert!(!listing_fresh(gated.path()), "deeper paths stay conservative");
     }
@@ -639,7 +759,7 @@ mod tests {
         gate_dir(dir.path());
         assert!(!listing_fresh(dir.path()), "a new gate starts dirty");
         let t0 = Instant::now();
-        begin_full_listing_at(dir.path(), t0);
+        let _ = begin_listing_at(dir.path(), t0);
         assert!(listing_fresh_at(dir.path(), t0 + Duration::from_secs(1)));
         assert!(
             listing_fresh_at(dir.path(), t0 + GATE_CHECK_EVERY),
@@ -664,7 +784,7 @@ mod tests {
         };
         backdate(dir.path());
         let t0 = Instant::now();
-        begin_full_listing_at(dir.path(), t0);
+        let _ = begin_listing_at(dir.path(), t0);
         // Nobody calls `note_changed`: the event was lost.
         crate::atomic_json::write_atomic(&dir.path().join("a.json"), br#"{"v":2}"#).unwrap();
         assert!(
@@ -677,7 +797,7 @@ mod tests {
         );
 
         backdate(dir.path());
-        begin_full_listing_at(dir.path(), t0);
+        let _ = begin_listing_at(dir.path(), t0);
         fs::write(dir.path().join("b.json"), r#"{"v":3}"#).unwrap();
         assert!(!listing_fresh_at(dir.path(), t0 + GATE_CHECK_EVERY), "a new file");
     }
@@ -689,7 +809,7 @@ mod tests {
         fs::write(&p, r#"{"v":1}"#).unwrap();
         gate_dir(dir.path());
         let t0 = Instant::now();
-        begin_full_listing_at(dir.path(), t0);
+        let _ = begin_listing_at(dir.path(), t0);
         fs::write(&p, r#"{"v":22}"#).unwrap();
         assert!(listing_fresh_at(dir.path(), t0 + GATE_CHECK_EVERY));
         assert!(!listing_fresh_at(dir.path(), t0 + GATE_FULL_EVERY));
@@ -753,7 +873,7 @@ mod tests {
         let other = tempfile::tempdir().unwrap();
         assert!(!listing_fresh(other.path()));
         gate_dir(gated.path());
-        begin_full_listing(gated.path());
+        let _ = begin_listing(gated.path());
         note_changed(&other.path().join("x.json"));
         assert!(listing_fresh(gated.path()));
         note_changed(gated.path());
@@ -767,13 +887,78 @@ mod tests {
         assert_eq!(listing_generation(ungated.path()), None);
         gate_dir(dir.path());
         assert_eq!(listing_generation(dir.path()), None, "a new gate starts dirty");
-        begin_full_listing(dir.path());
+        let _ = begin_listing(dir.path());
         let g1 = listing_generation(dir.path()).expect("fresh after a listing");
         assert_eq!(listing_generation(dir.path()), Some(g1), "stable while nothing changes");
         note_changed(&dir.path().join("a.json"));
         assert_eq!(listing_generation(dir.path()), None, "a noted change hides it");
-        begin_full_listing(dir.path());
+        let _ = begin_listing(dir.path());
         let g2 = listing_generation(dir.path()).unwrap();
         assert_ne!(g1, g2, "every full listing is a new generation");
+    }
+
+    #[test]
+    fn a_reported_change_restats_only_that_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |n: &str| dir.path().join(n);
+        fs::write(p("a.json"), r#"{"v":1}"#).unwrap();
+        fs::write(p("b.json"), r#"{"v":1}"#).unwrap();
+        let cache = JsonDirCache::<Rec>::new();
+        gate_dir(dir.path());
+        cache.load(dir.path());
+
+        // Both change in place; only `a` is reported. Seeing the old `b` is the
+        // proof that the pass did not look at it.
+        fs::write(p("a.json"), r#"{"v":22}"#).unwrap();
+        fs::write(p("b.json"), r#"{"v":22}"#).unwrap();
+        note_changed(&p("a.json"));
+        assert_eq!(
+            sorted(cache.load(dir.path())),
+            vec![("a".into(), 22), ("b".into(), 1)]
+        );
+
+        note_all_changed();
+        assert_eq!(
+            sorted(cache.load(dir.path())),
+            vec![("a".into(), 22), ("b".into(), 22)],
+            "a full listing looks at every file"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_partial_listing_still_sees_unreported_adds_removals_and_renames() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |n: &str| dir.path().join(n);
+        for n in ["a.json", "b.json", "c.json"] {
+            fs::write(p(n), r#"{"v":1}"#).unwrap();
+        }
+        let cache = JsonDirCache::<Rec>::new();
+        gate_dir(dir.path());
+        cache.load(dir.path());
+
+        crate::atomic_json::write_atomic(&p("a.json"), br#"{"v":2}"#).unwrap();
+        fs::remove_file(p("b.json")).unwrap();
+        fs::write(p("d.json"), r#"{"v":4}"#).unwrap();
+        // The only event that arrived names a file that did not change.
+        note_changed(&p("c.json"));
+        assert_eq!(
+            sorted(cache.load(dir.path())),
+            vec![("a".into(), 2), ("c".into(), 1), ("d".into(), 4)]
+        );
+    }
+
+    #[test]
+    fn a_tree_gate_names_the_child_a_deeper_change_belongs_to() {
+        let dir = tempfile::tempdir().unwrap();
+        gate_tree(dir.path());
+        assert!(matches!(begin_listing(dir.path()), Listing::Full));
+        note_changed(&dir.path().join("x").join("blob").join("f.bin"));
+        assert!(!listing_fresh(dir.path()));
+        let Listing::Changed(names) = begin_listing(dir.path()) else {
+            panic!("one changed child must not cost a full listing");
+        };
+        assert_eq!(names, HashSet::from([OsString::from("x")]));
+        assert!(listing_fresh(dir.path()));
     }
 }

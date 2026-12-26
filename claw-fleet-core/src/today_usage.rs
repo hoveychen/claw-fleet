@@ -1112,6 +1112,8 @@ struct UsageBreakdownCache {
     missing_since: std::collections::HashMap<String, std::time::Instant>,
     /// The timezone rules `entries` were bucketed under; `None` until first use.
     tz: Option<String>,
+    /// When this process last wrote the cache file.
+    last_persist: Option<std::time::Instant>,
 }
 
 /// How long a session must stay out of the live list before its projection
@@ -1394,7 +1396,17 @@ impl UsageBreakdownCache {
             dirty: false,
             missing_since: Default::default(),
             tz: None,
+            last_persist: None,
         }
+    }
+
+    /// Whether the cache file should be written at `now`: something changed,
+    /// and the last write is at least [`PERSIST_EVERY`] ago.
+    fn persist_due(&self, now: std::time::Instant) -> bool {
+        self.dirty
+            && self
+                .last_persist
+                .is_none_or(|t| now.saturating_duration_since(t) >= PERSIST_EVERY)
     }
 
     /// Load the persisted cache, or an empty one when the file is absent, torn,
@@ -1429,11 +1441,21 @@ fn cache_path() -> Option<std::path::PathBuf> {
     crate::session::real_home_dir().map(|h| h.join(".fleet").join("usage-breakdown-cache.json"))
 }
 
-/// Flush the cache to disk if a fold or eviction changed it since the last write.
+/// Minimum gap between writes of the cache file. It is rewritten whole and only
+/// feeds the next process start. The badge asks for today's usage on every
+/// session event, so writing on each change rewrote ~800 KB every 2 s — half of
+/// what the desktop wrote (2026-12-26).
+const PERSIST_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Flush the cache to disk if a fold or eviction changed it since the last
+/// write, at most once per [`PERSIST_EVERY`]. A skipped write stays dirty, and
+/// the badge's 15 s poll brings it back here.
 fn persist_cache(cache: &mut UsageBreakdownCache) {
-    if !cache.dirty {
+    let now = std::time::Instant::now();
+    if !cache.persist_due(now) {
         return;
     }
+    cache.last_persist = Some(now);
     if let Some(p) = cache_path() {
         cache.store_to(&p);
     }
@@ -1506,9 +1528,7 @@ pub fn warm_usage_cache_blocking(sessions: &[SessionInfo]) {
 
 /// [`warm_usage_cache`] for the rows one incremental round touched: folds just
 /// those, never prunes (that needs the whole list — the periodic full round
-/// does it), and writes the cache to disk at most every
-/// [`TOUCHED_PERSIST_EVERY`] instead of every round. The cache file is ~400KB
-/// on a busy box and only feeds the next process start.
+/// does it).
 pub fn warm_usage_rows(rows: Vec<SessionInfo>) {
     use std::sync::atomic::Ordering;
     if rows.is_empty() || WARMING.swap(true, Ordering::AcqRel) {
@@ -1532,20 +1552,12 @@ pub fn warm_usage_rows_blocking(rows: &[SessionInfo]) {
     warm_rows_now(rows);
 }
 
-/// Minimum gap between cache writes from [`warm_usage_rows`].
-const TOUCHED_PERSIST_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
-
 fn warm_rows_now(rows: &[SessionInfo]) {
-    static LAST_PERSIST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
     let mut cache = usage_cache().lock().unwrap();
     for s in rows {
         let _ = cache.cells(s);
     }
-    let mut last = LAST_PERSIST.lock().unwrap();
-    if last.is_none_or(|t| t.elapsed() >= TOUCHED_PERSIST_EVERY) {
-        *last = Some(std::time::Instant::now());
-        persist_cache(&mut cache);
-    }
+    persist_cache(&mut cache);
 }
 
 fn warm_now(owned: &[SessionInfo]) {
@@ -4144,6 +4156,21 @@ mod claude_fold_resume_tests {
         assert_eq!(
             totals(&fold_claude_file(&p)),
             totals(&fold_claude_session_cells(&fs::read_to_string(&path).unwrap()))
+        );
+    }
+
+    #[test]
+    fn the_cache_file_is_written_at_most_once_per_interval() {
+        let t0 = std::time::Instant::now();
+        let mut cache = UsageBreakdownCache::default();
+        assert!(!cache.persist_due(t0), "nothing to write");
+        cache.dirty = true;
+        assert!(cache.persist_due(t0), "the first change is written at once");
+        cache.last_persist = Some(t0);
+        assert!(!cache.persist_due(t0 + PERSIST_EVERY / 2));
+        assert!(
+            cache.persist_due(t0 + PERSIST_EVERY),
+            "a change skipped earlier is still written"
         );
     }
 }
