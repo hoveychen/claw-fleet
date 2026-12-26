@@ -15,6 +15,10 @@ import uuid
 import distribute
 import mirror_site
 
+# Each release is ~320 MB. Keeping them all filled the 30 GB server disk on
+# 2026-12-26, at v3.3.13.
+KEEP_RELEASES = 10
+
 
 def version(tag):
     if not isinstance(tag, str) or not re.fullmatch(r'v\d+\.\d+\.\d+', tag):
@@ -170,6 +174,41 @@ def sync(root, public_url, release, *, rebuild_current=False, fetch_docs=None):
         # finds there and refetches anything that fails.
 
 
+def prune(root, keep=KEEP_RELEASES):
+    """Drop all but the newest `keep` releases. Caller holds the update lock.
+
+    Deployments hard-link each other's packages, so a release only frees its
+    blocks once every deployment has dropped it: removing old deployments, or
+    trimming just the new one, frees next to nothing.
+
+    Deployments this program made for a dropped release go too. Hand-made ones
+    (`manual-*`, `site-*`, ...) only lose their expired packages, and `.stage-*`
+    directories are left alone: they hold the bytes of an unfinished download.
+    """
+    current = (root / 'current').resolve(strict=True)
+    live_tag = json.loads((current / 'downloads.json').read_text())['version']
+    deployments = [d for d in (root / 'deployments').iterdir()
+                   if d.is_dir() and not d.is_symlink() and not d.name.startswith('.')]
+    packages = [r for d in deployments for r in (d / 'releases').glob('v*')
+                if re.fullmatch(r'v\d+\.\d+\.\d+', r.name)]
+    kept = set(sorted({r.name for r in packages}, key=version)[-keep:]) | {live_tag}
+    expired = [r for r in packages if r.name not in kept]
+    for deployment in deployments:
+        made_for = re.fullmatch(r'auto-(v\d+\.\d+\.\d+)-[0-9a-f]{12}', deployment.name)
+        if made_for and made_for[1] not in kept and deployment.resolve() != current:
+            expired.append(deployment)
+    failures = []
+    for path in expired:
+        try:
+            shutil.rmtree(path)
+            print(f'Pruned {path.relative_to(root)}', flush=True)
+        except OSError as error:
+            failures.append(f'{path}: {error}')
+    if failures:
+        # Fail the systemd unit: an ignored failure here is a disk filling up.
+        raise RuntimeError('Could not prune: ' + '; '.join(failures))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', type=Path, required=True)
@@ -186,6 +225,9 @@ def main():
             return
         sync(args.root, args.public_url, upstream_release(), rebuild_current=args.rebuild_current,
              fetch_docs=fetch_site_docs)
+        # Every round, not only after an activation, so a round killed halfway
+        # through pruning is finished by the next one.
+        prune(args.root)
 
 
 if __name__ == '__main__':

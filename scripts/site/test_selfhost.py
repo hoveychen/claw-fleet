@@ -228,6 +228,95 @@ class SelfhostTests(unittest.TestCase):
         self.assertEqual((self.root / 'current').resolve(), self.old)
 
 
+class PruneTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+        self.deployments = self.root / 'deployments'
+
+    def deploy(self, name, tags):
+        """Add a deployment, hard-linking packages the way sync does."""
+        for tag in tags:
+            package = self.deployments / name / 'releases' / tag / 'app.dmg'
+            package.parent.mkdir(parents=True)
+            linked = next(self.deployments.glob(f'*/releases/{tag}/app.dmg'), None)
+            if linked:
+                package.hardlink_to(linked)
+            else:
+                package.write_text(tag)
+        (self.deployments / name / 'downloads.json').write_text(json.dumps({'version': tags[-1]}))
+        return self.deployments / name
+
+    def activate(self, deployment):
+        (self.root / 'current').unlink(missing_ok=True)
+        (self.root / 'current').symlink_to(deployment)
+
+    def tags(self, deployment):
+        return {p.name for p in (deployment / 'releases').iterdir()}
+
+    def test_expired_releases_leave_every_deployment(self):
+        tags = ['v2.20.0', 'v3.3.8', 'v3.3.9', 'v3.3.10']
+        manual = self.deploy('manual-v3.3.8-fix', tags[:2])
+        gone = self.deploy('auto-v2.20.0-0123456789ab', tags[:1])
+        previous = self.deploy('auto-v3.3.9-0123456789ab', tags[:3])
+        live = self.deploy('auto-v3.3.10-0123456789ab', tags)
+        self.activate(live)
+
+        selfhost.prune(self.root, keep=2)
+
+        # Numeric order: as strings, v3.3.10 would sort oldest of the v3.3 line.
+        self.assertEqual(self.tags(live), {'v3.3.9', 'v3.3.10'})
+        self.assertEqual(self.tags(previous), {'v3.3.9'})
+        self.assertFalse(gone.exists())
+        self.assertTrue((manual / 'downloads.json').exists())
+        self.assertEqual(self.tags(manual), set())
+
+    def test_the_live_deployment_and_unfinished_stages_survive(self):
+        live = self.deploy('auto-v3.0.0-0123456789ab', ['v3.0.0'])
+        self.deploy('auto-v3.0.2-0123456789ab', ['v3.0.1', 'v3.0.2'])
+        stage = self.deploy('.stage-v3.0.3-abc', ['v3.0.0', 'v3.0.3'])
+        self.activate(live)
+
+        selfhost.prune(self.root, keep=1)
+
+        self.assertEqual(self.tags(live), {'v3.0.0'})
+        self.assertEqual(self.tags(stage), {'v3.0.0', 'v3.0.3'})
+
+    def test_a_failed_removal_is_reported_after_the_rest_is_pruned(self):
+        stuck = self.deploy('manual-a', ['v3.0.0'])
+        live = self.deploy('auto-v3.0.1-0123456789ab', ['v3.0.0', 'v3.0.1'])
+        self.activate(live)
+        rmtree = shutil.rmtree
+
+        def deny_stuck(path, *args, **kwargs):
+            if stuck in Path(path).parents:
+                raise PermissionError('denied')
+            rmtree(path, *args, **kwargs)
+
+        with patch.object(selfhost.shutil, 'rmtree', side_effect=deny_stuck), \
+                self.assertRaisesRegex(RuntimeError, 'manual-a'):
+            selfhost.prune(self.root, keep=1)
+        self.assertEqual(self.tags(live), {'v3.0.1'})
+
+    def test_an_update_round_prunes_after_syncing(self):
+        tags = [f'v3.0.{n}' for n in range(selfhost.KEEP_RELEASES + 1)]
+        before = self.deploy(f'auto-{tags[-2]}-0123456789ab', tags[:-1])
+        self.activate(before)
+        after = self.deployments / f'auto-{tags[-1]}-0123456789ab'
+
+        def activate_new(*args, **kwargs):
+            self.activate(self.deploy(after.name, tags))
+
+        argv = ['selfhost.py', '--root', str(self.root), '--public-url', 'https://dl.example.com']
+        with patch('sys.argv', argv), patch.object(selfhost, 'upstream_release'), \
+                patch.object(selfhost, 'sync', side_effect=activate_new):
+            selfhost.main()
+
+        self.assertEqual(self.tags(after), set(tags[1:]))
+        self.assertEqual(self.tags(before), set(tags[1:-1]))
+
+
 class FetchSiteDocsTests(unittest.TestCase):
     def test_only_docs_is_extracted_from_the_tag_archive(self):
         buffer = io.BytesIO()
