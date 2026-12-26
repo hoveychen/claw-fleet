@@ -630,32 +630,16 @@ fn for_each_record_on_date(date: &str, mut f: impl FnMut(&DecisionHistoryRecord)
                     .then(|| std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs as u64))
             });
 
-    let Ok(entries) = fs::read_dir(&dir) else {
-        return;
-    };
     // Incognito sessions' cards stay with their own session view; nothing
     // day-wide (stats, lessons) reads them.
     let incognito = crate::incognito::session_id_set();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-            continue;
-        }
+    for path in history_files_since(&dir, start_sys) {
         if path
             .file_stem()
             .and_then(|s| s.to_str())
             .is_some_and(|sid| incognito.contains(sid))
         {
             continue;
-        }
-        if let Some(start) = start_sys {
-            if let Ok(meta) = entry.metadata() {
-                if let Ok(mtime) = meta.modified() {
-                    if mtime < start {
-                        continue;
-                    }
-                }
-            }
         }
         let Ok(content) = fs::read_to_string(&path) else {
             continue;
@@ -673,6 +657,57 @@ fn for_each_record_on_date(date: &str, mut f: impl FnMut(&DecisionHistoryRecord)
             f(&rec);
         }
     }
+}
+
+/// The `*.jsonl` files in `dir` last written at or after `start` (all of them
+/// when `None`), by name. In a dir this process watches
+/// (`json_dir_cache::gate_tree`) the mtimes are kept between calls and only
+/// files reported changed are `stat`ed: the ten-minute report pass used to
+/// `stat` all ~11k, about 60 MB from disk each time (2026-12-26).
+fn history_files_since(dir: &Path, start: Option<std::time::SystemTime>) -> Vec<PathBuf> {
+    use crate::json_dir_cache::{begin_listing, entry_inode, is_gated, listing_fresh};
+    type Mtimes =
+        std::collections::BTreeMap<std::ffi::OsString, (Option<u64>, Option<std::time::SystemTime>)>;
+    static CACHE: std::sync::Mutex<Option<(PathBuf, Mtimes)>> = std::sync::Mutex::new(None);
+
+    let gated = is_gated(dir);
+    let mut lock = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let known = if gated {
+        lock.take().filter(|(d, _)| d == dir).map(|(_, m)| m)
+    } else {
+        None
+    };
+    let mtimes = match known {
+        Some(m) if listing_fresh(dir) => m,
+        known => {
+            // An empty map carries nothing over, so a first pass looks at all.
+            let mut old = known.unwrap_or_default();
+            let listing = begin_listing(dir);
+            let mut fresh = Mtimes::new();
+            for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+                let name = entry.file_name();
+                if Path::new(&name).extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                    continue;
+                }
+                let ino = entry_inode(&entry);
+                let mtime = match old.remove(&name) {
+                    Some((old_ino, mtime)) if listing.carries(&name, old_ino, ino) => mtime,
+                    _ => entry.metadata().and_then(|m| m.modified()).ok(),
+                };
+                fresh.insert(name, (ino, mtime));
+            }
+            fresh
+        }
+    };
+    let out = mtimes
+        .iter()
+        .filter(|(_, (_, mtime))| !matches!((mtime, start), (Some(m), Some(s)) if *m < s))
+        .map(|(name, _)| dir.join(name))
+        .collect();
+    if gated {
+        *lock = Some((dir.to_path_buf(), mtimes));
+    }
+    out
 }
 
 /// Scan `~/.fleet/decision-history/*.jsonl` and aggregate every decision card
@@ -835,7 +870,7 @@ fn push_other_pick(
 
 // ── Storage ──────────────────────────────────────────────────────────────────
 
-fn history_dir() -> Option<PathBuf> {
+pub(crate) fn history_dir() -> Option<PathBuf> {
     crate::session::real_home_dir().map(|h| h.join(".fleet").join("decision-history"))
 }
 
@@ -872,8 +907,11 @@ pub fn append_record(record: &DecisionHistoryRecord) -> Result<(), String> {
         .append(true)
         .open(&path)
         .map_err(|e| format!("open {}: {e}", path.display()))?;
-    file.write_all(line.as_bytes())
-        .map_err(|e| format!("append: {e}"))
+    let written = file
+        .write_all(line.as_bytes())
+        .map_err(|e| format!("append: {e}"));
+    crate::json_dir_cache::note_changed(&path);
+    written
 }
 
 /// Read all records for a session, oldest-first. Missing file → empty Vec.
@@ -2238,5 +2276,38 @@ mod tests {
             5,
             "each of the 5 prompts recorded exactly once"
         );
+    }
+
+    /// An old session answered today is appended in place, which moves neither
+    /// the dir mtime nor the inode: the report must follow the reported change.
+    #[test]
+    fn a_watched_history_dir_picks_up_a_file_written_again() {
+        use std::time::{Duration, SystemTime};
+        let dir = tempfile::tempdir().unwrap();
+        let start = SystemTime::now() - Duration::from_secs(3600);
+        let put = |name: &str, age_secs: u64| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, "{}\n").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(SystemTime::now() - Duration::from_secs(age_secs))
+                .unwrap();
+            p
+        };
+        let old = put("old.jsonl", 7200);
+        let recent = put("recent.jsonl", 10);
+        put("notes.txt", 10);
+        for gated in [false, true] {
+            if gated {
+                crate::json_dir_cache::gate_tree(dir.path());
+            }
+            assert_eq!(history_files_since(dir.path(), Some(start)), [recent.clone()]);
+            assert_eq!(history_files_since(dir.path(), None).len(), 2);
+        }
+        put("old.jsonl", 5);
+        crate::json_dir_cache::note_changed(&old);
+        assert_eq!(history_files_since(dir.path(), Some(start)), [old, recent]);
     }
 }

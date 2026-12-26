@@ -1,5 +1,6 @@
 //! Watches the per-id `~/.fleet` dirs every rescan re-reads (launch notes,
-//! marks, titles, task outcomes, handoff chains) and reports changes to
+//! marks, titles, task outcomes, handoff chains), plus the artifact store and
+//! the decision history, and reports changes to
 //! `claw_fleet_core::json_dir_cache`, so a rescan with nothing new skips the
 //! ~17k `stat`s those dirs cost per pass. See `json_dir_cache::gate_dir`.
 //!
@@ -20,10 +21,17 @@ pub fn start() {
             return;
         }
     };
-    for dir in json_dir_cache::gateable_dirs() {
+    let flat = json_dir_cache::gateable_dirs()
+        .into_iter()
+        .map(|d| (d, RecursiveMode::NonRecursive));
+    let trees = json_dir_cache::gateable_trees()
+        .into_iter()
+        .map(|d| (d, RecursiveMode::Recursive));
+    for (dir, mode) in flat.chain(trees) {
         // Watching needs the dir to exist; an empty one costs nothing.
         let _ = std::fs::create_dir_all(&dir);
-        match watcher.watch(&dir, RecursiveMode::NonRecursive) {
+        match watcher.watch(&dir, mode) {
+            Ok(()) if mode == RecursiveMode::Recursive => json_dir_cache::gate_tree(&dir),
             Ok(()) => json_dir_cache::gate_dir(&dir),
             Err(e) => crate::log_debug(&format!(
                 "[DIR-GATE] cannot watch {}: {e}",
