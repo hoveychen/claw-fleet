@@ -20,6 +20,8 @@ pub struct ScanCache {
     /// Last time `session_cache` was flushed to disk via `scan_cache_disk::save`.
     /// `None` means never persisted in this process.
     pub last_persisted_at: Mutex<Option<Instant>>,
+    /// What the disk copy held when this cache was seeded from it.
+    on_disk: crate::scan_cache_disk::OnDisk,
     /// `<id>/subagents` dir → its agent transcripts, keyed on the mtimes of
     /// the dirs they were listed from. See [`list_agent_transcripts`].
     agent_listings: Mutex<HashMap<PathBuf, AgentListing>>,
@@ -65,8 +67,10 @@ impl ScanCache {
         // `None` timestamp instead of `Instant::now() - 999s`: that
         // subtraction panics on Windows runners with low uptime
         // ("overflow when subtracting duration from instant").
+        let (rows, on_disk) = crate::scan_cache_disk::load_tracked();
         Self {
-            session_cache: Mutex::new(crate::scan_cache_disk::load()),
+            session_cache: Mutex::new(rows),
+            on_disk,
             incr_cache: Mutex::new(HashMap::new()),
             last_persisted_at: Mutex::new(None),
             agent_listings: Mutex::new(HashMap::new()),
@@ -879,14 +883,22 @@ pub fn scan_claude_sessions(claude_dir: &Path, scan_cache: &ScanCache) -> Vec<Se
         let mut last_guard = scan_cache.last_persisted_at.lock().unwrap();
         let now = Instant::now();
         if should_persist_now(*last_guard, now, PERSIST_INTERVAL) {
-            *last_guard = Some(now);
+            let first = last_guard.replace(now).is_none();
             drop(last_guard);
             let snapshot = scan_cache.session_cache.lock().unwrap().clone();
-            std::thread::spawn(move || {
-                if let Err(e) = crate::scan_cache_disk::save(&snapshot) {
+            if first {
+                // Most processes that scan are short-lived commands that never
+                // get past this one save, so it writes only what moved.
+                if let Err(e) = crate::scan_cache_disk::save_changes(&snapshot, &scan_cache.on_disk) {
                     eprintln!("[session-cache] save failed: {e}");
                 }
-            });
+            } else {
+                std::thread::spawn(move || {
+                    if let Err(e) = crate::scan_cache_disk::save(&snapshot) {
+                        eprintln!("[session-cache] save failed: {e}");
+                    }
+                });
+            }
         }
     }
 
