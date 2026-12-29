@@ -36,9 +36,11 @@
 //! table is contentless; the raw body lives in `items.body` and snippets are
 //! cut from it ([`crate::fts_text::build_snippet`]).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension};
@@ -212,6 +214,61 @@ fn now_ms() -> u64 {
 }
 
 /// `mtime_ns:len` of a file, `-` when it is missing.
+/// Where the watches on the three stores stand
+/// ([`change_count`](crate::json_dir_cache::change_count)); `None` for one this
+/// process does not watch.
+#[derive(Clone, Copy)]
+struct SyncMarks {
+    wiki: Option<u64>,
+    artifacts: Option<u64>,
+    folders: Option<u64>,
+}
+
+impl SyncMarks {
+    fn now(roots: &Roots) -> Self {
+        let count = |d: &Path| crate::json_dir_cache::change_count(&[d]);
+        Self {
+            wiki: count(&roots.wiki),
+            artifacts: count(&roots.artifacts),
+            folders: count(&library::projects_dir(roots)),
+        }
+    }
+}
+
+/// A finished sync in a process that watches the stores, for the next one to
+/// build on: every pass stat'ed two files per item and opened every project's
+/// folder list — ~10k `stat`s and ~800 opens, whatever had changed
+/// (2026-12-29).
+#[derive(Clone)]
+struct LastSync {
+    db: Option<String>,
+    full_at: Instant,
+    marks: SyncMarks,
+    folders: Arc<HashMap<String, Vec<LibraryFolder>>>,
+}
+
+/// By wiki root (tests run several at once).
+static LAST_SYNC: Mutex<BTreeMap<PathBuf, LastSync>> = Mutex::new(BTreeMap::new());
+
+/// Everything is stat'ed again this often, in case a notification was lost.
+const FULL_SYNC_EVERY: Duration = Duration::from_secs(6 * 3600);
+
+/// The children of `store` that moved since `mark`; `None` when it takes a look
+/// at every one to tell.
+fn moved_since(store: &Path, mark: Option<u64>) -> Option<HashSet<OsString>> {
+    crate::json_dir_cache::changed_children(store, mark?)
+}
+
+/// The indexed signature of an item nobody reported changed.
+fn kept_sig(
+    moved: &Option<HashSet<OsString>>,
+    dir: &str,
+    known: Option<&Known>,
+) -> Option<String> {
+    let moved = moved.as_ref()?;
+    known.filter(|_| !moved.contains(OsStr::new(dir))).map(|k| k.meta_sig.clone())
+}
+
 fn stat_sig(path: &Path) -> String {
     match fs::metadata(path) {
         Ok(m) => {
@@ -404,7 +461,21 @@ impl LibraryIndex {
     /// `read_dir` per store and a couple of `stat`s per item.
     pub fn sync(&self, roots: &Roots) -> Result<SyncStats, String> {
         let mut stats = SyncStats::default();
-        let folders = folders_by_project(roots);
+        // Where the watches stood before anything below is read: a change
+        // landing meanwhile counts as new for the next sync.
+        let marks = SyncMarks::now(roots);
+        let last = self.last_sync(roots);
+        let folders = match last.as_ref() {
+            Some(l) if marks.folders.is_some() && l.marks.folders == marks.folders => {
+                l.folders.clone()
+            }
+            _ => Arc::new(folders_by_project(roots)),
+        };
+        let wiki_moved = last.as_ref().and_then(|l| moved_since(&roots.wiki, l.marks.wiki));
+        let artifacts_moved =
+            last.as_ref().and_then(|l| moved_since(&roots.artifacts, l.marks.artifacts));
+        // An item that could not be read has to be tried again.
+        let mut skipped = false;
         let mut keys: HashMap<String, String> = HashMap::new();
         let mut project_of = |ws: &str| -> String {
             keys.entry(ws.to_string())
@@ -445,17 +516,19 @@ impl LibraryIndex {
         let mut seen: Vec<(String, String)> = Vec::new();
 
         for dir in subdirs(&roots.wiki) {
-            let doc_dir = roots.wiki.join(&dir);
-            let meta_sig = format!(
-                "{}|{}",
-                stat_sig(&doc_dir.join("doc.json")),
-                stat_sig(&doc_dir.join(wiki::SUMMARY_FILE))
-            );
+            let k = (ITEM_DOC.to_string(), dir.clone());
+            let meta_sig = kept_sig(&wiki_moved, &dir, known.get(&k)).unwrap_or_else(|| {
+                let doc_dir = roots.wiki.join(&dir);
+                format!(
+                    "{}|{}",
+                    stat_sig(&doc_dir.join("doc.json")),
+                    stat_sig(&doc_dir.join(wiki::SUMMARY_FILE))
+                )
+            });
             if meta_sig.starts_with('-') {
                 continue;
             }
             stats.scanned += 1;
-            let k = (ITEM_DOC.to_string(), dir.clone());
             seen.push(k.clone());
             match known.get(&k) {
                 Some(old) if old.meta_sig == meta_sig => {
@@ -470,6 +543,7 @@ impl LibraryIndex {
                 }
                 old => {
                     let Ok(doc) = wiki::get_doc_in(&roots.wiki, &dirname_slug(&dir)) else {
+                        skipped = true;
                         continue;
                     };
                     let project = project_of(&doc.workspace_path);
@@ -491,17 +565,19 @@ impl LibraryIndex {
         }
 
         for dir in subdirs(&roots.artifacts) {
-            let adir = roots.artifacts.join(&dir);
-            let meta_sig = format!(
-                "{}|{}",
-                stat_sig(&adir.join("meta.json")),
-                stat_sig(&adir.join("text.txt"))
-            );
+            let k = (ITEM_ARTIFACT.to_string(), dir.clone());
+            let meta_sig = kept_sig(&artifacts_moved, &dir, known.get(&k)).unwrap_or_else(|| {
+                let adir = roots.artifacts.join(&dir);
+                format!(
+                    "{}|{}",
+                    stat_sig(&adir.join("meta.json")),
+                    stat_sig(&adir.join("text.txt"))
+                )
+            });
             if meta_sig.starts_with('-') {
                 continue;
             }
             stats.scanned += 1;
-            let k = (ITEM_ARTIFACT.to_string(), dir.clone());
             seen.push(k.clone());
             match known.get(&k) {
                 Some(old) if old.meta_sig == meta_sig => {
@@ -516,6 +592,7 @@ impl LibraryIndex {
                 }
                 old => {
                     let Ok(a) = artifacts::get_in(&roots.artifacts, &dir) else {
+                        skipped = true;
                         continue;
                     };
                     let project = project_of(&a.workspace_path);
@@ -543,7 +620,17 @@ impl LibraryIndex {
             .map(|(_, v)| v.id)
             .collect();
 
+        let done = (!skipped).then(|| LastSync {
+            db: self.conn.path().map(str::to_string),
+            full_at: last
+                .as_ref()
+                .filter(|_| wiki_moved.is_some() && artifacts_moved.is_some())
+                .map_or_else(Instant::now, |l| l.full_at),
+            marks,
+            folders: folders.clone(),
+        });
         if upserts.is_empty() && refiles.is_empty() && gone.is_empty() {
+            self.note_sync(roots, done);
             return Ok(stats);
         }
 
@@ -558,10 +645,28 @@ impl LibraryIndex {
             delete_row(&tx, *id)?;
         }
         tx.commit().map_err(|e| format!("commit: {e}"))?;
+        self.note_sync(roots, done);
         stats.upserted = upserts.len();
         stats.refiled = refiles.len();
         stats.removed = gone.len();
         Ok(stats)
+    }
+
+    /// What the last sync of this database in this process knew, while it may
+    /// still be built on.
+    fn last_sync(&self, roots: &Roots) -> Option<LastSync> {
+        let kept = LAST_SYNC.lock().unwrap_or_else(|e| e.into_inner());
+        kept.get(&roots.wiki)
+            .filter(|l| l.db.as_deref() == self.conn.path() && l.full_at.elapsed() < FULL_SYNC_EVERY)
+            .cloned()
+    }
+
+    fn note_sync(&self, roots: &Roots, done: Option<LastSync>) {
+        let mut kept = LAST_SYNC.lock().unwrap_or_else(|e| e.into_inner());
+        match done.filter(|d| d.marks.wiki.is_some() || d.marks.artifacts.is_some()) {
+            Some(d) => kept.insert(roots.wiki.clone(), d),
+            None => kept.remove(&roots.wiki),
+        };
     }
 
     fn begin_immediate(&self) -> Result<rusqlite::Transaction<'_>, String> {

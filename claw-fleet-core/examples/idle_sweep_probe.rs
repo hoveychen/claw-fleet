@@ -54,6 +54,10 @@ fn main() {
         json_dir_cache::gate_tree(&d);
     }
     let sources = agent_source::build_sources();
+    // As the desktop's transcript watcher does once it is in place.
+    for s in &sources {
+        s.note_changed(Some(&[]));
+    }
     let roots = library::Roots::home().expect("home");
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
     for round in 0..rounds {
