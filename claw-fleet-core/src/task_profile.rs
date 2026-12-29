@@ -179,7 +179,7 @@ pub struct TaskProfileQuery {
     pub session_id: String,
 }
 
-fn profile_dir() -> Option<PathBuf> {
+pub(crate) fn profile_dir() -> Option<PathBuf> {
     crate::session::real_home_dir().map(|h| h.join(".fleet").join("task-profile"))
 }
 
@@ -209,17 +209,20 @@ fn read_in(dir: &Path, task_id: &str) -> Option<TaskProfile> {
 
 /// Every stored profile keyed by task id (cached directory read; the scan's
 /// enrich pass calls this once per scan).
-pub fn load_all() -> HashMap<String, TaskProfile> {
+pub fn load_all() -> std::sync::Arc<HashMap<String, TaskProfile>> {
     static CACHE: crate::json_dir_cache::JsonDirCache<TaskProfile> =
         crate::json_dir_cache::JsonDirCache::new();
+    static BY_TASK: crate::json_dir_cache::DerivedIndex<HashMap<String, TaskProfile>> =
+        crate::json_dir_cache::DerivedIndex::new();
     let Some(dir) = profile_dir() else {
-        return HashMap::new();
+        return Default::default();
     };
-    CACHE
-        .load(&dir)
-        .into_iter()
-        .map(|(_, p)| (p.task_id.clone(), normalized(p)))
-        .collect()
+    BY_TASK.get(&CACHE, &dir, |listing| {
+        listing
+            .iter()
+            .map(|(_, p)| (p.task_id.clone(), normalized(p.clone())))
+            .collect()
+    })
 }
 
 /// Write a profile change for `task_id`. `task_type: None` and `goal: None`

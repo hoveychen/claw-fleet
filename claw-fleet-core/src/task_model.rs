@@ -487,8 +487,8 @@ fn stamp_stage_goals(sessions: &mut [SessionInfo], goal_of: impl Fn(&str) -> Opt
 /// [`enrich_summaries`] for the top-level tasks in `tops` only, for a rescan
 /// round that touched a few rows: a task's summary rolls up every session of
 /// that task, so it is recomputed over exactly those sessions instead of the
-/// whole list. Launch notes are read one by one (`launch_spec::get`) rather
-/// than through the registry, which clones every note there is.
+/// whole list. Everything it looks up comes from dirs the desktop watches, so a
+/// round over unchanged records opens no file.
 ///
 /// Returns the indices of the rows whose summary changed.
 pub fn enrich_summaries_for(
@@ -509,16 +509,17 @@ pub fn enrich_summaries_for(
         .map(|(i, _)| i)
         .collect();
     let mut subset: Vec<SessionInfo> = idx.iter().map(|&i| sessions[i].clone()).collect();
+    let notes = crate::launch_spec::registry();
     let profiles = crate::task_profile::load_all();
     stamp_summaries(
         &mut subset,
         crate::task_progress::read,
         |id| {
-            let spec = crate::launch_spec::get(id)?;
-            Some((spec.spawned_for_plan?, spec.spawned_for_step?))
+            let spec = notes.get(id)?;
+            Some((spec.spawned_for_plan.clone()?, spec.spawned_for_step.clone()?))
         },
         |task| profiles.get(task).map(Into::into),
-        |task| crate::launch_spec::get(task)?.split_from_task,
+        |task| notes.get(task)?.split_from_task.clone(),
     );
     // The split-from title names a task outside this subset; look it up in
     // the whole list, as the full pass does.

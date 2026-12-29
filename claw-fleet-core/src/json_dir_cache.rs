@@ -390,6 +390,9 @@ static GATES: Mutex<Vec<Gate>> = Mutex::new(Vec::new());
 /// scan (`incognito::projects_dir`); ungated, each lookup opened a marker file
 /// that almost never exists — ~8% of a quiet desktop's busy samples
 /// (2026-12-07).
+/// The task focus and task profile records are read for every session of every
+/// task a round touches (`task_model::enrich_summaries_for`); ungated, that was
+/// ~200 opens plus ~700 `stat`s per round (2026-12-29).
 pub fn gateable_dirs() -> Vec<PathBuf> {
     [
         crate::launch_spec::spec_dir(),
@@ -399,6 +402,8 @@ pub fn gateable_dirs() -> Vec<PathBuf> {
         crate::handoff::chain_dir(),
         crate::proc_runner::procs_dir(),
         crate::incognito::records_dir(),
+        crate::task_progress::progress_dir(),
+        crate::task_profile::profile_dir(),
     ]
     .into_iter()
     .flatten()
