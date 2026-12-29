@@ -5,9 +5,10 @@
 //! - Appended content is indexed incrementally from the last byte offset.
 //! - Truncated/rewritten files are fully re-indexed.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
+use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
@@ -68,6 +69,48 @@ pub struct ScopedHit {
 
 pub struct SearchIndex {
     conn: Connection,
+}
+
+/// What one transcript gained since it was last indexed, read and parsed but
+/// not yet written.
+struct NewRows {
+    jsonl_path: String,
+    session_id: String,
+    mtime_ms: i64,
+    /// The `(byte_offset, line_count)` this was read from; `None` for a
+    /// transcript with nothing indexed.
+    from: Option<(i64, i64)>,
+    byte_offset: i64,
+    line_count: i64,
+    /// `(text, 1-based line number)`.
+    rows: Vec<(String, i64)>,
+}
+
+/// How much text one commit may gather, so a first index of every transcript
+/// does not hold all of it in memory.
+const MAX_COMMIT_TEXT: usize = 4 * 1024 * 1024;
+
+/// Transcripts that changed but are not indexed yet, path → session id.
+///
+/// Every commit is a new FTS5 segment that later merges rewrite, so committing
+/// a line or two at a time wrote about 72 MB per MB of text; 80 lines at a time
+/// wrote 14 (2026-12-29, replayed on a copy of a 1 GB index). A long-lived
+/// process therefore parks changes here and indexes them every couple of
+/// minutes, and whoever searches in that process indexes them first
+/// ([`SearchIndex::index_deferred`]).
+static DEFERRED: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+
+/// Park changed transcripts (`(path, session id)`) for the next
+/// [`SearchIndex::index_deferred`] in this process.
+pub fn defer(sessions: &[(String, String)]) {
+    let mut parked = DEFERRED.lock().unwrap_or_else(|e| e.into_inner());
+    parked.get_or_insert_default().extend(sessions.iter().cloned());
+}
+
+/// Take everything parked by [`defer`].
+fn take_deferred() -> Vec<(String, String)> {
+    let mut parked = DEFERRED.lock().unwrap_or_else(|e| e.into_inner());
+    parked.take().map(|m| m.into_iter().collect()).unwrap_or_default()
 }
 
 impl SearchIndex {
@@ -156,14 +199,23 @@ impl SearchIndex {
     /// - If the file has grown, reads only the new bytes from the last offset.
     /// - If the file was truncated, deletes old rows and re-indexes from scratch.
     pub fn index_session(&self, jsonl_path: &str, session_id: &str) -> Result<(), String> {
+        match self.read_new(jsonl_path, session_id)? {
+            Some(new) => self.write_new(&[new]),
+            None => Ok(()),
+        }
+    }
+
+    /// Read what `jsonl_path` gained since it was last indexed. `None` when
+    /// there is nothing to write.
+    fn read_new(&self, jsonl_path: &str, session_id: &str) -> Result<Option<NewRows>, String> {
         // Skip non-file paths (e.g. cursor:// URIs).
         if jsonl_path.contains("://") {
-            return Ok(());
+            return Ok(None);
         }
         // An incognito transcript is never indexed; rows an older build wrote
         // for one are dropped on the next pass.
         if crate::incognito::is_incognito_path(std::path::Path::new(jsonl_path)) {
-            return self.purge_incognito(jsonl_path);
+            return self.purge_incognito(jsonl_path).map(|()| None);
         }
 
         let meta = fs::metadata(jsonl_path).map_err(|e| format!("stat {jsonl_path}: {e}"))?;
@@ -185,24 +237,25 @@ impl SearchIndex {
             )
             .ok();
 
-        let (start_offset, start_line) = match existing {
+        let from = match existing {
             Some((saved_mtime, saved_offset, saved_lines)) => {
                 // Nothing changed — skip.
                 if saved_mtime == mtime_ms && saved_offset == file_size {
-                    return Ok(());
+                    return Ok(None);
                 }
                 // File was truncated/rewritten — purge and re-index.
                 if file_size < saved_offset {
                     self.remove_session(jsonl_path)?;
-                    (0i64, 0i64)
+                    None
                 } else {
                     // File grew — read from where we left off.
-                    (saved_offset, saved_lines)
+                    Some((saved_offset, saved_lines))
                 }
             }
             // Brand-new file.
-            None => (0, 0),
+            None => None,
         };
+        let (start_offset, start_line) = from.unwrap_or((0, 0));
 
         // Read new content.
         let mut file = fs::File::open(jsonl_path).map_err(|e| format!("open {jsonl_path}: {e}"))?;
@@ -228,79 +281,110 @@ impl SearchIndex {
         let chunk = String::from_utf8_lossy(&buf[..consumed]);
 
         let mut new_lines = 0i64;
-        let mut first_rowid: Option<i64> = None;
-
-        let tx = self
-            .conn
-            .unchecked_transaction()
-            .map_err(|e| format!("tx: {e}"))?;
-
+        let mut rows = Vec::new();
         for line in chunk.lines() {
+            // `new_lines` counts the lines before this one in the chunk, so the
+            // record sits at start_line + new_lines (0-based) — +1 for the
+            // 1-based number a reader seeks to.
+            let line_no = start_line + new_lines + 1;
+            new_lines += 1;
             if line.trim().is_empty() {
-                new_lines += 1;
                 continue;
             }
-
-            let parsed: Value = match serde_json::from_str(line) {
-                Ok(v) => v,
-                Err(_) => {
-                    new_lines += 1;
-                    continue;
-                }
+            let Ok(parsed) = serde_json::from_str::<Value>(line) else {
+                continue;
             };
-
             let text = extract_searchable_text(&parsed);
             if !text.is_empty() {
+                rows.push((text, line_no));
+            }
+        }
+
+        Ok(Some(NewRows {
+            jsonl_path: jsonl_path.to_string(),
+            session_id: session_id.to_string(),
+            mtime_ms,
+            from,
+            // What we actually folded — NOT file_size. A half-flushed tail
+            // record leaves this short of the file end on purpose, so the
+            // next pass re-reads it once it is terminated.
+            byte_offset: start_offset + consumed as i64,
+            line_count: start_line + new_lines,
+            rows,
+        }))
+    }
+
+    /// Write several transcripts' new rows in one commit, all or nothing.
+    ///
+    /// The FTS inserts all come first: SQLite may open a statement savepoint
+    /// for a write to the plain tables, and FTS5 answers a savepoint by
+    /// flushing what it has gathered into a segment of its own.
+    fn write_new(&self, batch: &[NewRows]) -> Result<(), String> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
+            .map_err(|e| format!("tx: {e}"))?;
+
+        // Another process may have indexed the same transcript since it was
+        // read (`fleet mcp` does before a search). Its rows are in; adding
+        // ours would list them twice.
+        let mut current: Vec<&NewRows> = Vec::with_capacity(batch.len());
+        for new in batch {
+            let stored: Option<(i64, i64)> = tx
+                .query_row(
+                    "SELECT byte_offset, line_count FROM index_meta WHERE jsonl_path = ?1",
+                    params![new.jsonl_path],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| format!("meta recheck: {e}"))?;
+            if stored == new.from {
+                current.push(new);
+            }
+        }
+
+        if current.iter().any(|new| !new.rows.is_empty()) {
+            cover_unlisted_rows(&tx, i64::MAX)?;
+        }
+        // This holds the write lock and FTS5 hands out max + 1, so each
+        // transcript's rows are one unbroken run.
+        let mut spans: Vec<(i64, i64, &str)> = Vec::new();
+        for new in &current {
+            let mut first: Option<i64> = None;
+            for (text, line_no) in &new.rows {
                 // `content` is segmented so `unicode61` tokenizes CJK per
                 // character; `raw` keeps the author's exact text so snippets
                 // can be cut from it verbatim (see `build_snippet`).
-                let segmented = segment_cjk(&text);
-                // `new_lines` counts the lines already folded from this chunk,
-                // so the current record sits at start_line + new_lines (0-based)
-                // — +1 for the 1-based number a reader seeks to.
-                let line_no = start_line + new_lines + 1;
                 tx.execute(
                     "INSERT INTO session_fts(session_id, jsonl_path, content, raw, line_no)
                      VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![session_id, jsonl_path, segmented, text, line_no],
+                    params![new.session_id, new.jsonl_path, segment_cjk(text), text, line_no],
                 )
                 .map_err(|e| format!("fts insert: {e}"))?;
-                if first_rowid.is_none() {
-                    first_rowid = Some(tx.last_insert_rowid());
-                }
+                first.get_or_insert(tx.last_insert_rowid());
             }
-
-            new_lines += 1;
+            if let Some(first) = first {
+                spans.push((first, tx.last_insert_rowid(), &new.jsonl_path));
+            }
         }
 
-        // FTS5 hands out max + 1 and the first insert took the write lock, so
-        // this transaction's rows are one unbroken run.
-        if let Some(first) = first_rowid {
-            let last = tx.last_insert_rowid();
-            cover_unlisted_rows(&tx, first)?;
-            add_span(&tx, first, last, jsonl_path)?;
+        for (first, last, path) in spans {
+            add_span(&tx, first, last, path)?;
+        }
+        for new in &current {
+            tx.execute(
+                "INSERT OR REPLACE INTO index_meta(jsonl_path, session_id, mtime_ms, byte_offset, line_count)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    new.jsonl_path,
+                    new.session_id,
+                    new.mtime_ms,
+                    new.byte_offset,
+                    new.line_count,
+                ],
+            )
+            .map_err(|e| format!("meta upsert: {e}"))?;
         }
 
-        // Update metadata.
-        tx.execute(
-            "INSERT OR REPLACE INTO index_meta(jsonl_path, session_id, mtime_ms, byte_offset, line_count)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                jsonl_path,
-                session_id,
-                mtime_ms,
-                // What we actually folded — NOT file_size. A half-flushed tail
-                // record leaves this short of the file end on purpose, so the
-                // next pass re-reads it once it is terminated.
-                start_offset + consumed as i64,
-                start_line + new_lines,
-            ],
-        )
-        .map_err(|e| format!("meta upsert: {e}"))?;
-
-        tx.commit().map_err(|e| format!("commit: {e}"))?;
-
-        Ok(())
+        tx.commit().map_err(|e| format!("commit: {e}"))
     }
 
     /// Remove all indexed data for a session.
@@ -530,13 +614,56 @@ impl SearchIndex {
         Ok(rows.flatten().collect())
     }
 
-    /// Bulk-index a batch of sessions. Called after each scan cycle.
+    /// Index a batch of sessions in as few commits as possible.
     pub fn index_batch(&self, sessions: &[(String, String)]) {
+        let mut gathered: Vec<NewRows> = Vec::new();
+        let mut text = 0usize;
+        // Twice in one commit would be read from the same offset both times.
+        let mut seen: HashSet<&str> = HashSet::new();
         for (path, id) in sessions {
-            if let Err(e) = self.index_session(path, id) {
-                log_debug(&format!("search index error for {path}: {e}"));
+            if !seen.insert(path) {
+                continue;
+            }
+            match self.read_new(path, id) {
+                Ok(Some(new)) => {
+                    text += new.rows.iter().map(|(t, _)| t.len()).sum::<usize>();
+                    gathered.push(new);
+                }
+                Ok(None) => {}
+                Err(e) => log_debug(&format!("search index error for {path}: {e}")),
+            }
+            if text >= MAX_COMMIT_TEXT {
+                self.write_gathered(&gathered);
+                gathered.clear();
+                text = 0;
             }
         }
+        self.write_gathered(&gathered);
+    }
+
+    /// One commit for all of `gathered`; if that fails, one each, so a single
+    /// bad transcript does not keep the others out.
+    fn write_gathered(&self, gathered: &[NewRows]) {
+        if gathered.is_empty() {
+            return;
+        }
+        let Err(e) = self.write_new(gathered) else {
+            return;
+        };
+        log_debug(&format!("search index batch of {} failed: {e}", gathered.len()));
+        if gathered.len() == 1 {
+            return;
+        }
+        for new in gathered {
+            if let Err(e) = self.write_new(std::slice::from_ref(new)) {
+                log_debug(&format!("search index error for {}: {e}", new.jsonl_path));
+            }
+        }
+    }
+
+    /// Index what this process parked with [`defer`]. Call before a search.
+    pub fn index_deferred(&self) {
+        self.index_batch(&take_deferred());
     }
 }
 
@@ -781,6 +908,77 @@ mod tests {
         // A returning transcript is indexed again from the top.
         idx.index_session(a.to_str().unwrap(), "a").unwrap();
         assert_eq!(count(&idx, "SELECT count(*) FROM session_fts"), 9);
+    }
+
+    #[test]
+    fn a_batch_is_one_commit_and_one_segment() {
+        let dir = tempfile::tempdir().unwrap();
+        let idx = SearchIndex::open_at(&dir.path().join("i.db")).unwrap();
+        let paths: Vec<_> = (0..6).map(|i| dir.path().join(format!("{i}.jsonl"))).collect();
+        let pairs: Vec<(String, String)> = paths
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.to_str().unwrap().to_string(), format!("s{i}")))
+            .collect();
+        for round in 0..2 {
+            for (i, p) in paths.iter().enumerate() {
+                append_turn(p, &format!("word{i} round{round}"));
+                append_turn(p, &format!("more{i}"));
+            }
+            idx.index_batch(&pairs);
+            assert_eq!(
+                count(&idx, "SELECT count(DISTINCT segid) FROM session_fts_idx"),
+                round + 1,
+                "each batch must add exactly one FTS segment"
+            );
+        }
+        assert_eq!(count(&idx, "SELECT count(*) FROM session_fts"), 24);
+        assert_eq!(count(&idx, "SELECT sum(line_count) FROM index_meta"), 24);
+        let hits = idx.search("word3", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].session_id, "s3");
+
+        // Spans stay right when several transcripts share a commit.
+        idx.remove_session(&pairs[2].0).unwrap();
+        assert_eq!(count(&idx, "SELECT count(*) FROM session_fts"), 20);
+        assert!(idx.search("word2", 10).unwrap().is_empty());
+        assert_eq!(idx.search("word4", 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn rows_another_process_indexed_first_are_not_added_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("i.db");
+        let (mine, theirs) =
+            (SearchIndex::open_at(&db).unwrap(), SearchIndex::open_at(&db).unwrap());
+        let (a, b) = (dir.path().join("a.jsonl"), dir.path().join("b.jsonl"));
+        append_turn(&a, "apple");
+        append_turn(&b, "banana");
+        let batch: Vec<NewRows> = [(&a, "a"), (&b, "b")]
+            .iter()
+            .map(|(p, id)| mine.read_new(p.to_str().unwrap(), id).unwrap().unwrap())
+            .collect();
+        theirs.index_session(a.to_str().unwrap(), "a").unwrap();
+        mine.write_new(&batch).unwrap();
+        assert_eq!(count(&mine, "SELECT count(*) FROM session_fts"), 2);
+        assert_eq!(mine.search("banana", 5).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_missing_transcript_does_not_keep_the_rest_of_a_batch_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let idx = SearchIndex::open_at(&dir.path().join("i.db")).unwrap();
+        let a = dir.path().join("a.jsonl");
+        append_turn(&a, "apple");
+        let gone = dir.path().join("gone.jsonl");
+        idx.index_batch(&[
+            (gone.to_str().unwrap().to_string(), "gone".into()),
+            (a.to_str().unwrap().to_string(), "a".into()),
+            // Listed twice, indexed once.
+            (a.to_str().unwrap().to_string(), "a".into()),
+        ]);
+        assert_eq!(count(&idx, "SELECT count(*) FROM session_fts"), 1);
+        assert_eq!(idx.search("apple", 5).unwrap().len(), 1);
     }
 
     #[test]

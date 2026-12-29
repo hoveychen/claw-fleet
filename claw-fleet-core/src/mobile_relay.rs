@@ -3863,6 +3863,7 @@ fn serve_session_search(params: &Value) -> Result<Value, String> {
         return Ok(Value::Array(Vec::new()));
     }
     let index = crate::search_index::SearchIndex::open()?;
+    index.index_deferred();
     let hits = index.search(query, limit)?;
     serde_json::to_value(hits).map_err(|e| e.to_string())
 }
@@ -7200,6 +7201,15 @@ mod tests {
             assert_eq!(hits.len(), 1, "distinctive phrase should match one session");
             assert_eq!(hits[0]["sessionId"], "sess-search");
             assert_eq!(hits[0]["jsonlPath"], path);
+
+            // What the indexer has parked is indexed before the search.
+            let parked = write_jsonl(
+                "parked.jsonl",
+                &[json!({"type": "user", "message": {"content": "quixotic walrus"}})],
+            );
+            crate::search_index::defer(&[(parked.clone(), "sess-parked".to_string())]);
+            let data = request_ok("session_search", json!({"query": "quixotic walrus"}));
+            assert_eq!(data[0]["jsonlPath"], parked);
 
             // Queries shorter than 2 chars short-circuit to an empty list
             // (the client-side substring filter handles those).

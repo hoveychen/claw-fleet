@@ -1799,33 +1799,33 @@ fn publish_mobile_decision<T: serde::Serialize>(kind: &str, req: &T, title: Stri
 
 use claw_fleet_core::mobile_relay::{notify_preview, notify_workspace};
 
-/// Dedicated indexer thread. Receives session lists via channel, coalesces
-/// rapid-fire requests, and runs incremental indexing without blocking scan threads.
+/// How long the indexer gathers changes before it commits them. Small commits
+/// are what made the search index write so much (see `search_index::defer`);
+/// a search indexes what is still parked first, so nobody waits for this.
+const INDEX_EVERY: Duration = Duration::from_secs(120);
+
+/// Dedicated indexer thread. Parks every changed transcript as it is reported
+/// and indexes them together every [`INDEX_EVERY`], off the scan threads.
 fn indexer_thread(
     search_index: Arc<Mutex<SearchIndex>>,
     rx: std::sync::mpsc::Receiver<IndexRequest>,
 ) {
-    loop {
-        // Block until the first request arrives.
-        let first = match rx.recv() {
-            Ok(req) => req,
-            Err(_) => break, // channel closed, exit
-        };
+    let mut last_commit: Option<Instant> = None;
+    // Block until a request arrives; a closed channel ends the thread.
+    while let Ok(mut latest) = rx.recv() {
+        claw_fleet_core::search_index::defer(&latest.rows);
 
-        // Drain any additional pending requests (coalescing): the latest full
-        // list wins, partial rounds after it add their rows.
-        let mut latest = first;
-        while let Ok(newer) = rx.try_recv() {
+        // Gather until the next commit is due — at once the first time, to
+        // catch up with whatever was written while Fleet was not running. The
+        // latest full list wins, partial rounds after it add their rows.
+        let due = last_commit.map_or_else(Instant::now, |at| at + INDEX_EVERY);
+        while let Ok(newer) = rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
+            claw_fleet_core::search_index::defer(&newer.rows);
             coalesce_index_requests(&mut latest, newer);
         }
-        {
-            let mut seen = HashSet::new();
-            latest.rows.retain(|(path, _)| seen.insert(path.clone()));
-        }
 
-        // Now do the actual indexing work.
         if let Ok(idx) = search_index.lock() {
-            idx.index_batch(&latest.rows);
+            idx.index_deferred();
 
             // Only a full list can tell which indexed transcripts are gone.
             if latest.full {
@@ -1836,6 +1836,7 @@ fn indexer_thread(
                 }
             }
         }
+        last_commit = Some(Instant::now());
     }
 }
 
@@ -4712,7 +4713,10 @@ impl LocalBackend {
         limit: usize,
     ) -> Vec<crate::search_index::SearchHit> {
         match self.search_index.lock() {
-            Ok(idx) => idx.search(query, limit).unwrap_or_default(),
+            Ok(idx) => {
+                idx.index_deferred();
+                idx.search(query, limit).unwrap_or_default()
+            }
             Err(_) => vec![],
         }
     }
