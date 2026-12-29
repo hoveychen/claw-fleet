@@ -843,6 +843,7 @@ impl HookTail {
                 self.truncate_above,
                 EVENTS_KEEP_LINES,
                 EVENTS_KEEP_MAX_BYTES,
+                Some(without_image_payload),
             ) {
                 Ok(true) => len = fs::metadata(path).map(|m| m.len()).unwrap_or(0),
                 Ok(false) => {}
@@ -1027,14 +1028,34 @@ pub fn maybe_truncate_events_file() {
         EVENTS_MAX_BYTES,
         EVENTS_KEEP_LINES,
         EVENTS_KEEP_MAX_BYTES,
+        Some(without_image_payload),
     ) {
         crate::log_debug(&format!("[hooks] truncate {}: {e}", path.display()));
     }
 }
 
+/// Rewrites one kept line of a truncation; `None` keeps it byte for byte.
+pub(crate) type LineRewrite = fn(&[u8]) -> Option<Vec<u8>>;
+
+/// The event without its base64 image content. A `PostToolUse` of an image
+/// `Read` carries ~0.7 MB of it, which was 98% of the file and a third of what
+/// the desktop wrote (2026-12-29); the event itself is all the readers need.
+/// Records that do not parse (torn by interleaved appends) are left as they are.
+fn without_image_payload(line: &[u8]) -> Option<Vec<u8>> {
+    if line.len() < 64 * 1024 {
+        return None;
+    }
+    let mut v: Value = serde_json::from_slice(line).ok()?;
+    if !crate::jsonl_tail::strip_base64_payloads(&mut v) {
+        return None;
+    }
+    serde_json::to_vec(&v).ok()
+}
+
 /// When `path` is larger than `max_bytes`, replace it with its last
 /// `keep_lines` lines, capped at `keep_max_bytes` and always starting on a
-/// line boundary. Bytes are copied verbatim — no decoding, no reformatting.
+/// line boundary. Lines are copied verbatim — no decoding, no reformatting —
+/// unless `rewrite` answers for one. The caps count bytes before the rewrite.
 ///
 /// The replacement is written to a sibling temp file and renamed over the
 /// original, so a reader never sees a half-written file. An append landing on
@@ -1047,8 +1068,9 @@ pub(crate) fn truncate_to_tail(
     max_bytes: u64,
     keep_lines: usize,
     keep_max_bytes: u64,
+    rewrite: Option<LineRewrite>,
 ) -> std::io::Result<bool> {
-    use std::io::{Read, Seek, SeekFrom};
+    use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 
     const CHUNK: u64 = 64 * 1024;
 
@@ -1100,7 +1122,29 @@ pub(crate) fn truncate_to_tail(
     let result = (|| {
         let mut out = fs::File::create(&tmp)?;
         f.seek(SeekFrom::Start(start))?;
-        std::io::copy(&mut (&mut f).take(len - start), &mut out)?;
+        let mut tail = (&mut f).take(len - start);
+        match rewrite {
+            None => {
+                std::io::copy(&mut tail, &mut out)?;
+            }
+            Some(rewrite) => {
+                let mut tail = BufReader::with_capacity(CHUNK as usize, tail);
+                let mut buffered = std::io::BufWriter::new(&mut out);
+                let mut line = Vec::new();
+                while tail.read_until(b'\n', &mut line)? > 0 {
+                    let body = line.strip_suffix(b"\n").unwrap_or(&line);
+                    match rewrite(body) {
+                        Some(new) => {
+                            buffered.write_all(&new)?;
+                            buffered.write_all(&line[body.len()..])?;
+                        }
+                        None => buffered.write_all(&line)?,
+                    }
+                    line.clear();
+                }
+                buffered.flush()?;
+            }
+        }
         out.sync_all()?;
         fs::rename(&tmp, path)
     })();
@@ -2507,7 +2551,7 @@ mod tests {
         fs::write(&p, &data).unwrap();
         assert!(std::str::from_utf8(&data).is_err());
 
-        assert!(truncate_to_tail(&p, 1024, 100, 1 << 20).unwrap());
+        assert!(truncate_to_tail(&p, 1024, 100, 1 << 20, None).unwrap());
         let got = fs::read(&p).unwrap();
         let want: Vec<u8> = (4_900..5_000)
             .flat_map(|i| format!("{{\"n\":{i}}}\n").into_bytes())
@@ -2520,13 +2564,46 @@ mod tests {
         );
     }
 
+    /// Only the image content goes: every other line, torn ones included, is
+    /// byte-identical, and so is the missing newline of the last record.
+    #[test]
+    fn truncate_drops_image_payloads_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("hooks.jsonl");
+        let img = "iVBORw0KGgo/+9".repeat(10_000);
+        let small = br#"{"b":1,  "a":"spacing kept"}"#.to_vec();
+        let mut torn = format!(r#"{{"tool_response":{{"file":{{"base64":"{img}"#).into_bytes();
+        torn.push(0xE4);
+        let long_text =
+            json!({"tool_response": {"stdout": "some words ".repeat(10_000)}}).to_string();
+        let image = json!({"hook_event_name": "PostToolUse", "session_id": "s1",
+            "tool_response": {"type": "image", "file": {"base64": img, "originalSize": 9}}})
+        .to_string();
+        let lines: Vec<&[u8]> = vec![&small, &torn, long_text.as_bytes(), image.as_bytes(), &small];
+        fs::write(&p, lines.join(&b'\n')).unwrap();
+
+        assert!(truncate_to_tail(&p, 100, 100, 1 << 24, Some(without_image_payload)).unwrap());
+
+        let out = fs::read(&p).unwrap();
+        let got: Vec<&[u8]> = out.split(|b| *b == b'\n').collect();
+        assert_eq!(got.len(), 5);
+        for i in [0, 1, 2, 4] {
+            assert!(got[i] == lines[i], "line {i} changed");
+        }
+        assert!(got[3].len() < 300, "image payload kept");
+        let v: Value = serde_json::from_slice(got[3]).unwrap();
+        assert_eq!(v["session_id"], "s1");
+        assert_eq!(v["tool_response"]["file"]["originalSize"], 9);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "temp file left behind");
+    }
+
     #[test]
     fn truncate_leaves_small_files_alone() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("hooks.jsonl");
         let data = jsonl_with_split_utf8(50);
         fs::write(&p, &data).unwrap();
-        assert!(!truncate_to_tail(&p, data.len() as u64, 10, 1 << 20).unwrap());
+        assert!(!truncate_to_tail(&p, data.len() as u64, 10, 1 << 20, None).unwrap());
         assert_eq!(fs::read(&p).unwrap(), data);
     }
 
@@ -2539,7 +2616,7 @@ mod tests {
             .flat_map(|i| format!("{{\"n\":{i:012}}}\n").into_bytes())
             .collect();
         fs::write(&p, &data).unwrap();
-        assert!(truncate_to_tail(&p, 100, 1_000, 50).unwrap());
+        assert!(truncate_to_tail(&p, 100, 1_000, 50, None).unwrap());
         let got = String::from_utf8(fs::read(&p).unwrap()).unwrap();
         assert_eq!(got, format!("{{\"n\":{:012}}}\n{{\"n\":{:012}}}\n", 98, 99));
     }
@@ -2549,7 +2626,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("hooks.jsonl");
         fs::write(&p, b"a\nb\nc\nd\n{\"partial\"").unwrap();
-        assert!(truncate_to_tail(&p, 4, 2, 1 << 20).unwrap());
+        assert!(truncate_to_tail(&p, 4, 2, 1 << 20, None).unwrap());
         assert_eq!(fs::read(&p).unwrap(), b"d\n{\"partial\"");
     }
 
