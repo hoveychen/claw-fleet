@@ -1,3 +1,4 @@
+use super::quiet_stat::{Probe, QuietStats};
 use super::*;
 
 // ── Scan cache ───────────────────────────────────────────────────────────────
@@ -25,6 +26,8 @@ pub struct ScanCache {
     /// `<id>/subagents` dir → its agent transcripts, keyed on the mtimes of
     /// the dirs they were listed from. See [`list_agent_transcripts`].
     agent_listings: Mutex<HashMap<PathBuf, AgentListing>>,
+    /// `stat` answers for quiet transcripts, in a process that watches them.
+    quiet: QuietStats,
 }
 
 /// One listed `subagents/` dir: the direct `agent-*.jsonl` transcripts, plus
@@ -74,7 +77,16 @@ impl ScanCache {
             incr_cache: Mutex::new(HashMap::new()),
             last_persisted_at: Mutex::new(None),
             agent_listings: Mutex::new(HashMap::new()),
+            quiet: QuietStats::default(),
         }
+    }
+
+    /// Hear from a file watcher on the transcript dirs: `paths` moved, or
+    /// (`None`) something may have been missed. The first call, empty or not,
+    /// is what lets scans stop asking the disk about quiet transcripts — so
+    /// only a process that keeps reporting may make it.
+    pub fn note_changed(&self, paths: Option<&[PathBuf]>) {
+        self.quiet.note_changed(paths);
     }
 
     /// Write `session_cache` to disk now, whatever the throttle says.
@@ -102,11 +114,9 @@ impl ScanCache {
     }
 }
 
-fn dir_mtime(dir: &Path) -> Option<SystemTime> {
-    fs::metadata(dir)
-        .ok()
-        .filter(|m| m.is_dir())
-        .and_then(|m| m.modified().ok())
+fn dir_mtime(probe: Probe, dir: &Path) -> Option<SystemTime> {
+    let facts = probe.facts(dir);
+    facts.mtime.filter(|_| facts.is_dir)
 }
 
 fn jsonl_entries(dir: &Path, keep: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
@@ -129,8 +139,12 @@ fn jsonl_entries(dir: &Path, keep: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
 /// ~10% of a debug-build Claude scan (measured 2026-10-15). A listing is reused
 /// while each dir it came from keeps its mtime, so a quiet dir costs one `stat`
 /// per level instead of a `read_dir`.
-fn list_agent_transcripts(subagents_dir: &Path, scan_cache: &ScanCache) -> Option<Vec<PathBuf>> {
-    let mtime = dir_mtime(subagents_dir)?;
+fn list_agent_transcripts(
+    subagents_dir: &Path,
+    scan_cache: &ScanCache,
+    probe: Probe,
+) -> Option<Vec<PathBuf>> {
+    let mtime = dir_mtime(probe, subagents_dir)?;
     let prev = scan_cache
         .agent_listings
         .lock()
@@ -144,7 +158,7 @@ fn list_agent_transcripts(subagents_dir: &Path, scan_cache: &ScanCache) -> Optio
     };
 
     let wf_dir = subagents_dir.join("workflows");
-    let workflows = dir_mtime(&wf_dir).map(|wf_mtime| {
+    let workflows = dir_mtime(probe, &wf_dir).map(|wf_mtime| {
         let prev_runs = prev.as_ref().and_then(|p| p.workflows.as_ref());
         let run_dirs: Vec<PathBuf> = match prev_runs {
             Some((m, runs)) if *m == wf_mtime => runs.iter().map(|r| r.dir.clone()).collect(),
@@ -155,7 +169,7 @@ fn list_agent_transcripts(subagents_dir: &Path, scan_cache: &ScanCache) -> Optio
         let runs = run_dirs
             .into_iter()
             .filter_map(|dir| {
-                let run_mtime = dir_mtime(&dir)?;
+                let run_mtime = dir_mtime(probe, &dir)?;
                 let cached = prev_runs
                     .and_then(|(_, runs)| runs.iter().find(|r| r.dir == dir))
                     .filter(|r| r.mtime == run_mtime);
@@ -423,8 +437,8 @@ enum CacheLookup {
 
 /// Looks up one entry under the cache lock rather than taking a copy of the
 /// whole cache: a scan used to clone all ~1.5k cached rows up front.
-fn check_session_cache(path: &Path, scan_cache: &ScanCache) -> CacheLookup {
-    let Some(last_modified) = fs::metadata(path).ok().and_then(|m| m.modified().ok()) else {
+fn check_session_cache(path: &Path, scan_cache: &ScanCache, probe: Probe) -> CacheLookup {
+    let Some(last_modified) = probe.facts(path).mtime else {
         return CacheLookup::Miss;
     };
     let Some(mtime_ms) = last_modified
@@ -475,8 +489,8 @@ const MISSING_WS_KEEP_MS: u64 = 24 * 60 * 60 * 1000;
 /// Was `path` (a transcript file, or a subagent dir) touched inside the keep
 /// window? Unreadable metadata counts as stale — the old behaviour was to hide
 /// these outright.
-fn touched_within_keep_window(path: &Path) -> bool {
-    let Ok(modified) = fs::metadata(path).and_then(|m| m.modified()) else {
+fn touched_within_keep_window(probe: Probe, path: &Path) -> bool {
+    let Some(modified) = probe.facts(path).mtime else {
         return false;
     };
     let modified_ms = modified
@@ -497,6 +511,8 @@ struct RegisteredTranscript {
     workspace: Option<String>,
     /// The spawned process, while it runs ([`crate::launch_spec::LaunchSpec::live_pid`]).
     live_pid: Option<u32>,
+    /// Whether answers remembered about its files will do.
+    trust_kept: bool,
 }
 
 /// How long after a spawn a note with no transcript on record is still worth
@@ -512,8 +528,13 @@ const TRANSCRIPT_SEARCH_WINDOW_MS: u64 = 24 * 60 * 60 * 1000;
 /// the spawn is recent, by searching the project dirs — the encoding of a
 /// long workspace path is a hash only Claude Code knows. A found path is
 /// written back so the next scan is a single `stat`.
+///
+/// Sessions that may still be running (a live process, or spawned within
+/// [`TRANSCRIPT_SEARCH_WINDOW_MS`]) and ones outside `projects_dir` are always
+/// looked up on disk; the rest go through `quiet`.
 fn registered_claude_transcripts(
     projects_dir: &Path,
+    quiet: &QuietStats,
 ) -> std::collections::BTreeMap<PathBuf, Vec<RegisteredTranscript>> {
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -523,24 +544,32 @@ fn registered_claude_transcripts(
     let mut groups: std::collections::BTreeMap<PathBuf, Vec<RegisteredTranscript>> =
         Default::default();
     let registry = crate::launch_spec::registry();
+    // The watcher names files by their real path; behind a symlink its reports
+    // would never match the paths asked about here.
+    let watchable = fs::canonicalize(projects_dir).is_ok_and(|real| real == projects_dir);
     for (id, spec) in registry.iter() {
         if spec.source.as_deref() != Some("claude") {
             continue;
         }
         // An incognito session writes under its own config dir.
         let incognito_projects = crate::incognito::projects_dir(id);
+        let recent = spec
+            .last_spawn_at_ms
+            .is_some_and(|t| now_ms.saturating_sub(t) <= TRANSCRIPT_SEARCH_WINDOW_MS);
+        let trust_kept = watchable
+            && !recent
+            && incognito_projects.is_none()
+            && spec.transcript.as_deref().is_none_or(|t| Path::new(t).starts_with(projects_dir));
+        let probe = Probe::new(quiet, trust_kept);
         let projects_dir = incognito_projects.as_deref().unwrap_or(projects_dir);
         let found = match spec.transcript.as_deref() {
-            Some(stored) => Some(PathBuf::from(stored)).filter(|p| p.is_file()),
+            Some(stored) => Some(PathBuf::from(stored)).filter(|p| probe.is_file(p)),
             None => {
                 let guessed = spec
                     .workspace
                     .as_deref()
                     .map(|w| projects_dir.join(encode_workspace_path(w)).join(name_of(&id)))
-                    .filter(|p| p.is_file());
-                let recent = spec
-                    .last_spawn_at_ms
-                    .is_some_and(|t| now_ms.saturating_sub(t) <= TRANSCRIPT_SEARCH_WINDOW_MS);
+                    .filter(|p| probe.is_file(p));
                 let found = guessed.or_else(|| {
                     recent
                         .then(|| {
@@ -570,6 +599,7 @@ fn registered_claude_transcripts(
             transcript,
             workspace: spec.workspace.clone(),
             live_pid,
+            trust_kept: trust_kept && live_pid.is_none(),
         });
     }
     groups
@@ -592,6 +622,7 @@ fn scan_main_transcript(
     path: &Path,
     session_id: &str,
     session_pid: Option<u32>,
+    probe: Probe,
     ctx: &TranscriptCtx,
 ) -> Option<SessionInfo> {
     let pid_precise = session_pid.is_some();
@@ -606,7 +637,7 @@ fn scan_main_transcript(
     };
 
     // Try session cache first (skip re-reading unchanged files).
-    match check_session_cache(path, ctx.scan_cache) {
+    match check_session_cache(path, ctx.scan_cache, probe) {
         CacheLookup::Expired => None,
         CacheLookup::Hit(mut info, age) => {
             age_out_status(&mut info, age);
@@ -669,6 +700,7 @@ fn scan_agent_transcript(
     agent_path: &Path,
     parent_session_id: &str,
     sub_pid: Option<u32>,
+    probe: Probe,
     ctx: &TranscriptCtx,
 ) -> Option<SessionInfo> {
     let agent_id = agent_path
@@ -677,7 +709,7 @@ fn scan_agent_transcript(
         .unwrap_or_default()
         .to_string();
 
-    match check_session_cache(agent_path, ctx.scan_cache) {
+    match check_session_cache(agent_path, ctx.scan_cache, probe) {
         CacheLookup::Expired => None,
         CacheLookup::Hit(mut info, age) => {
             age_out_status(&mut info, age);
@@ -750,7 +782,7 @@ pub fn scan_claude_sessions(claude_dir: &Path, scan_cache: &ScanCache) -> Vec<Se
     // not `projects/`. A `claude` the user opened by hand has no note and is
     // never read.
     let projects_dir = claude_dir.join("projects");
-    let groups = registered_claude_transcripts(&projects_dir);
+    let groups = registered_claude_transcripts(&projects_dir, &scan_cache.quiet);
     // Every slug below decodes against the filesystem; list each level once.
     let _sweep = super::paths::DecodeSweep::begin();
     let mut listed_subagent_dirs: HashSet<PathBuf> = HashSet::new();
@@ -801,12 +833,13 @@ pub fn scan_claude_sessions(claude_dir: &Path, scan_cache: &ScanCache) -> Vec<Se
         for m in &members {
             // Liveness is the launch note's pid (and its start time), per session.
             let live_pid = m.live_pid;
+            let probe = Probe::new(&scan_cache.quiet, m.trust_kept);
 
             // Main session JSONL file. Workspace gone: keep only transcripts
             // still being written to.
             let path = &m.transcript;
-            if !(workspace_missing && !touched_within_keep_window(path))
-                && path.is_file()
+            if !(workspace_missing && !touched_within_keep_window(probe, path))
+                && probe.is_file(path)
                 && path.extension().and_then(|e| e.to_str()) == Some("jsonl")
             {
                 let session_id = path
@@ -814,26 +847,26 @@ pub fn scan_claude_sessions(claude_dir: &Path, scan_cache: &ScanCache) -> Vec<Se
                     .and_then(|s| s.to_str())
                     .unwrap_or_default()
                     .to_string();
-                if let Some(info) = scan_main_transcript(path, &session_id, live_pid, &ctx) {
+                if let Some(info) = scan_main_transcript(path, &session_id, live_pid, probe, &ctx) {
                     sessions.push(info);
                 }
             }
 
             // Subagent directory: <session-uuid>/subagents/agent-*.jsonl
             let sub_root = workspace_dir.join(&m.id);
-            if workspace_missing && !touched_within_keep_window(&sub_root) {
+            if workspace_missing && !touched_within_keep_window(probe, &sub_root) {
                 continue;
             }
-            if !sub_root.is_dir() {
+            if !probe.is_dir(&sub_root) {
                 continue;
             }
             let subagents_dir = sub_root.join("subagents");
-            let Some(agent_paths) = list_agent_transcripts(&subagents_dir, scan_cache) else {
+            let Some(agent_paths) = list_agent_transcripts(&subagents_dir, scan_cache, probe) else {
                 continue;
             };
             listed_subagent_dirs.insert(subagents_dir);
             for agent_path in agent_paths {
-                if let Some(info) = scan_agent_transcript(&agent_path, &m.id, live_pid, &ctx) {
+                if let Some(info) = scan_agent_transcript(&agent_path, &m.id, live_pid, probe, &ctx) {
                     sessions.push(info);
                 }
             }
@@ -872,6 +905,7 @@ pub fn scan_claude_sessions(claude_dir: &Path, scan_cache: &ScanCache) -> Vec<Se
             .lock()
             .unwrap()
             .retain(|k, _| listed_subagent_dirs.contains(k));
+        scan_cache.quiet.sweep();
     }
 
     sort_sessions(&mut sessions);
@@ -1078,6 +1112,8 @@ fn scan_one_path(
             .get(path.to_string_lossy().as_ref())
             .map(|(_, info)| info.workspace_path.clone())
     };
+    // Asked about by name, usually because it just moved: read the disk.
+    let probe = Probe::new(&scan_cache.quiet, false);
     let workspace_path = spec
         .workspace
         .as_deref()
@@ -1090,7 +1126,7 @@ fn scan_one_path(
             TranscriptKind::Main { .. } => path.to_path_buf(),
             TranscriptKind::Agent { parent, .. } => projdir.join(parent),
         };
-        if !touched_within_keep_window(&keep_probe) {
+        if !touched_within_keep_window(probe, &keep_probe) {
             return PathRow::Gone;
         }
     }
@@ -1103,8 +1139,10 @@ fn scan_one_path(
     };
     let live_pid = spec.live_pid();
     let row = match &kind {
-        TranscriptKind::Main { id, .. } => scan_main_transcript(path, id, live_pid, &ctx),
-        TranscriptKind::Agent { parent, .. } => scan_agent_transcript(path, parent, live_pid, &ctx),
+        TranscriptKind::Main { id, .. } => scan_main_transcript(path, id, live_pid, probe, &ctx),
+        TranscriptKind::Agent { parent, .. } => {
+            scan_agent_transcript(path, parent, live_pid, probe, &ctx)
+        }
     };
     match row {
         Some(info) => PathRow::Row(info),
@@ -1606,7 +1644,7 @@ mod agent_listing_tests {
     fn missing_subagents_dir_lists_nothing() {
         let tmp = tempfile::tempdir().unwrap();
         let cache = ScanCache::new();
-        assert!(list_agent_transcripts(&tmp.path().join("subagents"), &cache).is_none());
+        assert!(list_agent_transcripts(&tmp.path().join("subagents"), &cache, Probe::new(&cache.quiet, false)).is_none());
     }
 
     #[test]
@@ -1621,10 +1659,10 @@ mod agent_listing_tests {
         fs::write(run.join("journal.jsonl"), "").unwrap();
         let cache = ScanCache::new();
 
-        let first = list_agent_transcripts(&sub, &cache).unwrap();
+        let first = list_agent_transcripts(&sub, &cache, Probe::new(&cache.quiet, false)).unwrap();
         assert_eq!(sorted_names(first), vec!["agent-a.jsonl", "agent-b.jsonl"]);
         // A second call with nothing changed comes from the cache, unchanged.
-        let again = list_agent_transcripts(&sub, &cache).unwrap();
+        let again = list_agent_transcripts(&sub, &cache, Probe::new(&cache.quiet, false)).unwrap();
         assert_eq!(sorted_names(again), vec!["agent-a.jsonl", "agent-b.jsonl"]);
 
         // New files at each level bump only their own dir's mtime.
@@ -1634,7 +1672,7 @@ mod agent_listing_tests {
         fs::create_dir_all(&run2).unwrap();
         fs::write(run2.join("agent-d.jsonl"), "").unwrap();
         fs::write(sub.join("agent-e.jsonl"), "").unwrap();
-        let after = list_agent_transcripts(&sub, &cache).unwrap();
+        let after = list_agent_transcripts(&sub, &cache, Probe::new(&cache.quiet, false)).unwrap();
         assert_eq!(
             sorted_names(after),
             vec![
@@ -1651,7 +1689,7 @@ mod agent_listing_tests {
         // served from the cache.
         std::thread::sleep(Duration::from_millis(50));
         fs::remove_file(run.join("agent-b.jsonl")).unwrap();
-        let removed = list_agent_transcripts(&sub, &cache).unwrap();
+        let removed = list_agent_transcripts(&sub, &cache, Probe::new(&cache.quiet, false)).unwrap();
         assert!(!sorted_names(removed).contains(&"agent-b.jsonl".to_string()));
     }
 }

@@ -140,6 +140,13 @@ pub trait AgentSource: Send + Sync {
     /// Called once when the process exits cleanly.
     fn flush_caches(&self) {}
 
+    /// Hear from a file watcher on [`watch_paths`](Self::watch_paths): `paths`
+    /// moved, or (`None`) an event may have been lost. A source may stop asking
+    /// the disk about quiet files once it has been called, so only a process
+    /// that reports every change it sees may call it, starting with an empty
+    /// list when the watch is in place.
+    fn note_changed(&self, _paths: Option<&[std::path::PathBuf]>) {}
+
     /// Read messages for a session identified by its path/URI.
     fn get_messages(&self, path: &str) -> Result<Vec<Value>, String>;
 
