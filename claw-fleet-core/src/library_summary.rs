@@ -29,7 +29,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::LazyLock;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -174,8 +174,8 @@ pub fn set_backfill(index: &LibraryIndex, on: bool) -> Result<(), String> {
     index.meta_set("backfill", if on { "1" } else { "0" })
 }
 
-/// Take one call from the shared hourly budget; false when it is spent.
-fn take_budget(index: &LibraryIndex, now: u64) -> Result<bool, String> {
+/// The hourly budget's current window: when it started and what it has used.
+fn budget_window(index: &LibraryIndex, now: u64) -> (u64, u64) {
     let start: u64 = index
         .meta_get("summary_hour_start")
         .and_then(|v| v.parse().ok())
@@ -184,11 +184,20 @@ fn take_budget(index: &LibraryIndex, now: u64) -> Result<bool, String> {
         .meta_get("summary_hour_count")
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
-    let (start, used) = if now.saturating_sub(start) >= 3_600_000 {
+    if now.saturating_sub(start) >= 3_600_000 {
         (now, 0)
     } else {
         (start, used)
-    };
+    }
+}
+
+fn budget_left(index: &LibraryIndex, now: u64) -> bool {
+    budget_window(index, now).1 < MAX_PER_HOUR
+}
+
+/// Take one call from the shared hourly budget; false when it is spent.
+fn take_budget(index: &LibraryIndex, now: u64) -> Result<bool, String> {
+    let (start, used) = budget_window(index, now);
     if used >= MAX_PER_HOUR {
         return Ok(false);
     }
@@ -1293,6 +1302,58 @@ pub fn restore_summaries_in(roots: &Roots, backup: &std::path::Path) -> Result<u
 
 static WORKER: AtomicBool = AtomicBool::new(false);
 
+/// Longest the worker sits out while nothing changes: the bound on noticing a
+/// retry or claim that came due, a fresh hourly budget, or a provider switch.
+const IDLE_PASS_INTERVAL: Duration = Duration::from_secs(600);
+
+/// What the last pass left behind.
+struct LastPass {
+    at: Instant,
+    /// [`change_count`](crate::json_dir_cache::change_count) of the stores
+    /// before the pass read them; `None` when they are not watched.
+    changes: Option<u64>,
+    /// It ran out of work, rather than out of its share of time or calls.
+    settled: bool,
+}
+
+/// Whether a pass could find anything the last one did not. Each pass opens
+/// the 66 MB index and stats every item of three stores, which was ~14% of
+/// what the desktop read while nothing in them had changed (2026-12-29).
+/// Unwatched stores (`fleet serve`) are always looked at.
+fn pass_due(last: Option<&LastPass>, changes: Option<u64>, now: Instant) -> bool {
+    match last {
+        Some(l) if l.settled && changes.is_some() && l.changes == changes => {
+            now.saturating_duration_since(l.at) >= IDLE_PASS_INTERVAL
+        }
+        _ => true,
+    }
+}
+
+/// Whether a call could be made right now for something still due.
+fn work_left(index: &LibraryIndex) -> bool {
+    let now = now_ms();
+    budget_left(index, now)
+        && due(index, now, PER_PASS).is_ok_and(|d| d.iter().any(|d| mode_of(d).is_some()))
+}
+
+/// Sync, extract and summarize one batch. Returns whether that was all of it.
+fn worker_pass(roots: &Roots) -> bool {
+    let index = match LibraryIndex::open_at(&crate::library_index::db_path(roots)) {
+        Ok(index) => index,
+        Err(e) => {
+            crate::log_debug(&format!("[library_summary] open index: {e}"));
+            return false;
+        }
+    };
+    let synced = index.sync(roots).is_ok();
+    let extracted = index.extract_pending(roots, EXTRACT_BUDGET);
+    let mut settled = synced && matches!(extracted, Ok(0));
+    if crate::llm_provider::shared_config().provider != "none" {
+        settled &= run_pass(roots, &index, PER_PASS).is_ok() && !work_left(&index);
+    }
+    settled
+}
+
 /// Start the background index + summary worker for this process (once). For
 /// long-lived processes only — the desktop and `fleet serve`.
 pub fn spawn_worker() {
@@ -1301,20 +1362,26 @@ pub fn spawn_worker() {
     }
     std::thread::Builder::new()
         .name("library-summary".into())
-        .spawn(|| loop {
-            if let Ok(roots) = Roots::home() {
-                match LibraryIndex::open_at(&crate::library_index::db_path(&roots)) {
-                    Ok(index) => {
-                        let _ = index.sync(&roots);
-                        let _ = index.extract_pending(&roots, EXTRACT_BUDGET);
-                        if crate::llm_provider::shared_config().provider != "none" {
-                            let _ = run_pass(&roots, &index, PER_PASS);
-                        }
+        .spawn(|| {
+            let mut last: Option<LastPass> = None;
+            loop {
+                if let Ok(roots) = Roots::home() {
+                    let changes = crate::json_dir_cache::change_count(&[
+                        &roots.wiki,
+                        &roots.artifacts,
+                        &crate::library::projects_dir(&roots),
+                    ]);
+                    if pass_due(last.as_ref(), changes, Instant::now()) {
+                        let settled = worker_pass(&roots);
+                        last = Some(LastPass {
+                            at: Instant::now(),
+                            changes,
+                            settled,
+                        });
                     }
-                    Err(e) => crate::log_debug(&format!("[library_summary] open index: {e}")),
                 }
+                std::thread::sleep(PASS_INTERVAL);
             }
-            std::thread::sleep(PASS_INTERVAL);
         })
         .ok();
 }
@@ -1337,6 +1404,37 @@ mod tests {
             },
             ws,
         )
+    }
+
+    #[test]
+    fn a_pass_is_skipped_only_while_watched_stores_are_quiet_and_settled() {
+        let t0 = Instant::now();
+        let soon = t0 + PASS_INTERVAL;
+        let last = |changes, settled| LastPass { at: t0, changes, settled };
+        assert!(pass_due(None, Some(1), t0), "first pass");
+        assert!(!pass_due(Some(&last(Some(1), true)), Some(1), soon));
+        assert!(pass_due(Some(&last(Some(1), true)), Some(2), soon), "something changed");
+        assert!(pass_due(Some(&last(Some(1), false)), Some(1), soon), "work was left");
+        assert!(pass_due(Some(&last(None, true)), None, soon), "not watched");
+        assert!(pass_due(Some(&last(None, true)), Some(1), soon), "watched only since");
+        assert!(pass_due(Some(&last(Some(1), true)), Some(1), t0 + IDLE_PASS_INTERVAL));
+    }
+
+    #[test]
+    fn work_left_follows_the_due_set_and_the_budget() {
+        let tmp = TempDir::new().unwrap();
+        let (roots, ws) = roots(&tmp);
+        wiki::publish_text_in(&roots.wiki, "d", None, "body", &ws, wiki::TextPublishMode::Replace)
+            .unwrap();
+        let idx = LibraryIndex::open_at(&crate::library_index::db_path(&roots)).unwrap();
+        idx.sync(&roots).unwrap();
+        set_backfill(&idx, true).unwrap();
+        assert!(work_left(&idx));
+        for _ in 0..MAX_PER_HOUR {
+            assert!(take_budget(&idx, now_ms()).unwrap());
+        }
+        assert!(!work_left(&idx), "nothing can be done until the next window");
+        assert!(is_due(&idx, "doc", "d"));
     }
 
     #[test]
