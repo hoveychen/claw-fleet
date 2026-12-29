@@ -438,6 +438,20 @@ impl LocalBackend {
             }
         }
 
+        // From here on this watcher reports what moves, so these sources may
+        // stop re-checking quiet files. Not one whose dirs are not all watched.
+        let mut noted_sources: Vec<usize> = Vec::new();
+        for (idx, source) in sources.iter().enumerate() {
+            let paths = source.watch_paths();
+            if matches!(source.watch_strategy(), WatchStrategy::Filesystem)
+                && !paths.is_empty()
+                && paths.iter().all(|p| watched_dirs.contains(p))
+            {
+                source.note_changed(Some(&[]));
+                noted_sources.push(idx);
+            }
+        }
+
         step!("watch paths registered");
 
         // Also watch memory_watch_paths() for every source (filesystem or polling)
@@ -630,6 +644,15 @@ impl LocalBackend {
 
                 match rx.recv_timeout(timeout) {
                     Ok(Ok(event)) => {
+                        // Before any filter below: sources drop what they
+                        // remember about these paths right away, so whichever
+                        // thread scans next reads the disk. The kernel sets
+                        // the rescan flag when it dropped events.
+                        let missed = event.need_rescan();
+                        for idx in noted_sources.iter() {
+                            sources2[*idx]
+                                .note_changed((!missed).then_some(event.paths.as_slice()));
+                        }
                         if !matches!(
                             event.kind,
                             EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
@@ -715,7 +738,12 @@ impl LocalBackend {
                             }
                         }
                     }
-                    Ok(Err(_)) => {} // watch error, ignore
+                    Ok(Err(_)) => {
+                        // Events may have been lost with it.
+                        for idx in noted_sources.iter() {
+                            sources2[*idx].note_changed(None);
+                        }
+                    }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 }

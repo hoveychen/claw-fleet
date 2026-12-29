@@ -411,6 +411,7 @@ pub(crate) mod detect;
 mod kill;
 mod parse;
 mod paths;
+mod quiet_stat;
 mod scan;
 pub mod stats;
 
@@ -3856,6 +3857,71 @@ mod tests {
             !ids.contains(&gone_id),
             "long-idle session whose workspace was deleted must be filtered out: {ids:?}"
         );
+    }
+
+    /// With a watcher reporting, a full scan answers for quiet transcripts from
+    /// memory — and must notice at once when the watcher names one: appended,
+    /// deleted, or given its first subagent.
+    #[test]
+    fn a_watched_scan_follows_quiet_transcripts_through_the_watcher() {
+        use std::time::{Duration, SystemTime};
+        let tmp = tempfile::tempdir().unwrap();
+        // The watcher names real paths; /var is a symlink on macOS.
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let claude_dir = root.join("claude_home");
+        let ws = root.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let proj = claude_dir.join("projects").join(encode_workspace_path(&ws.to_string_lossy()));
+        fs::create_dir_all(&proj).unwrap();
+        let id = "88888888-8888-8888-8888-888888888888";
+        let main = proj.join(format!("{id}.jsonl"));
+        let line = json!({
+            "type": "user",
+            "message": {"role": "user", "content": "hi"},
+            "timestamp": "2026-06-14T00:00:00.000Z"
+        });
+        fs::write(&main, format!("{line}\n")).unwrap();
+        let quiet = |p: &std::path::Path, hours: u64| {
+            let t = SystemTime::now() - Duration::from_secs(hours * 3600);
+            fs::File::options().write(true).open(p).unwrap().set_modified(t).unwrap();
+        };
+        quiet(&main, 5);
+
+        let _home = crate::paths::fleet_home_guard(root.join("fleet_home"));
+        register_claude(id, &proj);
+        // A session spawned today is always checked on disk; make this an old one.
+        let note = crate::launch_spec::spec_dir().unwrap().join(format!("{id}.json"));
+        let mut v: Value = serde_json::from_str(&fs::read_to_string(&note).unwrap()).unwrap();
+        v["lastSpawnAtMs"] = json!(1);
+        fs::write(&note, v.to_string()).unwrap();
+
+        let cache = ScanCache::new();
+        cache.note_changed(Some(&[]));
+        let ids = |cache: &ScanCache| -> Vec<String> {
+            scan_claude_sessions(&claude_dir, cache).into_iter().map(|s| s.id).collect()
+        };
+        assert_eq!(ids(&cache), [id]);
+
+        // Not reported yet: the scan does not go and look.
+        let sub = proj.join(id).join("subagents");
+        fs::create_dir_all(&sub).unwrap();
+        let agent = sub.join("agent-a1.jsonl");
+        fs::write(&agent, format!("{line}\n")).unwrap();
+        assert_eq!(ids(&cache), [id], "a quiet session is answered from memory");
+        cache.note_changed(Some(std::slice::from_ref(&agent)));
+        assert_eq!(ids(&cache).len(), 2, "its first subagent shows once reported");
+
+        quiet(&main, 3);
+        cache.note_changed(Some(std::slice::from_ref(&main)));
+        let rows = scan_claude_sessions(&claude_dir, &cache);
+        let row = rows.iter().find(|s| s.id == id).unwrap();
+        let now = SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+        let age = (now.as_millis() as u64).saturating_sub(row.last_activity_ms);
+        assert!(age < 4 * 3600 * 1000, "the new mtime is picked up: {age}");
+
+        fs::remove_file(&main).unwrap();
+        cache.note_changed(Some(std::slice::from_ref(&main)));
+        assert!(!ids(&cache).contains(&id.to_string()));
     }
 
     /// Regression: Claude Code encodes `/`, `.` AND `_` all to `-` in the

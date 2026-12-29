@@ -438,3 +438,33 @@ fn artifact_hits_carry_the_file_facts_a_thumbnail_needs() {
     let doc = hits.iter().find(|h| h.kind == ITEM_DOC).expect("doc hit");
     assert!(doc.name.is_empty() && doc.size_bytes == 0, "docs carry no file facts");
 }
+
+/// In a process that watches the stores, a sync looks only at what was
+/// reported — and at all of that.
+#[test]
+fn a_watched_sync_looks_only_at_reported_items() {
+    use crate::json_dir_cache::{gate_tree, note_changed};
+    let e = env();
+    let projects = library::projects_dir(&e.roots);
+    fs::create_dir_all(&projects).unwrap();
+    e.publish("alpha", "Alpha", "zebrafish");
+    let art = e.add_file("a.txt", b"axolotl", Some("Report"));
+    for d in [&e.roots.wiki, &e.roots.artifacts, &projects] {
+        gate_tree(d);
+    }
+    let idx = e.index();
+    assert_eq!(idx.sync(&e.roots).unwrap().upserted, 2);
+
+    e.publish("alpha", "Alpha", "quokka");
+    let quiet = idx.sync(&e.roots).unwrap();
+    assert_eq!((quiet.scanned, quiet.upserted, quiet.removed), (2, 0, 0), "nothing reported yet");
+    note_changed(&e.roots.wiki.join("alpha").join("doc.json"));
+    assert_eq!(idx.sync(&e.roots).unwrap().upserted, 1);
+    assert_eq!(idx.search("quokka", &SearchOpts::default()).unwrap().len(), 1);
+
+    // New and removed items are seen from the listing alone.
+    e.publish("beta", "Beta", "narwhal");
+    fs::remove_dir_all(e.roots.artifacts.join(&art.id)).unwrap();
+    let s = idx.sync(&e.roots).unwrap();
+    assert_eq!((s.scanned, s.upserted, s.removed), (2, 1, 1));
+}

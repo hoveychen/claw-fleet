@@ -40,6 +40,7 @@ use crate::agent_source::{AgentSource, ResumeSpec, SpawnSpec, WatchStrategy};
 use crate::session::{SessionInfo, SessionStatus, TurnEnd};
 use crate::session_launch::SpawnSessionResponse;
 
+mod conv_store;
 mod run_cache;
 
 /// Config / `agent_source` / api name of this source.
@@ -662,10 +663,84 @@ fn db_fingerprint(db: &Path) -> [(u64, u64); 2] {
 
 type DbFingerprint = [(u64, u64); 2];
 
+/// What a scan asks the disk about one conversation database.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct ConvFiles {
+    fp: DbFingerprint,
+    created_ms: Option<u64>,
+}
+
+impl ConvFiles {
+    fn stat(db: &Path) -> Self {
+        Self { fp: db_fingerprint(db), created_ms: created_ms(db) }
+    }
+
+    /// Last write to the database or its WAL; `None` when there is neither.
+    fn mtime_ms(&self) -> Option<u64> {
+        Some(self.fp[0].1.max(self.fp[1].1)).filter(|t| *t > 0)
+    }
+}
+
+/// A database untouched this long, in a conversation nothing says is running,
+/// is asked about once per [`CONV_FILES_TTL`] instead of on every 5s scan.
+const CONV_QUIET_MS: u64 = 10 * 60 * 1000;
+/// Mean interval; spread over 0.5–1.5 of it so rechecks do not bunch up.
+const CONV_FILES_TTL: Duration = Duration::from_secs(600);
+
+/// [`ConvFiles::stat`], answered from memory for a quiet conversation whose
+/// index row has not moved. A turn moves the row or has an unfinished Fleet
+/// run (`busy`), and either goes back to the disk.
+fn conv_files(db: &Path, row: &SummaryRow, busy: bool, now: Instant, now_ms: u64) -> ConvFiles {
+    type Kept = HashMap<PathBuf, (SummaryRow, ConvFiles, Instant)>;
+    static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
+    let busy = busy || is_running(row);
+    if !busy {
+        let guard = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((seen, files, until)) = guard.as_ref().and_then(|k| k.get(db)) {
+            if seen == row && *until > now {
+                return *files;
+            }
+        }
+    }
+    let files = ConvFiles::stat(db);
+    let quiet = files.mtime_ms().is_none_or(|t| now_ms.saturating_sub(t) >= CONV_QUIET_MS);
+    let mut guard = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    let kept = guard.get_or_insert_with(HashMap::new);
+    if !busy && quiet {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        db.hash(&mut h);
+        let ttl = CONV_FILES_TTL.mul_f64(0.5 + (h.finish() % 1000) as f64 / 1000.0);
+        kept.insert(db.to_path_buf(), (row.clone(), files, now + ttl));
+    } else {
+        kept.remove(db);
+    }
+    files
+}
+
+fn is_running(row: &SummaryRow) -> bool {
+    row.status.contains("RUNNING") && !row.killed
+}
+
+/// Whether a row's session is certain to be dropped for age
+/// ([`crate::agent_source::drop_aged_out`]), so its database need not be
+/// decoded first: two thirds of the 2 GB a cold scan read on 2026-12-29.
+fn row_is_aged_out(row: &SummaryRow, files: &ConvFiles, runs: &[&RunRecord], now_ms: u64) -> bool {
+    let run_ms = runs.iter().map(|r| r.meta.ended_ms.unwrap_or(now_ms)).max();
+    let last = [row.last_modified_ms, files.mtime_ms(), run_ms].into_iter().flatten().max();
+    !is_running(row)
+        && last.is_some_and(|t| {
+            now_ms.saturating_sub(t) > crate::agent_source::SCAN_MAX_AGE.as_millis() as u64
+        })
+}
+
 /// What the 5s scan and the usage fold read from a
 /// conversation: everything except the decoded message bodies, which hold
 /// base64 images and whole tool outputs and are only needed by the detail view.
-#[derive(Clone, Debug, Default)]
+///
+/// Saved to disk ([`conv_store`]): bump its `FORMAT` when a change here or in
+/// the decoder makes the same database summarize differently.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ConvSummary {
     pub generations: crate::agy_conv::Generations,
     pub tail_turn_ended_ms: Option<u64>,
@@ -693,14 +768,20 @@ const FULL_CONV_CACHE_CAP: usize = 8;
 /// every conversation on each beat. Summaries are kept for every database
 /// (small: usage rows plus one preview); full conversations only in a short
 /// LRU, so resident memory no longer grows with the number of agy sessions.
-#[derive(Default)]
 struct ConvCaches {
-    summaries: HashMap<PathBuf, (DbFingerprint, std::sync::Arc<ConvSummary>)>,
+    summaries: conv_store::Store,
     /// Front = most recently used.
     full: std::collections::VecDeque<(PathBuf, DbFingerprint, std::sync::Arc<crate::agy_conv::Conversation>)>,
 }
 
 impl ConvCaches {
+    fn load() -> Self {
+        Self {
+            summaries: conv_store::Store::load(summaries_path().as_deref()),
+            full: Default::default(),
+        }
+    }
+
     fn full_hit(&mut self, db: &Path, fp: DbFingerprint) -> Option<std::sync::Arc<crate::agy_conv::Conversation>> {
         let pos = self.full.iter().position(|(p, f, _)| p == db && *f == fp)?;
         let entry = self.full.remove(pos)?;
@@ -731,20 +812,41 @@ impl ConvCaches {
 
 static CONV_CACHES: Mutex<Option<ConvCaches>> = Mutex::new(None);
 
+fn summaries_path() -> Option<PathBuf> {
+    crate::session::get_fleet_dir().map(|d| d.join("agy-conv-summaries.json"))
+}
+
+/// Write the decoded summaries out when enough of them are new, or whenever
+/// anything is when `force`d (a clean exit).
+fn save_summaries(force: bool) {
+    let due = CONV_CACHES
+        .lock()
+        .ok()
+        .and_then(|mut g| g.as_mut()?.summaries.take_due(force, Instant::now(), now_ms()));
+    if let (Some(bytes), Some(path)) = (due, summaries_path()) {
+        if let Err(e) = crate::atomic_json::write_atomic(&path, &bytes) {
+            crate::log_debug(&format!("agy: save {}: {e}", path.display()));
+        }
+    }
+}
+
 /// Decode one database. A decode error is logged and reads as an empty
-/// conversation.
-fn decode_conversation(db: &Path, conv: &str) -> crate::agy_conv::Conversation {
-    let decoded = crate::agy_conv::read_conversation(db, conv).unwrap_or_else(|e| {
-        crate::log_debug(&format!("agy: decode {}: {e}", db.display()));
-        crate::agy_conv::Conversation::default()
-    });
+/// conversation; the flag says whether it worked.
+fn decode_conversation(db: &Path, conv: &str) -> (crate::agy_conv::Conversation, bool) {
+    let (decoded, ok) = match crate::agy_conv::read_conversation(db, conv) {
+        Ok(c) => (c, true),
+        Err(e) => {
+            crate::log_debug(&format!("agy: decode {}: {e}", db.display()));
+            (crate::agy_conv::Conversation::default(), false)
+        }
+    };
     if decoded.steps_skipped > 0 || decoded.generations.drifted > 0 {
         crate::log_debug(&format!(
             "agy: {conv}: {} step(s) in an unsupported shape, {} usage row(s) failed the self-check",
             decoded.steps_skipped, decoded.generations.drifted
         ));
     }
-    decoded
+    (decoded, ok)
 }
 
 /// Read (or reuse) one conversation's summary — usage, settled-turn time and
@@ -752,19 +854,22 @@ fn decode_conversation(db: &Path, conv: &str) -> crate::agy_conv::Conversation {
 /// decoded once; if the full conversation is cached (an open detail pane), it
 /// is refreshed from the same decode so the follow does not decode it again.
 pub fn conversation_summary(db: &Path, conv: &str) -> std::sync::Arc<ConvSummary> {
-    let fp = db_fingerprint(db);
-    if let Ok(guard) = CONV_CACHES.lock() {
-        if let Some((cached_fp, s)) = guard.as_ref().and_then(|c| c.summaries.get(db)) {
-            if *cached_fp == fp {
-                return s.clone();
-            }
+    conversation_summary_at(db, conv, db_fingerprint(db))
+}
+
+/// [`conversation_summary`] for a caller that already has the fingerprint.
+fn conversation_summary_at(db: &Path, conv: &str, fp: DbFingerprint) -> std::sync::Arc<ConvSummary> {
+    if let Ok(mut guard) = CONV_CACHES.lock() {
+        if let Some(s) = guard.get_or_insert_with(ConvCaches::load).summaries.get(db, fp) {
+            return s;
         }
     }
-    let full = std::sync::Arc::new(decode_conversation(db, conv));
+    let (full, persist) = decode_conversation(db, conv);
+    let full = std::sync::Arc::new(full);
     let summary = std::sync::Arc::new(ConvSummary::of(&full));
     if let Ok(mut guard) = CONV_CACHES.lock() {
-        let caches = guard.get_or_insert_with(ConvCaches::default);
-        caches.summaries.insert(db.to_path_buf(), (fp, summary.clone()));
+        let caches = guard.get_or_insert_with(ConvCaches::load);
+        caches.summaries.put(db, conv_store::Entry { fp, summary: summary.clone(), persist });
         caches.refresh_full(db, fp, &full);
     }
     summary
@@ -779,12 +884,12 @@ pub fn conversation(db: &Path, conv: &str) -> std::sync::Arc<crate::agy_conv::Co
             return c;
         }
     }
-    let full = std::sync::Arc::new(decode_conversation(db, conv));
+    let (full, persist) = decode_conversation(db, conv);
+    let full = std::sync::Arc::new(full);
     if let Ok(mut guard) = CONV_CACHES.lock() {
-        let caches = guard.get_or_insert_with(ConvCaches::default);
-        caches
-            .summaries
-            .insert(db.to_path_buf(), (fp, std::sync::Arc::new(ConvSummary::of(&full))));
+        let caches = guard.get_or_insert_with(ConvCaches::load);
+        let summary = std::sync::Arc::new(ConvSummary::of(&full));
+        caches.summaries.put(db, conv_store::Entry { fp, summary, persist });
         caches.put_full(db, fp, full.clone());
     }
     full
@@ -1204,6 +1309,14 @@ pub fn build_sessions(
     build_sessions_at(summaries, conversations_dir, runs, is_alive, now_secs())
 }
 
+fn runs_by_key(runs: &[RunRecord]) -> HashMap<String, Vec<&RunRecord>> {
+    let mut by_key: HashMap<String, Vec<&RunRecord>> = HashMap::new();
+    for r in runs {
+        by_key.entry(r.session_key()).or_default().push(r);
+    }
+    by_key
+}
+
 /// Core of [`build_sessions`] with the wall clock injected so the trailing
 /// 5-minute speed window and idle rate silencing are unit-testable.
 fn build_sessions_at(
@@ -1213,18 +1326,18 @@ fn build_sessions_at(
     is_alive: impl Fn(u32) -> bool,
     now_secs: f64,
 ) -> Vec<SessionInfo> {
-    let mut by_key: HashMap<String, Vec<&RunRecord>> = HashMap::new();
-    for r in runs {
-        by_key.entry(r.session_key()).or_default().push(r);
-    }
+    let mut by_key = runs_by_key(runs);
 
     let mut sessions: Vec<SessionInfo> = Vec::new();
     for row in summaries {
         let db = conversations_dir.map(|d| d.join(format!("{}.db", row.conversation_id)));
-        let file_mtime = db.as_deref().and_then(|p| {
-            let wal = p.with_extension("db-wal");
-            mtime_ms(p).max(mtime_ms(&wal))
-        });
+        let busy = by_key
+            .get(&row.conversation_id)
+            .is_some_and(|rs| rs.iter().any(|r| !r.ended()));
+        let files = db
+            .as_deref()
+            .map(|p| conv_files(p, row, busy, Instant::now(), (now_secs * 1000.0) as u64))
+            .unwrap_or_default();
         let parent_session_id = Some(row.parent_conversation_id.trim().to_string())
             .filter(|p| !p.is_empty());
         let is_subagent = parent_session_id.is_some() || row.nesting_depth > 0;
@@ -1236,12 +1349,12 @@ fn build_sessions_at(
             workspace_path: row.workspace_path.clone().unwrap_or_default(),
             ai_title: Some(row.title.trim().to_string()).filter(|t| !t.is_empty()),
             last_message_preview: Some(row.preview.trim().to_string()).filter(|t| !t.is_empty()),
-            last_activity_ms: row.last_modified_ms.or(file_mtime).unwrap_or(0),
-            created_at_ms: db.as_deref().and_then(created_ms).unwrap_or(0),
+            last_activity_ms: row.last_modified_ms.or(files.mtime_ms()).unwrap_or(0),
+            created_at_ms: files.created_ms.unwrap_or(0),
             is_subagent,
             parent_session_id,
             agent_type,
-            status: if row.status.contains("RUNNING") && !row.killed {
+            status: if is_running(row) {
                 SessionStatus::Active
             } else {
                 SessionStatus::Idle
@@ -1249,7 +1362,7 @@ fn build_sessions_at(
             ..Default::default()
         };
         if let Some(db) = db.as_deref() {
-            overlay_conversation(&mut s, &conversation_summary(db, &row.conversation_id), now_secs);
+            overlay_conversation(&mut s, &conversation_summary_at(db, &row.conversation_id, files.fp), now_secs);
         }
         if let Some(rs) = by_key.remove(&row.conversation_id) {
             overlay_runs(&mut s, &rs, &is_alive, (now_secs * 1000.0) as u64);
@@ -2447,9 +2560,10 @@ fn key_of(path: &str) -> &str {
 /// Drop conversations Fleet created internally (e.g. `agy_image` turns) so they
 /// do not pollute the regular `agy` session list.
 fn drop_internal_conversations(sessions: Vec<SessionInfo>) -> Vec<SessionInfo> {
+    let internal = crate::agy_image::internal_conversations();
     sessions
         .into_iter()
-        .filter(|s| !crate::agy_image::is_internal_conversation(&s.id))
+        .filter(|s| !internal.contains(&s.id))
         .collect()
 }
 
@@ -2468,7 +2582,7 @@ impl AgentSource for AgySource {
 
     fn scan_sessions(&self) -> Vec<SessionInfo> {
         let home = agy_home();
-        let summaries = match home.as_ref() {
+        let mut summaries = match home.as_ref() {
             Some(h) => read_summaries(&h.join("conversation_summaries.db")).unwrap_or_else(|e| {
                 crate::log_debug(&format!("agy scan: {e}"));
                 Vec::new()
@@ -2484,13 +2598,29 @@ impl AgentSource for AgySource {
             None => Vec::new(),
         };
         let conversations = home.map(|h| h.join("conversations"));
+        if let Some(dir) = conversations.as_deref() {
+            let by_key = runs_by_key(&runs);
+            let now = now_ms();
+            summaries.retain(|row| {
+                let rs = by_key.get(&row.conversation_id).map(Vec::as_slice).unwrap_or_default();
+                let db = dir.join(format!("{}.db", row.conversation_id));
+                let busy = rs.iter().any(|r| !r.ended());
+                let files = conv_files(&db, row, busy, Instant::now(), now);
+                !row_is_aged_out(row, &files, rs, now)
+            });
+        }
         let sessions = drop_internal_conversations(build_sessions(
             &summaries,
             conversations.as_deref(),
             &runs,
             crate::session::is_process_alive,
         ));
+        save_summaries(false);
         crate::agent_source::drop_aged_out_now(sessions)
+    }
+
+    fn flush_caches(&self) {
+        save_summaries(true);
     }
 
     fn get_messages(&self, path: &str) -> Result<Vec<Value>, String> {
@@ -2952,6 +3082,54 @@ mod tests {
             .contains("Eligibility"));
     }
 
+    #[test]
+    fn a_quiet_database_is_asked_about_again_when_its_row_moves_or_a_run_is_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("c-quiet.db");
+        std::fs::write(&db, b"one").unwrap();
+        let row = SummaryRow { conversation_id: "c-quiet".into(), ..Default::default() };
+        let (now, later) = (Instant::now(), now_ms() + 2 * CONV_QUIET_MS);
+        let first = conv_files(&db, &row, false, now, later);
+        std::fs::write(&db, b"longer").unwrap();
+        assert_eq!(conv_files(&db, &row, false, now, later), first, "answered from memory");
+        assert_eq!(conv_files(&db, &row, true, now, later).fp[0].0, 6, "an open run looks");
+
+        conv_files(&db, &row, false, now, later);
+        std::fs::write(&db, b"longer still").unwrap();
+        let moved = SummaryRow { step_count: 9, ..row.clone() };
+        assert_eq!(conv_files(&db, &moved, false, now, later).fp[0].0, 12);
+        std::fs::write(&db, b"x").unwrap();
+        let expired = now + CONV_FILES_TTL * 2;
+        assert_eq!(conv_files(&db, &moved, false, expired, later).fp[0].0, 1);
+        std::fs::write(&db, b"fresh").unwrap();
+        // Recently written: never kept.
+        conv_files(&db, &row, false, expired, now_ms());
+        std::fs::write(&db, b"fresher").unwrap();
+        assert_eq!(conv_files(&db, &row, false, expired, now_ms()).fp[0].0, 7);
+    }
+
+    #[test]
+    fn only_rows_the_age_filter_would_drop_are_skipped() {
+        let day = 24 * 3600 * 1000;
+        let now = 1_795_000_000_000 + 30 * day;
+        let files = |ms| ConvFiles { fp: [(1, ms), (0, 0)], created_ms: None };
+        let row = |ms| SummaryRow { last_modified_ms: ms, ..Default::default() };
+        let aged = |r: &SummaryRow, f: &ConvFiles, runs: &[&RunRecord]| row_is_aged_out(r, f, runs, now);
+        let old = now - 8 * day;
+        assert!(aged(&row(Some(old)), &files(old), &[]));
+        assert!(aged(&row(None), &files(old), &[]));
+        assert!(!aged(&row(None), &ConvFiles::default(), &[]), "undated rows are listed");
+        assert!(!aged(&row(Some(old)), &files(now - day), &[]), "written since");
+        let mut running = row(Some(old));
+        running.status = "RUNNING".into();
+        assert!(!aged(&running, &files(old), &[]));
+        let mut r = run("r1", old, "");
+        r.meta.ended_ms = Some(old);
+        assert!(aged(&row(Some(old)), &files(old), &[&r]));
+        r.meta.ended_ms = None;
+        assert!(!aged(&row(Some(old)), &files(old), &[&r]), "an open run keeps it");
+    }
+
     /// Reading a WAL-mode database leaves an empty `-wal` behind, and agy
     /// removes it again; neither changes the conversation.
     #[test]
@@ -2967,6 +3145,13 @@ mod tests {
 
         let first = conversation_summary(&db, "c-wal");
         assert!(wal_path(&db).exists(), "the read-only open is what creates it");
+        // Nor is it activity: reading a month-old conversation used to list it
+        // as fresh when agy had recorded no time of its own.
+        let old = SystemTime::now() - Duration::from_secs(30 * 24 * 3600);
+        std::fs::File::options().write(true).open(&db).unwrap().set_modified(old).unwrap();
+        let mtime = ConvFiles::stat(&db).mtime_ms().unwrap();
+        assert!(now_ms() - mtime > 29 * 24 * 3600 * 1000);
+        let first = conversation_summary(&db, "c-wal");
         assert!(std::sync::Arc::ptr_eq(&first, &conversation_summary(&db, "c-wal")));
         std::fs::remove_file(wal_path(&db)).unwrap();
         assert!(std::sync::Arc::ptr_eq(&first, &conversation_summary(&db, "c-wal")));
@@ -2992,7 +3177,8 @@ mod tests {
 
     #[test]
     fn full_conversation_cache_is_bounded_lru() {
-        let mut caches = ConvCaches::default();
+        let mut caches =
+            ConvCaches { summaries: conv_store::Store::load(None), full: Default::default() };
         let fp = [(1, 1), (0, 0)];
         let conv = std::sync::Arc::new(crate::agy_conv::Conversation::default());
         for i in 0..FULL_CONV_CACHE_CAP + 3 {

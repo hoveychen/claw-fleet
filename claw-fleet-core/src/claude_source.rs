@@ -63,6 +63,10 @@ impl AgentSource for ClaudeCodeSource {
         Some(crate::session::scan_claude_paths(&dir, self.scan_cache(), paths))
     }
 
+    fn note_changed(&self, paths: Option<&[std::path::PathBuf]>) {
+        self.scan_cache().note_changed(paths);
+    }
+
     fn flush_caches(&self) {
         // Never scanned means nothing to write; do not load it just for that.
         if let Some(cache) = self.scan_cache.get() {

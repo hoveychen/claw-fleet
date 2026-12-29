@@ -659,6 +659,10 @@ fn for_each_record_on_date(date: &str, mut f: impl FnMut(&DecisionHistoryRecord)
     }
 }
 
+/// How recently a history file must have been written for [`history_files_since`]
+/// to look at it again with no change reported.
+const RECENT_HISTORY: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
 /// The `*.jsonl` files in `dir` last written at or after `start` (all of them
 /// when `None`), by name. In a dir this process watches
 /// (`json_dir_cache::gate_tree`) the mtimes are kept between calls and only
@@ -677,7 +681,7 @@ fn history_files_since(dir: &Path, start: Option<std::time::SystemTime>) -> Vec<
     } else {
         None
     };
-    let mtimes = match known {
+    let mut mtimes = match known {
         Some(m) if listing_fresh(dir) => m,
         known => {
             // An empty map carries nothing over, so a first pass looks at all.
@@ -699,6 +703,17 @@ fn history_files_since(dir: &Path, start: Option<std::time::SystemTime>) -> Vec<
             fresh
         }
     };
+    if gated {
+        // Records are appended in place, so a lost event leaves no trace in the
+        // dir itself. A file still being written to is a recent one: look at
+        // those again whatever was reported.
+        let recent = std::time::SystemTime::now() - RECENT_HISTORY;
+        for (name, (_, mtime)) in mtimes.iter_mut() {
+            if mtime.is_some_and(|m| m >= recent) {
+                *mtime = fs::metadata(dir.join(name)).and_then(|m| m.modified()).ok();
+            }
+        }
+    }
     let out = mtimes
         .iter()
         .filter(|(_, (_, mtime))| !matches!((mtime, start), (Some(m), Some(s)) if *m < s))
@@ -2308,6 +2323,9 @@ mod tests {
         }
         put("old.jsonl", 5);
         crate::json_dir_cache::note_changed(&old);
-        assert_eq!(history_files_since(dir.path(), Some(start)), [old, recent]);
+        assert_eq!(history_files_since(dir.path(), Some(start)), [old.clone(), recent]);
+        // The event for a file written to lately can be lost.
+        put("recent.jsonl", 7200);
+        assert_eq!(history_files_since(dir.path(), Some(start)), [old]);
     }
 }

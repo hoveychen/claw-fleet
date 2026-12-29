@@ -133,6 +133,42 @@ pub fn mark_internal_conversation(conv_id: &str) {
     }
 }
 
+/// Every marked conversation id. The listing is kept while the directory's
+/// mtime stands (and is old enough to trust), so a scan pays one `stat`
+/// rather than one per session.
+pub fn internal_conversations() -> std::sync::Arc<std::collections::HashSet<String>> {
+    use std::collections::HashSet;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, SystemTime};
+    type Listing = (PathBuf, SystemTime, Arc<HashSet<String>>);
+    static KEPT: Mutex<Option<Listing>> = Mutex::new(None);
+
+    let Some(dir) = internal_conv_dir() else {
+        return Arc::default();
+    };
+    let Ok(mtime) = std::fs::metadata(&dir).and_then(|m| m.modified()) else {
+        return Arc::default();
+    };
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((d, t, ids)) = kept.as_ref() {
+        if *d == dir && *t == mtime {
+            return ids.clone();
+        }
+    }
+    let ids: Arc<HashSet<String>> = Arc::new(
+        std::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect(),
+    );
+    // A second marker inside one timestamp tick would not move the mtime.
+    let settled = mtime.elapsed().is_ok_and(|age| age > Duration::from_secs(2));
+    *kept = settled.then(|| (dir, mtime, ids.clone()));
+    ids
+}
+
 /// Whether `conv_id` is an internal image-generation conversation.
 pub fn is_internal_conversation(conv_id: &str) -> bool {
     internal_conv_path(conv_id).is_some_and(|p| p.exists())
@@ -832,6 +868,9 @@ mod tests {
         mark_internal_conversation("conv-internal-1");
         assert!(is_internal_conversation("conv-internal-1"));
         assert!(!is_internal_conversation("../escape"));
+        assert!(internal_conversations().contains("conv-internal-1"));
+        mark_internal_conversation("conv-internal-2");
+        assert_eq!(internal_conversations().len(), 2, "a new marker shows at once");
         let _ = std::fs::remove_dir_all(home.home());
     }
 

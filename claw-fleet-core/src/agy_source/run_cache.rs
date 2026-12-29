@@ -13,7 +13,8 @@
 //! - every record, when the directory itself changed (a run was created,
 //!   removed, or its meta rewritten — writers write-then-rename), when the
 //!   directory's mtime is too recent to trust, or when the last full pass is
-//!   older than [`FULL_EVERY`];
+//!   older than [`FULL_EVERY`] — in that last case minus the ended records
+//!   whose files are all long quiet, which wait [`QUIET_EVERY`];
 //! - otherwise only the records whose turn has not ended. Those are the only
 //!   ones liveness depends on (an ended run never becomes live again; a new
 //!   turn is a new file), and they are the only ones whose `.out`/`.err` still
@@ -35,6 +36,12 @@ use super::{last_non_empty_line, parse_run_output, RunMeta, RunRecord};
 /// Upper bound on how stale an ended record's derived fields (error text,
 /// stderr tail) can get when its files change without the directory changing.
 const FULL_EVERY: Duration = Duration::from_secs(5);
+
+/// An ended record whose files have not moved for this long is re-stamped only
+/// this often while the directory itself stands still. Nothing writes to it any
+/// more, and stamping all of them every 5s was ~4k `stat`s a scan
+/// (2026-12-29). Spread over 0.5–1.5 of it per record.
+const QUIET_EVERY: Duration = Duration::from_secs(600);
 
 /// Files modified this recently are re-read regardless of their stamp.
 const RACY_WINDOW: Duration = Duration::from_secs(2);
@@ -76,6 +83,7 @@ struct Entry {
     /// `None` when the meta did not parse — cached too, so a malformed record
     /// is not re-read every call.
     record: Option<RunRecord>,
+    checked: Instant,
 }
 
 impl Entry {
@@ -101,7 +109,26 @@ impl Entry {
             out,
             err,
             record,
+            checked: Instant::now(),
         }
+    }
+
+    /// Ended, long untouched, and stamped recently enough.
+    fn may_wait(&self, name: &OsString, now: Instant, wall: SystemTime) -> bool {
+        use std::hash::{Hash, Hasher};
+        let quiet = |s: Option<Stamp>| {
+            s.is_none_or(|s| {
+                s.mtime
+                    .and_then(|t| wall.duration_since(t).ok())
+                    .is_some_and(|age| age >= QUIET_EVERY)
+            })
+        };
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        name.hash(&mut h);
+        let every = QUIET_EVERY.mul_f64(0.5 + (h.finish() % 1000) as f64 / 1000.0);
+        self.ended()
+            && [self.json, self.out, self.err].into_iter().all(quiet)
+            && now.saturating_duration_since(self.checked) < every
     }
 
     fn ended(&self) -> bool {
@@ -150,9 +177,9 @@ fn refresh(cache: &mut DirCache, now: Instant, wall: SystemTime) {
     // Stamp the directory *before* listing it: a run created mid-listing then
     // moves the stamp again, and the next call lists once more.
     let dir_stamp = stamp_of(&cache.dir);
-    let full = dir_stamp.is_none()
-        || dir_stamp != cache.dir_stamp
-        || is_racy(dir_stamp, wall)
+    let dir_moved =
+        dir_stamp.is_none() || dir_stamp != cache.dir_stamp || is_racy(dir_stamp, wall);
+    let full = dir_moved
         || cache
             .last_full
             .is_none_or(|t| now.duration_since(t) >= FULL_EVERY);
@@ -173,7 +200,10 @@ fn refresh(cache: &mut DirCache, now: Instant, wall: SystemTime) {
         cache.entries.retain(|k, _| keep.contains(k));
         changed |= cache.entries.len() != before;
         for name in &names {
-            changed |= revalidate(cache, name, wall);
+            if !dir_moved && cache.entries.get(name).is_some_and(|e| e.may_wait(name, now, wall)) {
+                continue;
+            }
+            changed |= revalidate(cache, name, now, wall);
         }
     } else {
         let live: Vec<OsString> = cache
@@ -183,7 +213,7 @@ fn refresh(cache: &mut DirCache, now: Instant, wall: SystemTime) {
             .map(|(k, _)| k.clone())
             .collect();
         for name in &live {
-            changed |= revalidate(cache, name, wall);
+            changed |= revalidate(cache, name, now, wall);
         }
     }
     if changed {
@@ -203,7 +233,7 @@ fn refresh(cache: &mut DirCache, now: Instant, wall: SystemTime) {
 
 /// Re-stamp one record and re-read it if any of its files changed. Returns
 /// whether the cached set changed.
-fn revalidate(cache: &mut DirCache, name: &OsString, wall: SystemTime) -> bool {
+fn revalidate(cache: &mut DirCache, name: &OsString, now: Instant, wall: SystemTime) -> bool {
     let json_path = cache.dir.join(name);
     let json = stamp_of(&json_path);
     if json.is_none() {
@@ -218,11 +248,14 @@ fn revalidate(cache: &mut DirCache, name: &OsString, wall: SystemTime) -> bool {
             && ![json, out, err].into_iter().any(|s| is_racy(s, wall))
     });
     if fresh {
+        if let Some(e) = cache.entries.get_mut(name) {
+            e.checked = now;
+        }
         return false;
     }
-    cache
-        .entries
-        .insert(name.clone(), Entry::load(&json_path, json, out, err));
+    let mut entry = Entry::load(&json_path, json, out, err);
+    entry.checked = now;
+    cache.entries.insert(name.clone(), entry);
     true
 }
 
@@ -358,6 +391,30 @@ mod tests {
         c.dir_stamp = None;
         refresh(&mut c, t0 + Duration::from_millis(20), calm());
         assert_eq!(keys(&c), vec!["conv-b"]);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_quiet_ended_record_is_restamped_every_ten_minutes_or_when_the_dir_moves() {
+        let d = tmp("quiet");
+        let conv = |c: &DirCache| -> Vec<String> {
+            c.snapshot.records.iter().filter_map(|r| r.meta.conversation_id.clone()).collect()
+        };
+        write_run(&d, "a", "conv-a", 2, true, 10);
+        let mut c = fresh_cache(&d);
+        let t0 = Instant::now();
+        refresh(&mut c, t0, calm());
+        // Rewritten in place: only a re-stamp can tell.
+        let meta = fs::read_to_string(d.join("a.json")).unwrap();
+        fs::write(d.join("a.json"), meta.replace("conv-a", "conv-long")).unwrap();
+        refresh(&mut c, t0 + FULL_EVERY * 2, calm());
+        assert_eq!(conv(&c), vec!["conv-a"], "a long-quiet record waits");
+        refresh(&mut c, t0 + QUIET_EVERY * 2, calm());
+        assert_eq!(conv(&c), vec!["conv-long"]);
+        fs::write(d.join("a.json"), &meta).unwrap();
+        c.dir_stamp = None;
+        refresh(&mut c, t0 + QUIET_EVERY * 2 + Duration::from_millis(1), calm());
+        assert_eq!(conv(&c), vec!["conv-a"], "a moved directory re-stamps everything");
         let _ = fs::remove_dir_all(&d);
     }
 

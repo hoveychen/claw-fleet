@@ -815,8 +815,10 @@ fn read_listed(root: &Path, dir: &Path) -> Option<Artifact> {
 
 /// How often a watched store's listing looks at the blobs again for
 /// [`Artifact::drifted`]. A hard-linked blob drifts when its *source* path is
-/// written, which reports nothing under the store.
-const DRIFT_RECHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(300);
+/// written, which reports nothing under the store. Each pass touches every
+/// blob and its source, so the list's badge may lag this long; opening one
+/// artifact ([`get_in`]) always looks.
+const DRIFT_RECHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
 #[derive(Default)]
 struct WatchedListing {

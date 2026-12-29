@@ -24,8 +24,10 @@
 //! semantics.
 
 use serde::{Deserialize, Serialize};
-use std::io::{BufRead, BufReader};
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 /// A sidecar untouched for longer than this is skipped by `parse_sidecar`
 /// without even being opened.
@@ -121,119 +123,154 @@ fn parse_sidecar(path: &Path, want_session: &str) -> Option<LiveThinking> {
         return None;
     }
 
-    let file = std::fs::File::open(path).ok()?;
-    let reader = BufReader::new(file);
+    let mut fold = {
+        let mut folds = FOLDS.lock().unwrap_or_else(|e| e.into_inner());
+        folds
+            .iter()
+            .position(|(p, _)| p == path)
+            .map(|i| folds.remove(i).1)
+            .unwrap_or_default()
+    };
+    // Off the lock: the first read of a sidecar is the whole file.
+    let read = fold.advance(path, want_session);
+    let out = read.ok().and_then(|()| fold.snapshot(want_session, updated_secs_ago));
+    let mut folds = FOLDS.lock().unwrap_or_else(|e| e.into_inner());
+    folds.retain(|(p, _)| p != path);
+    folds.push((path.to_path_buf(), fold));
+    if folds.len() > FOLDS_CAP {
+        folds.remove(0);
+    }
+    out
+}
 
-    let mut file_session: Option<String> = None;
-    // thinking text accumulated per content-block index for the *current*
-    // message; a `message_start` resets it so we only ever surface the latest
-    // turn's reasoning.
-    let mut blocks: std::collections::BTreeMap<i64, String> = std::collections::BTreeMap::new();
-    let mut last_thinking_index: Option<i64> = None;
-    let mut saw_result = false;
+/// How far each sidecar has been read, least recently polled first. The poll
+/// comes every 700ms and a turn's sidecar grows to tens of MB, all of which
+/// used to be read and parsed again each time.
+static FOLDS: Mutex<Vec<(PathBuf, Fold)>> = Mutex::new(Vec::new());
+const FOLDS_CAP: usize = 64;
 
-    for line in reader.lines() {
-        let line = match line {
-            Ok(l) => l,
-            Err(_) => break,
-        };
-        if line.trim().is_empty() {
-            continue;
+/// What the lines of one sidecar read so far add up to.
+#[derive(Default)]
+struct Fold {
+    file_id: u64,
+    /// Bytes consumed, always at a line start.
+    offset: u64,
+    file_session: Option<String>,
+    /// Thinking text per content-block index for the *current* message; a
+    /// `message_start` resets it so we only ever surface the latest turn's
+    /// reasoning.
+    blocks: BTreeMap<i64, String>,
+    last_thinking_index: Option<i64>,
+    saw_result: bool,
+}
+
+impl Fold {
+    /// Read the complete lines added since the last call. The whole file is a
+    /// single session's stream, so one that names another session than
+    /// `want_session` is not read past the line that says so.
+    fn advance(&mut self, path: &Path, want_session: &str) -> std::io::Result<()> {
+        let mut file = std::fs::File::open(path)?;
+        let meta = file.metadata()?;
+        #[cfg(unix)]
+        let file_id = std::os::unix::fs::MetadataExt::ino(&meta);
+        #[cfg(not(unix))]
+        let file_id = 0;
+        if file_id != self.file_id || meta.len() < self.offset {
+            *self = Fold { file_id, ..Default::default() };
         }
-        let v: serde_json::Value = match serde_json::from_str(&line) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-
-        // Recover the session id from the first event that stamps it. The whole
-        // file is a single session's stream, so once we know it isn't the one
-        // we're after we can stop immediately instead of reading to EOF.
-        if file_session.is_none() {
-            if let Some(sid) = v.get("session_id").and_then(|s| s.as_str()) {
-                if sid != want_session {
-                    return None;
-                }
-                file_session = Some(sid.to_string());
+        if meta.len() == self.offset {
+            return Ok(());
+        }
+        file.seek(SeekFrom::Start(self.offset))?;
+        let mut reader = BufReader::new(file);
+        let mut line = Vec::new();
+        while self.file_session.as_deref().is_none_or(|s| s == want_session) {
+            line.clear();
+            let n = reader.read_until(b'\n', &mut line)?;
+            // A line still being written is left for the next poll.
+            if line.last() != Some(&b'\n') {
+                break;
             }
+            self.offset += n as u64;
+            self.apply(&line);
         }
+        Ok(())
+    }
 
-        let ty = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
-        match ty {
-            "result" => saw_result = true,
-            "stream_event" => {
-                let event = match v.get("event") {
-                    Some(e) => e,
-                    None => continue,
-                };
-                let etype = event.get("type").and_then(|t| t.as_str()).unwrap_or("");
-                match etype {
-                    "message_start" => {
-                        // New assistant message → drop prior turn's blocks.
-                        blocks.clear();
-                        last_thinking_index = None;
-                        saw_result = false;
-                    }
-                    // The assistant message is complete, so its reasoning is no
-                    // longer streaming: from here until the next `message_start`
-                    // the agent is running tools. stream-json only emits
-                    // `message_stop` nested inside a `stream_event`, never at the
-                    // top level, so without this arm a tool call kept reporting
-                    // `streaming` and the stale block hid the working indicator.
-                    "message_stop" => saw_result = true,
-                    "content_block_start" => {
-                        let idx = event.get("index").and_then(|i| i.as_i64()).unwrap_or(0);
-                        let is_thinking = event
-                            .get("content_block")
-                            .and_then(|b| b.get("type"))
-                            .and_then(|t| t.as_str())
-                            == Some("thinking");
-                        if is_thinking {
-                            blocks.entry(idx).or_default();
-                            last_thinking_index = Some(idx);
-                        }
-                    }
-                    "content_block_delta" => {
-                        let delta = match event.get("delta") {
-                            Some(d) => d,
-                            None => continue,
-                        };
-                        if delta.get("type").and_then(|t| t.as_str()) == Some("thinking_delta") {
-                            let idx = event.get("index").and_then(|i| i.as_i64()).unwrap_or(0);
-                            if let Some(chunk) = delta.get("thinking").and_then(|t| t.as_str()) {
-                                blocks.entry(idx).or_default().push_str(chunk);
-                                last_thinking_index = Some(idx);
-                            }
-                        }
-                    }
-                    _ => {}
+    fn apply(&mut self, line: &[u8]) {
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(line) else {
+            return;
+        };
+        if self.file_session.is_none() {
+            self.file_session =
+                v.get("session_id").and_then(|s| s.as_str()).map(str::to_string);
+        }
+        match v.get("type").and_then(|t| t.as_str()) {
+            Some("result") => self.saw_result = true,
+            Some("stream_event") => {
+                if let Some(event) = v.get("event") {
+                    self.apply_event(event);
                 }
             }
             _ => {}
         }
     }
 
-    let file_session = file_session?;
-    if file_session != want_session {
-        return None;
+    fn apply_event(&mut self, event: &serde_json::Value) {
+        let index = || event.get("index").and_then(|i| i.as_i64()).unwrap_or(0);
+        match event.get("type").and_then(|t| t.as_str()).unwrap_or("") {
+            "message_start" => {
+                // New assistant message → drop prior turn's blocks.
+                self.blocks.clear();
+                self.last_thinking_index = None;
+                self.saw_result = false;
+            }
+            // The assistant message is complete, so its reasoning is no
+            // longer streaming: from here until the next `message_start`
+            // the agent is running tools. stream-json only emits
+            // `message_stop` nested inside a `stream_event`, never at the
+            // top level, so without this arm a tool call kept reporting
+            // `streaming` and the stale block hid the working indicator.
+            "message_stop" => self.saw_result = true,
+            "content_block_start" => {
+                let is_thinking = event
+                    .get("content_block")
+                    .and_then(|b| b.get("type"))
+                    .and_then(|t| t.as_str())
+                    == Some("thinking");
+                if is_thinking {
+                    self.blocks.entry(index()).or_default();
+                    self.last_thinking_index = Some(index());
+                }
+            }
+            "content_block_delta" => {
+                let Some(delta) = event.get("delta") else { return };
+                if delta.get("type").and_then(|t| t.as_str()) == Some("thinking_delta") {
+                    if let Some(chunk) = delta.get("thinking").and_then(|t| t.as_str()) {
+                        self.blocks.entry(index()).or_default().push_str(chunk);
+                        self.last_thinking_index = Some(index());
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
-    let thinking = last_thinking_index
-        .and_then(|idx| blocks.get(&idx).cloned())
-        .unwrap_or_default();
-
-    // `updated_secs_ago` was computed up front for the stale-skip gate; reuse it
-    // rather than `stat`-ing a second time.
-
-    // Still streaming if we never saw the terminal result and the file was
-    // touched within the streaming window.
-    let streaming = !saw_result && updated_secs_ago < 120.0;
-
-    Some(LiveThinking {
-        session_id: file_session,
-        thinking,
-        streaming,
-        updated_secs_ago,
-    })
+    fn snapshot(&self, want_session: &str, updated_secs_ago: f64) -> Option<LiveThinking> {
+        let session_id = self.file_session.clone().filter(|s| s == want_session)?;
+        let thinking = self
+            .last_thinking_index
+            .and_then(|idx| self.blocks.get(&idx).cloned())
+            .unwrap_or_default();
+        Some(LiveThinking {
+            session_id,
+            thinking,
+            // Still streaming if we never saw the terminal result and the file
+            // was touched within the streaming window.
+            streaming: !self.saw_result && updated_secs_ago < 120.0,
+            updated_secs_ago,
+        })
+    }
 }
 
 /// Age past which a sidecar is eligible for reclaiming by [`spawn_prune_loop`].
@@ -465,6 +502,44 @@ mod tests {
         let path = write_sidecar(&tmp, "pid-4.jsonl", &resumed);
         assert!(parse_sidecar(&path, "m").unwrap().streaming, "next message streams again");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_growing_sidecar_is_read_from_where_the_last_poll_stopped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let delta = |t: &str| {
+            format!(
+                r#"{{"type":"stream_event","event":{{"type":"content_block_delta","index":0,"delta":{{"type":"thinking_delta","thinking":"{t}"}}}},"session_id":"g"}}"#
+            )
+        };
+        let path = write_sidecar(tmp.path(), "pid-6.jsonl", &[&delta("one")]);
+        let append = |bytes: &str| {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(bytes.as_bytes()).unwrap();
+        };
+        let thinking = || parse_sidecar(&path, "g").unwrap().thinking;
+        assert_eq!(thinking(), "one");
+        assert_eq!(thinking(), "one", "polling again adds nothing");
+
+        // Blank out what was already read, keeping its length: a re-read from
+        // the top would lose "one".
+        let len = std::fs::metadata(&path).unwrap().len() as usize;
+        let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let mut blank = vec![b' '; len - 1];
+        blank.push(b'\n');
+        (&f).write_all(&blank).unwrap();
+
+        let next = delta(" two");
+        append(&next[..20]);
+        assert_eq!(thinking(), "one", "half a line waits");
+        append(&format!("{}\n", &next[20..]));
+        assert_eq!(thinking(), "one two");
+        assert!(parse_sidecar(&path, "other").is_none());
+        assert_eq!(thinking(), "one two", "a poll for another session loses nothing");
+
+        // A file that shrank is another stream: start over.
+        std::fs::write(&path, format!("{}\n", delta("new"))).unwrap();
+        assert_eq!(thinking(), "new");
     }
 
     #[test]

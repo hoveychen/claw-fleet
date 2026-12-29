@@ -1332,7 +1332,7 @@ fn normalize_tool_use(raw_name: &str, raw_input: Value) -> (String, Value) {
 // ── gen_metadata (usage) ─────────────────────────────────────────────────────
 
 /// One model generation's usage.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Generation {
     /// Dedup key: the response id, else `<conv>#<idx>`.
     pub key: String,
@@ -1348,7 +1348,7 @@ pub struct Generation {
 }
 
 /// Generations read from one database.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Generations {
     pub rows: Vec<Generation>,
     /// Rows dropped by the `#3 == #9 + #10` self-check (layout drift).
