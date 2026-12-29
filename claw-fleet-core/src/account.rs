@@ -256,9 +256,33 @@ fn save_snapshots_to(path: &std::path::Path, entries: &[SnapshotEntry]) {
 /// Minimum gap between two persisted samples. `fetch_account_info` is called on
 /// demand (usage panel, mobile relay, CLI) as often as every ~10s; without this
 /// throttle every call appended a snapshot, storming the file (~422 points/hour)
-/// and multiplying torn-write collisions. Kept well below the background
-/// sampler's 10-min cadence so its ticks are never the ones dropped.
-const MIN_APPEND_INTERVAL_MS: i64 = 60 * 1000;
+/// and multiplying torn-write collisions. Each append reads and rewrites the
+/// whole ~3 MB file, so it is as long as it can be while staying below the
+/// background sampler's 10-min cadence, whose ticks must not be the ones
+/// dropped. The readings in between live in [`LATEST_SAMPLE`].
+const MIN_APPEND_INTERVAL_MS: i64 = 9 * 60 * 1000;
+
+/// The newest reading this process fetched, persisted or not. Auto-resume and
+/// the quota check need the current figure, not the last one written.
+static LATEST_SAMPLE: std::sync::Mutex<Option<UsageHistoryPoint>> = std::sync::Mutex::new(None);
+
+fn note_latest_sample(sample: &SnapshotEntry) {
+    let mut latest = LATEST_SAMPLE.lock().unwrap_or_else(|e| e.into_inner());
+    if latest.as_ref().is_none_or(|l| l.ts <= sample.ts) {
+        *latest = latest_of(std::slice::from_ref(sample));
+    }
+}
+
+/// The newer of the last persisted snapshot and this process's last reading.
+fn newer_of(
+    persisted: Option<UsageHistoryPoint>,
+    in_memory: Option<UsageHistoryPoint>,
+) -> Option<UsageHistoryPoint> {
+    match (persisted, in_memory) {
+        (Some(p), Some(m)) => Some(if m.ts > p.ts { m } else { p }),
+        (p, m) => p.or(m),
+    }
+}
 
 /// Append one usage sample to the on-disk history at `path`, prune, persist, and
 /// return the resulting history (the caller uses it to compute prev-period
@@ -267,23 +291,35 @@ const MIN_APPEND_INTERVAL_MS: i64 = 60 * 1000;
 /// is left untouched, and a corrupt file is backed up (see
 /// `load_snapshots_result_from`). Throttled: samples closer together than
 /// `MIN_APPEND_INTERVAL_MS` are not written.
-fn append_sample(path: &std::path::Path, sample: SnapshotEntry, now_ms: i64) -> Vec<SnapshotEntry> {
+fn append_sample(
+    path: &std::path::Path,
+    sample: SnapshotEntry,
+    now_ms: i64,
+) -> std::sync::Arc<Vec<SnapshotEntry>> {
+    let too_soon = |history: &[SnapshotEntry]| {
+        let last_ts = history.iter().map(|e| e.ts).max().unwrap_or(i64::MIN);
+        now_ms.saturating_sub(last_ts) < MIN_APPEND_INTERVAL_MS
+    };
+    // Most calls are throttled; settle those on the parsed copy.
+    let cached = SNAPSHOT_CACHE.load(path).0;
+    if too_soon(&cached) {
+        return cached;
+    }
     let mut history = match load_snapshots_result_from(path) {
         SnapshotLoad::Loaded(v) => v,
         // Couldn't read the file — skip persisting so we never overwrite bytes we
         // failed to read. Hand back just the current sample so the caller's
         // prev-period lookup still sees this reading.
-        SnapshotLoad::Unreadable => return vec![sample],
+        SnapshotLoad::Unreadable => return vec![sample].into(),
     };
-    let last_ts = history.iter().map(|e| e.ts).max().unwrap_or(i64::MIN);
-    if now_ms.saturating_sub(last_ts) < MIN_APPEND_INTERVAL_MS {
-        // Too soon since the last sample — keep the current history, don't write.
-        return history;
+    if too_soon(&history) {
+        // Another process appended in between — keep its history, don't write.
+        return history.into();
     }
     history.push(sample);
     prune_old_snapshots(&mut history, now_ms);
     save_snapshots_to(path, &history);
-    history
+    history.into()
 }
 
 fn period_ms(metric: &str) -> i64 {
@@ -822,9 +858,10 @@ async fn fetch_account_info_uncached() -> Result<AccountInfo, String> {
             })
             .collect(),
     };
+    note_latest_sample(&sample);
     let history = match snapshot_path() {
         Some(p) => append_sample(&p, sample, now_ms),
-        None => vec![sample],
+        None => vec![sample].into(),
     };
 
     if let Some(ref mut s) = five_hour {
@@ -905,8 +942,8 @@ fn latest_of(history: &[SnapshotEntry]) -> Option<UsageHistoryPoint> {
         })
 }
 
-/// The most recent usage snapshot the background sampler has persisted, read
-/// straight off disk with **no network call**. `ts` is the sample time in epoch
+/// The most recent usage reading — this process's own last fetch, or the last
+/// persisted snapshot if that is newer — with **no network call**. `ts` is the sample time in epoch
 /// ms so callers can reject a stale reading; the utilization fields are the
 /// 0–1 fraction (same convention as `load_usage_history`, NOT the 0–100 the
 /// Anthropic API hands back — `normalize_snap` has already divided).
@@ -917,7 +954,11 @@ fn latest_of(history: &[SnapshotEntry]) -> Option<UsageHistoryPoint> {
 /// ticker runs every 30s — hitting the usage API from that hot loop would be a
 /// request amplifier for no benefit.
 pub fn latest_usage_snapshot() -> Option<UsageHistoryPoint> {
-    latest_of(&load_snapshots())
+    let in_memory = LATEST_SAMPLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    newer_of(latest_of(&load_snapshots()), in_memory)
 }
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1110,6 +1151,18 @@ mod tests {
             "a sample past the min interval must be appended"
         );
         assert_eq!(load_snapshots_from(&path).len(), 2);
+    }
+
+    /// A throttled reading must still reach auto-resume: the persisted history
+    /// may be up to nine minutes behind.
+    #[test]
+    fn the_newer_of_disk_and_memory_is_served() {
+        let at = |ts| latest_of(&[snap_at(ts)]);
+        assert_eq!(newer_of(at(1), at(2)).unwrap().ts, 2);
+        assert_eq!(newer_of(at(3), at(2)).unwrap().ts, 3, "another process wrote later");
+        assert_eq!(newer_of(None, at(2)).unwrap().ts, 2);
+        assert_eq!(newer_of(at(1), None).unwrap().ts, 1);
+        assert!(newer_of(None, None).is_none());
     }
 
     #[test]

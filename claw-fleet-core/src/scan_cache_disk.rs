@@ -114,6 +114,10 @@ pub fn save(cache: &HashMap<String, (u64, SessionInfo)>) -> io::Result<()> {
     };
     let json = serde_json::to_string(&disk).map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
 
+    // A flush on exit can overlap the scan's background save; both use one
+    // temp file.
+    static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = p.with_extension("json.tmp");
     fs::write(&tmp, json.as_bytes())?;
     fs::rename(&tmp, &p)?;
@@ -334,5 +338,35 @@ mod tests {
             guard.get("/seed/path.jsonl").map(|(_, i)| i.id.clone()),
             Some("seed".into())
         );
+    }
+}
+
+#[cfg(test)]
+mod persist_tests {
+    use crate::session::{fleet_home_lock, ScanCache, SessionInfo};
+
+    #[test]
+    fn persist_writes_rows_the_throttle_would_hold_back() {
+        let _g = fleet_home_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let prev = std::env::var_os("FLEET_HOME");
+        unsafe { std::env::set_var("FLEET_HOME", tmp.path()) };
+
+        let cache = ScanCache::new();
+        // Just saved: a scan would now wait out the whole interval.
+        *cache.last_persisted_at.lock().unwrap() = Some(std::time::Instant::now());
+        cache
+            .session_cache
+            .lock()
+            .unwrap()
+            .insert("/x/s.jsonl".into(), (7, SessionInfo::default()));
+        cache.persist().unwrap();
+        let loaded = super::load();
+
+        match prev {
+            Some(v) => unsafe { std::env::set_var("FLEET_HOME", v) },
+            None => unsafe { std::env::remove_var("FLEET_HOME") },
+        }
+        assert_eq!(loaded.get("/x/s.jsonl").map(|(m, _)| *m), Some(7));
     }
 }

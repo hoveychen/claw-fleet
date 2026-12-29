@@ -157,7 +157,7 @@ pub fn maybe_truncate_timing_file() {
     let Some(path) = hook_timing_path() else {
         return;
     };
-    let _ = crate::hooks::truncate_to_tail(&path, MAX_BYTES, KEEP_LINES, KEEP_MAX_BYTES);
+    let _ = crate::hooks::truncate_to_tail(&path, MAX_BYTES, KEEP_LINES, KEEP_MAX_BYTES, None);
 }
 
 #[cfg(test)]

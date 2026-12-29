@@ -307,11 +307,20 @@ struct Gate {
     /// Bumped by every full listing, so a value derived from a listing can be
     /// cached against it (see [`listing_generation`]).
     generation: u64,
+    /// How many changes were reported, ever (see [`change_count`]).
+    changes: u64,
 }
 
 impl Gate {
     /// Record a change reported at `path`, if it can matter to this dir.
     fn note(&mut self, path: &Path) {
+        // Counting one that turns out not to matter only costs a reader a look.
+        if std::iter::once(&self.dir)
+            .chain(&self.aliases)
+            .any(|d| path.starts_with(d) || d.starts_with(path))
+        {
+            self.changes += 1;
+        }
         for d in std::iter::once(&self.dir).chain(&self.aliases) {
             if path == d {
                 self.relist = true;
@@ -397,12 +406,16 @@ pub fn gateable_dirs() -> Vec<PathBuf> {
 }
 
 /// The dirs worth gating as [trees](gate_tree): the artifact store, whose
-/// metadata sits one level down, and the decision history, which is `*.jsonl`
-/// appended in place.
+/// metadata sits one level down, the decision history, which is `*.jsonl`
+/// appended in place, and the other two stores the library index is built from
+/// (see `library_summary::spawn_worker`).
 pub fn gateable_trees() -> Vec<PathBuf> {
+    let library = crate::library::Roots::home().ok();
     [
         crate::artifacts::artifacts_dir(),
         crate::decision_history::history_dir(),
+        library.as_ref().map(|r| r.wiki.clone()),
+        library.as_ref().map(crate::library::projects_dir),
     ]
     .into_iter()
     .flatten()
@@ -446,6 +459,7 @@ fn add_gate(dir: &Path, tree: bool) {
         last_full: None,
         dir_mtime: None,
         generation: 0,
+        changes: 0,
     });
 }
 
@@ -471,7 +485,19 @@ pub fn note_changed(path: &Path) {
 pub fn note_all_changed() {
     for g in GATES.lock().unwrap().iter_mut() {
         g.dirty = true;
+        g.changes += 1;
     }
+}
+
+/// How many changes were reported under `dirs` together, or `None` when any of
+/// them is not watched. Equal counts from two calls mean nothing was reported
+/// in between — for a poller that reads the dirs itself, unlike
+/// [`listing_generation`], which needs someone to keep listing them.
+pub fn change_count(dirs: &[&Path]) -> Option<u64> {
+    let gates = GATES.lock().unwrap();
+    dirs.iter()
+        .map(|d| gates.iter().find(|g| g.dir == *d).map(|g| g.changes))
+        .sum()
 }
 
 /// True when `dir` is gated, nothing changed since its last full listing, and
@@ -584,6 +610,27 @@ mod tests {
     fn sorted(mut v: Vec<(String, Rec)>) -> Vec<(String, u32)> {
         v.sort_by(|a, b| a.0.cmp(&b.0));
         v.into_iter().map(|(k, r)| (k, r.v)).collect()
+    }
+
+    #[test]
+    fn change_count_moves_only_with_reported_changes() {
+        let (a, b, c) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        gate_tree(a.path());
+        gate_tree(b.path());
+        let both = [a.path(), b.path()];
+        assert_eq!(change_count(&[a.path(), c.path()]), None, "c is not watched");
+
+        let before = change_count(&both).unwrap();
+        // Other tests may call `note_all_changed`, so only lower bounds hold.
+        note_changed(&a.path().join("doc/v2/index.md"));
+        let after = change_count(&both).unwrap();
+        assert!(after > before);
+        note_changed(&b.path().join("x"));
+        assert!(change_count(&both).unwrap() > after);
     }
 
     #[test]

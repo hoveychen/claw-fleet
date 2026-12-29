@@ -1444,8 +1444,9 @@ fn cache_path() -> Option<std::path::PathBuf> {
 /// Minimum gap between writes of the cache file. It is rewritten whole and only
 /// feeds the next process start. The badge asks for today's usage on every
 /// session event, so writing on each change rewrote ~800 KB every 2 s — half of
-/// what the desktop wrote (2026-12-26).
-const PERSIST_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+/// what the desktop wrote (2026-12-26). A clean exit flushes the rest
+/// ([`flush_usage_cache`]).
+const PERSIST_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// Flush the cache to disk if a fold or eviction changed it since the last
 /// write, at most once per [`PERSIST_EVERY`]. A skipped write stays dirty, and
@@ -1456,10 +1457,29 @@ fn persist_cache(cache: &mut UsageBreakdownCache) {
         return;
     }
     cache.last_persist = Some(now);
+    write_cache(cache);
+}
+
+fn write_cache(cache: &mut UsageBreakdownCache) {
     if let Some(p) = cache_path() {
         cache.store_to(&p);
     }
     cache.dirty = false;
+}
+
+/// Write out what [`persist_cache`] is still holding back, on a clean exit.
+/// Gives up when a fold keeps the cache busy: quitting must not hang on it, and
+/// the next start only re-folds the sessions that moved.
+pub fn flush_usage_cache() {
+    for _ in 0..20 {
+        if let Ok(mut cache) = usage_cache().try_lock() {
+            if cache.dirty {
+                write_cache(&mut cache);
+            }
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
 
 /// The process-wide cache backing the public receipt entry points, warm-started

@@ -610,7 +610,7 @@ fn now_ms() -> u64 {
 
 // ── Storage ──────────────────────────────────────────────────────────────────
 
-fn projects_dir(roots: &Roots) -> PathBuf {
+pub(crate) fn projects_dir(roots: &Roots) -> PathBuf {
     roots.library.join("projects")
 }
 
