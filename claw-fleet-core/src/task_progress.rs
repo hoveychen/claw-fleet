@@ -266,14 +266,18 @@ mod tests {
 
         // Another process rewriting a file in place, as older builds do, is
         // unseen until the watcher reports it: lookups do not touch the disk.
+        // The mtime is put back and only the length differs, as when both
+        // writes land in one tick of a coarse filesystem clock (Linux CI).
         set_current("b", "/ws", "p1", None).unwrap();
         assert_eq!(read("b").unwrap().plan_id, "p1");
         let path = dir.join("b.json");
-        let edited = fs::read_to_string(&path).unwrap().replace("p1", "p9");
+        let edited = fs::read_to_string(&path).unwrap().replace("p1", "p10");
+        let was = fs::metadata(&path).unwrap().modified().unwrap();
         fs::write(&path, edited).unwrap();
+        fs::File::options().write(true).open(&path).unwrap().set_modified(was).unwrap();
         assert_eq!(read("b").unwrap().plan_id, "p1");
         crate::json_dir_cache::note_changed(&path);
-        assert_eq!(read("b").unwrap().plan_id, "p9");
+        assert_eq!(read("b").unwrap().plan_id, "p10");
         assert_eq!(all_records().len(), 1);
 
         match prev {
