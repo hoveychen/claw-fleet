@@ -10,6 +10,14 @@
 //! mtime-equality path inside `scan_one_source`. Entries whose mtime no longer
 //! matches the file on disk are re-parsed as before — correctness still rides
 //! on the same invariant, just with a warm cache instead of a cold one.
+//!
+//! A process's first scan does not rewrite that file: it puts the few rows
+//! that moved since into `session-cache-recent.json` ([`save_changes`]), which
+//! [`load`] lays over the main file. Every `fleet` command that scans is a new
+//! process, and each used to rewrite the whole ~8 MB — about 30 times in 20
+//! minutes (2026-12-29). Skipping the save instead would make each of them
+//! re-parse every transcript touched since the last one, ~240 MB after ten
+//! minutes on the same box.
 
 use crate::session::{get_fleet_dir, SessionInfo};
 use serde::{Deserialize, Serialize};
@@ -19,6 +27,12 @@ use std::io;
 use std::path::PathBuf;
 
 const CACHE_FILE_NAME: &str = "session-cache.json";
+const RECENT_FILE_NAME: &str = "session-cache-recent.json";
+/// The recent file is folded into the main one once it holds more than this
+/// share of its rows (and more than [`RECENT_MIN`]), so it stays small even
+/// where no long-lived process ever writes the main file.
+const RECENT_SHARE: usize = 8;
+const RECENT_MIN: usize = 64;
 // v2: SessionInfo gained `fleet_spawned`. Discarding v1 entries forces a fresh
 // parse so grandfathered sessions get the marker-or-cutoff value instead of the
 // serde default (`false`) a v1 entry would deserialize to.
@@ -59,11 +73,46 @@ fn cache_path() -> Option<PathBuf> {
     get_fleet_dir().map(|d| d.join(CACHE_FILE_NAME))
 }
 
+fn recent_path() -> Option<PathBuf> {
+    get_fleet_dir().map(|d| d.join(RECENT_FILE_NAME))
+}
+
+/// The transcript mtimes each of the two files held when it was loaded.
+#[derive(Default)]
+pub struct OnDisk {
+    main: HashMap<String, u64>,
+    recent: HashMap<String, u64>,
+}
+
 /// Read the persisted cache. Returns an empty map for any non-fatal condition
 /// (file missing, parse error, version mismatch). Never panics; a corrupt
 /// cache must not block startup.
 pub fn load() -> HashMap<String, (u64, SessionInfo)> {
-    let Some(p) = cache_path() else {
+    load_tracked().0
+}
+
+/// [`load`], plus what was in which file, for [`save_changes`].
+pub fn load_tracked() -> (HashMap<String, (u64, SessionInfo)>, OnDisk) {
+    let mtimes = |m: &HashMap<String, (u64, SessionInfo)>| -> HashMap<String, u64> {
+        m.iter().map(|(k, (t, _))| (k.clone(), *t)).collect()
+    };
+    let mut cache = read_file(cache_path());
+    let recent = read_file(recent_path());
+    let on_disk = OnDisk {
+        main: mtimes(&cache),
+        recent: mtimes(&recent),
+    };
+    for (k, row) in recent {
+        // The main file may have been rewritten after the recent one.
+        if cache.get(&k).is_none_or(|(t, _)| *t <= row.0) {
+            cache.insert(k, row);
+        }
+    }
+    (cache, on_disk)
+}
+
+fn read_file(path: Option<PathBuf>) -> HashMap<String, (u64, SessionInfo)> {
+    let Some(p) = path else {
         return HashMap::new();
     };
     let Ok(text) = fs::read_to_string(&p) else {
@@ -81,23 +130,35 @@ pub fn load() -> HashMap<String, (u64, SessionInfo)> {
         .collect()
 }
 
-/// Atomically persist the cache. Writes to `<path>.tmp` then renames so a
-/// crashed process can't leave a half-written file behind.
-///
-/// Incognito sessions (and their subagents) stay in memory only: an entry
-/// carries the transcript's ai-title and last-message preview, and the disk
-/// copy would outlive the session. Their few transcripts are simply re-parsed
-/// on a cold start.
-pub fn save(cache: &HashMap<String, (u64, SessionInfo)>) -> io::Result<()> {
-    let p = cache_path().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no fleet dir"))?;
-    if let Some(parent) = p.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let entries: HashMap<String, DiskEntry> = cache
+/// Whether a row may be written to disk at all — see [`save`].
+fn persistable(path: &str, info: &SessionInfo) -> bool {
+    !info.incognito && !crate::incognito::is_incognito_path(std::path::Path::new(path))
+}
+
+/// Persist what a process's first scan found new: just the rows the main file
+/// lacks, into the recent file. Writes nothing when both files already cover
+/// them, and rewrites the main file when there is none to add to or too much
+/// has moved since.
+pub fn save_changes(cache: &HashMap<String, (u64, SessionInfo)>, on_disk: &OnDisk) -> io::Result<()> {
+    let changed: Vec<(&String, &(u64, SessionInfo))> = cache
         .iter()
-        .filter(|(k, (_, info))| {
-            !info.incognito && !crate::incognito::is_incognito_path(std::path::Path::new(k.as_str()))
-        })
+        .filter(|(k, (t, info))| on_disk.main.get(*k) != Some(t) && persistable(k, info))
+        .collect();
+    if changed.iter().all(|(k, (t, _))| on_disk.recent.get(*k) == Some(t)) {
+        return Ok(());
+    }
+    if on_disk.main.is_empty() || changed.len() > RECENT_MIN.max(on_disk.main.len() / RECENT_SHARE) {
+        return save(cache);
+    }
+    let p = recent_path().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no fleet dir"))?;
+    let json = to_json(changed.into_iter())?;
+    crate::atomic_json::write_atomic(&p, json.as_bytes())
+}
+
+fn to_json<'a>(
+    rows: impl Iterator<Item = (&'a String, &'a (u64, SessionInfo))>,
+) -> io::Result<String> {
+    let entries: HashMap<String, DiskEntry> = rows
         .map(|(k, (mtime, info))| {
             (
                 k.clone(),
@@ -112,7 +173,22 @@ pub fn save(cache: &HashMap<String, (u64, SessionInfo)>) -> io::Result<()> {
         version: CACHE_VERSION,
         entries,
     };
-    let json = serde_json::to_string(&disk).map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+    serde_json::to_string(&disk).map_err(|e| io::Error::new(io::ErrorKind::Other, e))
+}
+
+/// Atomically persist the whole cache. Writes to `<path>.tmp` then renames so a
+/// crashed process can't leave a half-written file behind.
+///
+/// Incognito sessions (and their subagents) stay in memory only: an entry
+/// carries the transcript's ai-title and last-message preview, and the disk
+/// copy would outlive the session. Their few transcripts are simply re-parsed
+/// on a cold start.
+pub fn save(cache: &HashMap<String, (u64, SessionInfo)>) -> io::Result<()> {
+    let p = cache_path().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no fleet dir"))?;
+    if let Some(parent) = p.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let json = to_json(cache.iter().filter(|(k, (_, info))| persistable(k, info)))?;
 
     // A flush on exit can overlap the scan's background save; both use one
     // temp file.
@@ -121,6 +197,11 @@ pub fn save(cache: &HashMap<String, (u64, SessionInfo)>) -> io::Result<()> {
     let tmp = p.with_extension("json.tmp");
     fs::write(&tmp, json.as_bytes())?;
     fs::rename(&tmp, &p)?;
+    // Covered by the main file now. A row another process added in between is
+    // merely parsed again.
+    if let Some(recent) = recent_path() {
+        let _ = fs::remove_file(recent);
+    }
     Ok(())
 }
 
@@ -238,6 +319,68 @@ mod tests {
             Some("s1".into())
         );
         assert_eq!(loaded.get("/b/s2.jsonl").map(|(m, _)| *m), Some(67_890));
+    }
+
+    fn rows(n: usize, mtime: u64) -> HashMap<String, (u64, SessionInfo)> {
+        (0..n).map(|i| (format!("/a/{i}.jsonl"), (mtime, sample_info(&i.to_string())))).collect()
+    }
+
+    #[test]
+    fn a_first_scan_writes_only_the_moved_rows_and_a_load_sees_them() {
+        let (_lock, _env, _tmp) = with_temp_home();
+        let (main, recent) = (cache_path().unwrap(), recent_path().unwrap());
+        save(&rows(100, 1)).unwrap();
+        let before = fs::read(&main).unwrap();
+
+        // Nothing moved: nothing written.
+        let (mut cache, on_disk) = load_tracked();
+        save_changes(&cache, &on_disk).unwrap();
+        assert!(!recent.exists());
+
+        cache.insert("/a/3.jsonl".into(), (2, sample_info("3")));
+        cache.insert("/a/new.jsonl".into(), (2, sample_info("new")));
+        save_changes(&cache, &on_disk).unwrap();
+        assert_eq!(fs::read(&main).unwrap(), before, "the main file is left alone");
+        assert_eq!(read_file(Some(recent.clone())).len(), 2);
+
+        let (loaded, on_disk) = load_tracked();
+        assert_eq!(loaded.len(), 101);
+        assert_eq!(loaded["/a/3.jsonl"].0, 2);
+
+        // The next process, with nothing newer, writes neither file.
+        fs::remove_file(&recent).unwrap();
+        save_changes(&loaded, &on_disk).unwrap();
+        assert!(!recent.exists());
+    }
+
+    #[test]
+    fn a_full_save_folds_the_recent_rows_in_and_newer_main_rows_win() {
+        let (_lock, _env, _tmp) = with_temp_home();
+        save(&rows(100, 1)).unwrap();
+        let (mut cache, on_disk) = load_tracked();
+        cache.insert("/a/3.jsonl".into(), (2, sample_info("3")));
+        save_changes(&cache, &on_disk).unwrap();
+        let stale = fs::read(recent_path().unwrap()).unwrap();
+
+        cache.insert("/a/3.jsonl".into(), (5, sample_info("3")));
+        save(&cache).unwrap();
+        assert!(!recent_path().unwrap().exists());
+        // A slower process puts its older rows down after the full save.
+        fs::write(recent_path().unwrap(), stale).unwrap();
+        assert_eq!(load()["/a/3.jsonl"].0, 5);
+    }
+
+    #[test]
+    fn save_changes_rewrites_the_main_file_when_absent_or_far_behind() {
+        let (_lock, _env, _tmp) = with_temp_home();
+        let (_, on_disk) = load_tracked();
+        save_changes(&rows(3, 1), &on_disk).unwrap();
+        assert_eq!(read_file(cache_path()).len(), 3);
+
+        let (_, on_disk) = load_tracked();
+        save_changes(&rows(RECENT_MIN + 1, 2), &on_disk).unwrap();
+        assert_eq!(read_file(cache_path()).len(), RECENT_MIN + 1);
+        assert!(!recent_path().unwrap().exists());
     }
 
     #[test]
