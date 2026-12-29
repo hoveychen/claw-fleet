@@ -179,6 +179,15 @@ impl Drop for LocalBackend {
 }
 
 impl LocalBackend {
+    /// Write out the caches whose disk copy lags the in-memory one by up to ten
+    /// minutes. Called on a clean exit.
+    pub fn flush_caches(&self) {
+        for source in self.sources.iter() {
+            source.flush_caches();
+        }
+        claw_fleet_core::today_usage::flush_usage_cache();
+    }
+
     /// Workspace paths the file explorer may browse. Prefers the session
     /// cache; falls back to a direct source scan when the first background
     /// scan hasn't populated it yet.

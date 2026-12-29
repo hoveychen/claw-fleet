@@ -136,6 +136,10 @@ pub trait AgentSource: Send + Sync {
         None
     }
 
+    /// Write out in-memory caches whose disk copy is refreshed on a throttle.
+    /// Called once when the process exits cleanly.
+    fn flush_caches(&self) {}
+
     /// Read messages for a session identified by its path/URI.
     fn get_messages(&self, path: &str) -> Result<Vec<Value>, String>;
 

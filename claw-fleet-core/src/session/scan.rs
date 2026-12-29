@@ -46,7 +46,10 @@ struct RunListing {
 /// Minimum gap between `scan_cache_disk::save` flushes. The cache is overwritten
 /// completely on each save, so a tighter interval would burn IO without buying
 /// us anything — the disk copy is only consulted at process startup anyway.
-pub const PERSIST_INTERVAL: Duration = Duration::from_secs(30);
+/// At 30s it was ~8 MB twice a minute, about half of what the desktop wrote
+/// (2026-12-29). A clean exit flushes ([`ScanCache::persist`]); a crash costs
+/// the next start a re-parse of the transcripts that moved since the last save.
+pub const PERSIST_INTERVAL: Duration = Duration::from_secs(600);
 
 /// Pure throttle predicate. Returns `true` when the cache should be persisted
 /// now given the time of the previous save (`None` on the very first call).
@@ -68,6 +71,13 @@ impl ScanCache {
             last_persisted_at: Mutex::new(None),
             agent_listings: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Write `session_cache` to disk now, whatever the throttle says.
+    pub fn persist(&self) -> std::io::Result<()> {
+        *self.last_persisted_at.lock().unwrap() = Some(Instant::now());
+        let snapshot = self.session_cache.lock().unwrap().clone();
+        crate::scan_cache_disk::save(&snapshot)
     }
 
     /// The fold state to advance `key` from. The `incr_cache` guard is released

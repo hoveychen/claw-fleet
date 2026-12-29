@@ -92,8 +92,9 @@ fn save_to(path: &std::path::Path, points: &[CodexUsageHistoryPoint]) {
 /// Minimum gap between two persisted codex samples. `record_snapshot` fires on
 /// every successful `fetch_codex_usage` (on-demand, ~every 10s), which without
 /// this throttle stormed the file and multiplied torn-write collisions — the
-/// same hazard as the Claude store's `MIN_APPEND_INTERVAL_MS`.
-const MIN_APPEND_INTERVAL_MS: i64 = 60 * 1000;
+/// same hazard as the Claude store's `MIN_APPEND_INTERVAL_MS`. Each append
+/// rewrites the whole file, and only the 24h chart reads it.
+const MIN_APPEND_INTERVAL_MS: i64 = 9 * 60 * 1000;
 
 /// Drop points older than `HISTORY_RETENTION_MS` relative to `now_ms`.
 fn prune_old(history: &mut Vec<CodexUsageHistoryPoint>, now_ms: i64) {
@@ -156,6 +157,16 @@ pub fn record_snapshot(usage: &CodexUsageItem) {
         Some(p) => p,
         None => return,
     };
+    // Only an append touches the file, so a recent mtime already answers the
+    // throttle without parsing the history.
+    let written_recently = std::fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|m| m.elapsed().ok())
+        .is_some_and(|age| age.as_millis() < MIN_APPEND_INTERVAL_MS as u128);
+    if written_recently {
+        return;
+    }
     let now_ms = chrono::Utc::now().timestamp_millis();
     record_snapshot_at(&path, usage, now_ms);
 }

@@ -63,6 +63,15 @@ impl AgentSource for ClaudeCodeSource {
         Some(crate::session::scan_claude_paths(&dir, self.scan_cache(), paths))
     }
 
+    fn flush_caches(&self) {
+        // Never scanned means nothing to write; do not load it just for that.
+        if let Some(cache) = self.scan_cache.get() {
+            if let Err(e) = cache.persist() {
+                eprintln!("[session-cache] save on exit failed: {e}");
+            }
+        }
+    }
+
     fn get_messages(&self, path: &str) -> Result<Vec<Value>, String> {
         let content = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
         let mut messages: Vec<Value> = content

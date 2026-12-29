@@ -261,7 +261,9 @@ pub struct AppState {
 
 #[tauri::command]
 fn restart_app(app: tauri::AppHandle) {
-    app.restart();
+    // Not `restart()`: this command runs on the main thread, where that skips
+    // `RunEvent::Exit` and with it the cache flush.
+    app.request_restart();
 }
 
 #[tauri::command]
@@ -1977,8 +1979,14 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
-        .run(|_app_handle, _event| {
-            // Nothing to tear down on exit. Fleet's hooks, permissions and MCP
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                // `try_state`: a failed setup exits before it is managed.
+                if let Some(state) = app_handle.try_state::<AppState>() {
+                    state.backend.flush_caches();
+                }
+            }
+            // Nothing else to tear down on exit. Fleet's hooks, permissions and MCP
             // server ride on each session's launch arguments, not on global
             // config this process would have to take back. dsh 0.1.2 is an
             // authenticated machine service that deliberately survives this GUI
