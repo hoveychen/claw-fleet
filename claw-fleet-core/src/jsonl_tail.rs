@@ -50,7 +50,7 @@ pub fn read_tail_lines_filtered(
     let mut seen = 0usize;
     // Newest first while walking; reversed into file order at the end.
     let mut values: Vec<Value> = Vec::new();
-    walk_lines_rev(path, None, |bytes| {
+    walk_lines_rev(path, None, None, |bytes| {
         let line = String::from_utf8_lossy(bytes);
         if line.trim().is_empty() {
             return false;
@@ -65,6 +65,73 @@ pub fn read_tail_lines_filtered(
     })?;
     values.reverse();
     Ok((values, seen))
+}
+
+/// [`read_tail_lines_as_json`] of the file as it was when it was `end` bytes
+/// long, with image payloads stripped ([`strip_base64_payloads`]).
+pub fn read_tail_lines_before(path: &Path, end: u64, n: usize) -> std::io::Result<Vec<Value>> {
+    let mut values: Vec<Value> = Vec::new();
+    if n == 0 || end == 0 {
+        return Ok(values);
+    }
+    let mut seen = 0usize;
+    walk_lines_rev(path, Some(end), None, |bytes| {
+        let line = String::from_utf8_lossy(bytes);
+        if line.trim().is_empty() {
+            return false;
+        }
+        seen += 1;
+        if let Ok(mut v) = serde_json::from_str(&line) {
+            strip_base64_payloads(&mut v);
+            values.push(v);
+        }
+        seen == n
+    })?;
+    values.reverse();
+    Ok(values)
+}
+
+/// Strings shorter than this are never worth stripping.
+const BASE64_PAYLOAD_MIN: usize = 4096;
+
+/// Blank out base64 image/document payloads anywhere in `v`, reporting whether
+/// anything was removed. Claude Code writes them as `source.data` (message
+/// content) and `file.base64` (tool results), ~0.65 MB per screenshot; the
+/// surrounding record is kept intact. A long string under one of those keys
+/// that is not base64 — a tool argument that happens to be called `data` — is
+/// left alone.
+pub fn strip_base64_payloads(v: &mut Value) -> bool {
+    match v {
+        Value::Object(map) => {
+            let mut hit = false;
+            for (k, x) in map.iter_mut() {
+                match x {
+                    Value::String(s) => {
+                        if (k == "data" || k == "base64")
+                            && s.len() >= BASE64_PAYLOAD_MIN
+                            && s.bytes().all(|b| {
+                                b.is_ascii_alphanumeric()
+                                    || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_')
+                            })
+                        {
+                            *s = String::new();
+                            hit = true;
+                        }
+                    }
+                    other => hit |= strip_base64_payloads(other),
+                }
+            }
+            hit
+        }
+        Value::Array(items) => {
+            let mut hit = false;
+            for x in items {
+                hit |= strip_base64_payloads(x);
+            }
+            hit
+        }
+        _ => false,
+    }
 }
 
 /// Walk the last `max_lines` non-empty lines of `path` newest first, handing
@@ -83,7 +150,7 @@ pub fn find_map_tail_line<R>(
 ) -> std::io::Result<Option<R>> {
     let mut seen = 0usize;
     let mut answer: Option<R> = None;
-    walk_lines_rev(path, None, |bytes| {
+    walk_lines_rev(path, None, None, |bytes| {
         let line = String::from_utf8_lossy(bytes);
         if line.trim().is_empty() {
             return false;
@@ -112,7 +179,7 @@ pub fn find_map_tail_line_by_head<R>(
     mut f: impl FnMut(&str) -> Option<R>,
 ) -> std::io::Result<Option<R>> {
     let mut answer: Option<R> = None;
-    walk_lines_rev(path, Some((head_len, &accept)), |bytes| {
+    walk_lines_rev(path, None, Some((head_len, &accept)), |bytes| {
         let line = String::from_utf8_lossy(bytes);
         if line.trim().is_empty() {
             return false;
@@ -137,13 +204,17 @@ pub fn find_map_tail_line_by_head<R>(
 /// With a `head` filter `(len, accept)`, a line whose first `len` bytes
 /// `accept` rejects is skipped without being visited, and a spanning one
 /// without being read whole.
+///
+/// `end` walks only the first `end` bytes of the file, as if it stopped there.
 fn walk_lines_rev(
     path: &Path,
+    end: Option<u64>,
     head: Option<(usize, &dyn Fn(&[u8]) -> bool)>,
     mut visit: impl FnMut(&[u8]) -> bool,
 ) -> std::io::Result<()> {
     let mut file = File::open(path)?;
-    let mut pos = file.metadata()?.len();
+    let file_len = file.metadata()?.len();
+    let mut pos = end.map_or(file_len, |e| e.min(file_len));
     let mut chunk = vec![0u8; CHUNK_SIZE.min(pos as usize)];
     let mut long: Vec<u8> = Vec::new();
     // Exclusive end of the line still open towards the start of the file.

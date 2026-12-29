@@ -8,6 +8,41 @@ pub struct IncrParse {
     /// (see [`SessionAcc::fold_chunk`]).
     pub offset: u64,
     pub acc: SessionAcc,
+    /// Records past `offset`: normally none, at most the unterminated last line
+    /// a scan raced. Re-derived by every advance, never folded.
+    pending: Vec<Value>,
+    /// Transcript mtime at the last advance.
+    mtime: Option<SystemTime>,
+}
+
+/// How many trailing records the status heuristics look at.
+const TAIL_LINES: usize = 100;
+
+/// A transcript untouched for this long gives up its in-memory tail; it costs
+/// one bounded read to get back if the session wakes up. Without it every
+/// session that ever moved would keep ~0.4 MB of JSON resident.
+const TAIL_KEEP: Duration = Duration::from_secs(600);
+
+impl IncrParse {
+    /// Release the tail window of a transcript that has gone quiet.
+    pub fn drop_quiet_tail(&mut self, now: SystemTime) {
+        let quiet = self
+            .mtime
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age > TAIL_KEEP);
+        if quiet {
+            self.acc.tail = None;
+        }
+    }
+
+    /// A copy to advance, leaving the entry itself without its tail window —
+    /// the one part that is large, and that the caller is about to replace.
+    pub fn take_for_advance(&mut self) -> IncrParse {
+        let tail = self.acc.tail.take();
+        let mut next = self.clone();
+        next.acc.tail = tail;
+        next
+    }
 }
 
 /// Advance a transcript's fold state by reading only what was appended since
@@ -27,7 +62,8 @@ pub fn advance_incremental(
 ) -> std::io::Result<IncrParse> {
     use std::io::{Read, Seek, SeekFrom};
 
-    let file_len = fs::metadata(jsonl_path)?.len();
+    let metadata = fs::metadata(jsonl_path)?;
+    let file_len = metadata.len();
 
     let mut state = match prev {
         // Truncated or rewritten: nothing we carried can be trusted.
@@ -35,6 +71,17 @@ pub fn advance_incremental(
         Some(p) => p,
         None => IncrParse::default(),
     };
+    state.mtime = metadata.modified().ok();
+    state.pending.clear();
+    if state.acc.tail.is_none() {
+        // Fresh state (offset 0, reads nothing) or a window dropped while the
+        // transcript was quiet.
+        state.acc.tail = Some(crate::jsonl_tail::read_tail_lines_before(
+            jsonl_path,
+            state.offset,
+            TAIL_LINES,
+        )?);
+    }
 
     if file_len == state.offset {
         return Ok(state); // nothing new
@@ -58,6 +105,16 @@ pub fn advance_incremental(
 
     let consumed = state.acc.fold_chunk(text);
     state.offset += consumed as u64;
+    if consumed < buf.len() {
+        let rest = String::from_utf8_lossy(&buf[consumed..]);
+        let lines: Vec<&str> = rest.lines().collect();
+        for line in &lines[lines.len().saturating_sub(TAIL_LINES)..] {
+            if let Ok(mut v) = serde_json::from_str::<Value>(line) {
+                crate::jsonl_tail::strip_base64_payloads(&mut v);
+                state.pending.push(v);
+            }
+        }
+    }
     Ok(state)
 }
 
@@ -98,6 +155,13 @@ pub struct SessionAcc {
 
     /// Latest todo block wins.
     todos: Option<crate::session_todos::TodoSummary>,
+
+    /// The last [`TAIL_LINES`] records, image payloads stripped — what the
+    /// status heuristics read. Kept here because re-reading them from the file
+    /// on every append was 70% of the desktop's disk reads (one screenshot
+    /// session's 100 lines are ~10 MB; measured 2026-12-29). `None` means "not
+    /// tracked": [`advance_incremental`] fills it before folding.
+    tail: Option<Vec<Value>>,
 }
 
 impl SessionAcc {
@@ -107,8 +171,10 @@ impl SessionAcc {
 
     /// Fold a batch of newly-appended lines. Parses each line once.
     pub fn push_lines(&mut self, lines: &[&str]) {
-        for line in lines {
-            let Ok(v) = serde_json::from_str::<Value>(line) else {
+        // Only the batch's own last lines can still be in the window afterwards.
+        let tail_from = lines.len().saturating_sub(TAIL_LINES);
+        for (i, line) in lines.iter().enumerate() {
+            let Ok(mut v) = serde_json::from_str::<Value>(line) else {
                 continue;
             };
             self.stats.push_value(&v);
@@ -133,6 +199,17 @@ impl SessionAcc {
             if let Some(summary) = crate::session_todos::todo_summary_from_value(&v) {
                 self.todos = Some(summary);
             }
+
+            if i >= tail_from {
+                if let Some(tail) = self.tail.as_mut() {
+                    crate::jsonl_tail::strip_base64_payloads(&mut v);
+                    tail.push(v);
+                }
+            }
+        }
+        if let Some(tail) = self.tail.as_mut() {
+            let excess = tail.len().saturating_sub(TAIL_LINES);
+            tail.drain(..excess);
         }
     }
 
@@ -834,13 +911,14 @@ pub fn parse_session_info(
     // (a cold `incr` folds the whole file). Nothing below re-reads the file in
     // full: the cumulative fields come off the accumulator, and the status
     // heuristics only ever needed the tail.
-    let state = advance_incremental(jsonl_path, incr).ok()?;
-    let acc = &state.acc;
+    let mut state = advance_incremental(jsonl_path, incr).ok()?;
 
-    // Last 100 lines for status — seeks from the end rather than materialising
-    // the whole transcript.
-    let last_n: Vec<Value> =
-        crate::jsonl_tail::read_tail_lines_as_json(jsonl_path, 100).unwrap_or_default();
+    // Last 100 records for status, straight from the fold — never re-read from
+    // the transcript. The unfolded remainder joins them for this pass only.
+    let mut last_n: Vec<Value> = state.acc.tail.take().unwrap_or_default();
+    let folded = last_n.len();
+    last_n.append(&mut state.pending);
+    let acc = &state.acc;
 
     let file_age_secs = age.as_secs_f64();
     // content_age = time since the last real user/assistant message, NOT since
@@ -925,7 +1003,7 @@ pub fn parse_session_info(
     let fleet_spawned = crate::launch_spec::was_fleet_spawned(&session_id);
     let incognito = crate::incognito::is_incognito(&session_id);
 
-    Some(SessionInfo {
+    let info = SessionInfo {
         id: session_id,
         workspace_path,
         workspace_name,
@@ -1002,8 +1080,10 @@ pub fn parse_session_info(
         task_id: None,
         parent_task_id: None,
         task_summary: None,
-    })
-    .map(|info| (info, state))
+    };
+    last_n.truncate(folded);
+    state.acc.tail = Some(last_n);
+    Some((info, state))
 }
 
 #[cfg(test)]
@@ -1126,5 +1206,159 @@ mod roster_overlay_tests {
         assert_eq!(ctx.source, None);
         assert_eq!(ctx.workspace, "/shell/cwd");
         assert_eq!(ctx.model, None);
+    }
+}
+
+#[cfg(test)]
+mod tail_window_tests {
+    use super::*;
+    use crate::jsonl_tail::{read_tail_lines_as_json, strip_base64_payloads};
+    use serde_json::json;
+    use std::io::Write;
+
+    fn line(i: usize) -> String {
+        json!({"type": "user", "message": {"content": format!("m{i}")}}).to_string()
+    }
+
+    fn append(p: &Path, s: &str) {
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(p)
+            .unwrap();
+        f.write_all(s.as_bytes()).unwrap();
+    }
+
+    fn window(s: &IncrParse) -> Vec<Value> {
+        let mut out = s.acc.tail.clone().unwrap();
+        out.extend(s.pending.iter().cloned());
+        out
+    }
+
+    /// What the status heuristics used to be handed: a re-read of the file.
+    fn from_disk(p: &Path) -> Vec<Value> {
+        let mut out = read_tail_lines_as_json(p, TAIL_LINES).unwrap();
+        out.iter_mut().for_each(|v| {
+            strip_base64_payloads(v);
+        });
+        out
+    }
+
+    #[test]
+    fn window_equals_a_reread_as_the_transcript_grows() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.jsonl");
+        let mut state = None;
+        let mut n = 0;
+        // Below, across and far beyond the window size, in uneven batches.
+        for batch in [1, 60, 39, 1, 7, 250, 0, 3] {
+            for _ in 0..batch {
+                append(&p, &format!("{}\n", line(n)));
+                n += 1;
+            }
+            let next = advance_incremental(&p, state.take()).unwrap();
+            assert_eq!(window(&next), from_disk(&p), "after {n} lines");
+            assert!(next.acc.tail.as_ref().unwrap().len() <= TAIL_LINES);
+            state = Some(next);
+        }
+    }
+
+    #[test]
+    fn unterminated_last_line_is_seen_but_not_folded() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.jsonl");
+        append(&p, &format!("{}\n{}", line(0), line(1)));
+        let s = advance_incremental(&p, None).unwrap();
+        assert_eq!(window(&s), from_disk(&p));
+        assert_eq!(window(&s).len(), 2);
+        assert_eq!(s.acc.tail.as_ref().unwrap().len(), 1);
+
+        append(&p, "\n");
+        let s = advance_incremental(&p, Some(s)).unwrap();
+        assert_eq!(window(&s), from_disk(&p), "must not appear twice");
+    }
+
+    #[test]
+    fn rewrite_resets_the_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.jsonl");
+        append(&p, &format!("{}\n{}\n", line(0), line(1)));
+        let s = advance_incremental(&p, None).unwrap();
+        fs::write(&p, format!("{}\n", line(9))).unwrap();
+        let s = advance_incremental(&p, Some(s)).unwrap();
+        assert_eq!(window(&s), from_disk(&p));
+        assert_eq!(window(&s).len(), 1);
+    }
+
+    #[test]
+    fn dropped_window_is_rebuilt_from_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.jsonl");
+        for i in 0..130 {
+            append(&p, &format!("{}\n", line(i)));
+        }
+        let mut s = advance_incremental(&p, None).unwrap();
+        s.drop_quiet_tail(SystemTime::now());
+        assert!(s.acc.tail.is_some(), "a fresh transcript keeps its window");
+        s.drop_quiet_tail(SystemTime::now() + TAIL_KEEP * 2);
+        assert!(s.acc.tail.is_none());
+
+        // Both with nothing new and with an append on top.
+        let s2 = advance_incremental(&p, Some(s.clone())).unwrap();
+        assert_eq!(window(&s2), from_disk(&p));
+        append(&p, &format!("{}\n", line(130)));
+        let s3 = advance_incremental(&p, Some(s)).unwrap();
+        assert_eq!(window(&s3), from_disk(&p));
+    }
+
+    #[test]
+    fn images_are_not_retained() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.jsonl");
+        let img = "iVBORw0KGgo".repeat(10_000);
+        let rec = json!({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "t1", "content": [
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": img}},
+                {"type": "text", "text": "ok"}]}]},
+            "toolUseResult": {"file": {"base64": img, "type": "image/png"}}});
+        append(&p, &format!("{rec}\n"));
+        let s = advance_incremental(&p, None).unwrap();
+        let v = &window(&s)[0];
+        assert!(v.to_string().len() < 1000);
+        let block = &v["message"]["content"][0];
+        assert_eq!(block["tool_use_id"], "t1");
+        assert_eq!(block["content"][1]["text"], "ok");
+        assert_eq!(block["content"][0]["source"]["media_type"], "image/png");
+    }
+
+    #[test]
+    fn long_text_under_a_data_key_survives() {
+        let text = "some words, ".repeat(1000);
+        let mut v = json!({"input": {"data": text}});
+        assert!(!strip_base64_payloads(&mut v));
+        assert_eq!(v["input"]["data"].as_str().unwrap(), text);
+    }
+
+    /// The tail survives `parse_session_info` and the scan cache hand-over, so
+    /// the next scan has no reason to go back to the file for it.
+    #[test]
+    fn parse_session_info_hands_the_window_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.jsonl");
+        append(&p, &format!("{}\n{}", line(0), line(1)));
+        let parse = |incr| {
+            parse_session_info(
+                &p, "sid".into(), "/tmp/ws".into(), "ws".into(), false, None, None, None, None,
+                None, None, false, None, incr,
+            )
+            .unwrap()
+            .1
+        };
+        let mut entry = parse(None);
+        assert_eq!(entry.acc.tail.as_ref().unwrap().len(), 1);
+        let taken = entry.take_for_advance();
+        assert!(entry.acc.tail.is_none());
+        append(&p, &format!("\n{}\n", line(2)));
+        assert_eq!(window(&parse(Some(taken))), from_disk(&p));
     }
 }

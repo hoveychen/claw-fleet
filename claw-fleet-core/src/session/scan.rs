@@ -69,6 +69,23 @@ impl ScanCache {
             agent_listings: Mutex::new(HashMap::new()),
         }
     }
+
+    /// The fold state to advance `key` from. The `incr_cache` guard is released
+    /// before this returns: the parse it feeds must not run under the lock.
+    fn take_incr(&self, key: &str) -> Option<IncrParse> {
+        self.incr_cache
+            .lock()
+            .unwrap()
+            .get_mut(key)
+            .map(IncrParse::take_for_advance)
+    }
+
+    fn put_incr(&self, key: String, mut incr: IncrParse) {
+        // A cold start parses thousands of long-quiet transcripts; their
+        // windows must not pile up until the end-of-scan sweep.
+        incr.drop_quiet_tail(SystemTime::now());
+        self.incr_cache.lock().unwrap().insert(key, incr);
+    }
 }
 
 fn dir_mtime(dir: &Path) -> Option<SystemTime> {
@@ -596,11 +613,7 @@ fn scan_main_transcript(
         }
         CacheLookup::Miss => {
             let key = path.to_string_lossy().to_string();
-            // Take the fold state in its own statement so the guard is
-            // dropped here. Inlining this into the `if let` scrutinee would
-            // keep the guard alive across the whole body — and the body locks
-            // `incr_cache` again, which self-deadlocks.
-            let prev_incr = ctx.scan_cache.incr_cache.lock().unwrap().get(&key).cloned();
+            let prev_incr = ctx.scan_cache.take_incr(&key);
             let (mut info, incr) = parse_session_info(
                 path,
                 session_id.to_string(),
@@ -628,7 +641,7 @@ fn scan_main_transcript(
                 .lock()
                 .unwrap()
                 .insert(key.clone(), (info.last_activity_ms, info.clone()));
-            ctx.scan_cache.incr_cache.lock().unwrap().insert(key, incr);
+            ctx.scan_cache.put_incr(key, incr);
             Some(info)
         }
     }
@@ -664,8 +677,7 @@ fn scan_agent_transcript(
         }
         CacheLookup::Miss => {
             let key = agent_path.to_string_lossy().to_string();
-            // Guard dropped before the call — see `scan_main_transcript`.
-            let prev_incr = ctx.scan_cache.incr_cache.lock().unwrap().get(&key).cloned();
+            let prev_incr = ctx.scan_cache.take_incr(&key);
 
             // The optional meta.json only feeds the parse, so it is read on a
             // miss alone — reading it for every cached subagent was a quarter
@@ -699,7 +711,7 @@ fn scan_agent_transcript(
                 .lock()
                 .unwrap()
                 .insert(key.clone(), (info.last_activity_ms, info.clone()));
-            ctx.scan_cache.incr_cache.lock().unwrap().insert(key, incr);
+            ctx.scan_cache.put_incr(key, incr);
             Some(info)
         }
     }
@@ -838,6 +850,7 @@ pub fn scan_claude_sessions(claude_dir: &Path, scan_cache: &ScanCache) -> Vec<Se
         incr.retain(|k, _| live_paths.contains(k));
         for state in incr.values_mut() {
             state.acc.prune(now_secs);
+            state.drop_quiet_tail(SystemTime::now());
         }
         drop(incr);
         scan_cache
