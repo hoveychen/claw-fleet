@@ -18,8 +18,10 @@
 //! (measured 2026-10-15, every 2s). A process that watches a dir for changes
 //! can [`gate_dir`] it: while no change has been reported (see [`note_changed`])
 //! a load reuses the last listing without touching the disk. In case an event
-//! was lost, the dir's own mtime is checked every [`GATE_CHECK_EVERY`] and a
-//! full listing still runs every [`GATE_FULL_EVERY`].
+//! was lost, the dir's own mtime is checked every [`GATE_CHECK_EVERY`]; every
+//! writer of a gated dir writes a temp file and renames it into place, so that
+//! one `stat` sees whatever the lost event was about. A full listing is only a
+//! once-a-day backstop ([`GATE_FULL_EVERY`]).
 //!
 //! A listing between two full ones `stat`s only the files a change was reported
 //! for and those whose inode moved; the names and inodes come from the directory
@@ -277,10 +279,14 @@ pub const GATE_CHECK_EVERY: Duration = Duration::from_secs(30);
 
 /// How often a gated dir gets a full listing, one `stat` per file, however
 /// quiet it looks. Only an in-place rewrite (which leaves both the dir mtime
-/// and the inode alone) whose event was also lost has to wait for it. It was
-/// 300 s, and those passes were a good part of the ~7 GB an hour the desktop
-/// read (2026-12-26).
-pub const GATE_FULL_EVERY: Duration = Duration::from_secs(60 * 60);
+/// and the inode alone) whose event was also lost has to wait for it, and no
+/// current writer of a gated dir does that — a process older than 3.3.15 still
+/// rewrites `task-progress` in place, and a tree's children can change below
+/// the level the root's mtime covers.
+///
+/// Hourly, one pass over the ~110k files of all gated dirs read 0.5-1.1 GB
+/// from disk in a burst, up to 39% of what the desktop read (2026-12-29).
+pub const GATE_FULL_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 
 struct Gate {
     dir: PathBuf,
@@ -309,9 +315,27 @@ struct Gate {
     generation: u64,
     /// How many changes were reported, ever (see [`change_count`]).
     changes: u64,
+    /// Tree gates only: child → the value of `changes` when it was last
+    /// reported (see [`changed_children`]).
+    child_log: HashMap<OsString, u64>,
+    /// The value of `changes` when something no single child stands for was
+    /// last reported.
+    unnamed_at: u64,
 }
 
 impl Gate {
+    /// Something changed that cannot be named. A flat dir's files are all
+    /// renamed into place, so its names and inodes tell which moved; a tree's
+    /// children change below the level a listing sees and need a full one.
+    fn distrust(&mut self) {
+        if self.tree {
+            self.dirty = true;
+        } else {
+            self.relist = true;
+        }
+        self.unnamed_at = self.changes;
+    }
+
     /// Record a change reported at `path`, if it can matter to this dir.
     fn note(&mut self, path: &Path) {
         // Counting one that turns out not to matter only costs a reader a look.
@@ -324,15 +348,18 @@ impl Gate {
         for d in std::iter::once(&self.dir).chain(&self.aliases) {
             if path == d {
                 self.relist = true;
+                self.unnamed_at = self.changes;
                 return;
             }
             if let Ok(rest) = path.strip_prefix(d) {
                 let mut parts = rest.components();
                 let Some(child) = parts.next() else { return };
                 if self.tree {
-                    self.changed.insert(child.as_os_str().to_os_string());
+                    let child = child.as_os_str().to_os_string();
+                    self.child_log.insert(child.clone(), self.changes);
+                    self.changed.insert(child);
                 } else if parts.next().is_some() {
-                    self.dirty = true;
+                    self.distrust();
                 } else if path.extension().is_some_and(|x| x == "json") {
                     // Gated readers list only the `*.json` children. A sibling
                     // log or socket (`procs/` streams job output into
@@ -343,7 +370,7 @@ impl Gate {
                 return;
             }
             if d.starts_with(path) {
-                self.dirty = true;
+                self.distrust();
                 return;
             }
         }
@@ -465,6 +492,8 @@ fn add_gate(dir: &Path, tree: bool) {
         dir_mtime: None,
         generation: 0,
         changes: 0,
+        child_log: HashMap::new(),
+        unnamed_at: 0,
     });
 }
 
@@ -486,11 +515,13 @@ pub fn note_changed(path: &Path) {
     }
 }
 
-/// The watcher itself failed or lost track: distrust every gated dir.
+/// The watcher itself failed or lost track: distrust every gated dir. The flat
+/// ones are listed again and only the files whose inode moved are `stat`ed; the
+/// trees get a full pass.
 pub fn note_all_changed() {
     for g in GATES.lock().unwrap().iter_mut() {
-        g.dirty = true;
         g.changes += 1;
+        g.distrust();
     }
 }
 
@@ -503,6 +534,23 @@ pub fn change_count(dirs: &[&Path]) -> Option<u64> {
     dirs.iter()
         .map(|d| gates.iter().find(|g| g.dir == *d).map(|g| g.changes))
         .sum()
+}
+
+/// The children of a [tree-gated](gate_tree) `dir` reported changed after
+/// [`change_count`] stood at `since`, for a reader that keeps its own copy.
+/// `None` when that cannot be told — not such a dir, or something changed that
+/// no single child stands for — and every child has to be looked at. Unlike
+/// [`begin_listing`] this takes nothing away from other readers.
+pub fn changed_children(dir: &Path, since: u64) -> Option<HashSet<OsString>> {
+    let gates = GATES.lock().unwrap();
+    let g = gates.iter().find(|g| g.dir == dir && g.tree)?;
+    (g.unnamed_at <= since).then(|| {
+        g.child_log
+            .iter()
+            .filter(|(_, at)| **at > since)
+            .map(|(name, _)| name.clone())
+            .collect()
+    })
 }
 
 /// True when `dir` is gated, nothing changed since its last full listing, and
@@ -969,12 +1017,82 @@ mod tests {
             vec![("a".into(), 22), ("b".into(), 1)]
         );
 
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lost_watcher_relists_a_flat_dir_without_a_stat_per_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |n: &str| dir.path().join(n);
+        for n in ["a.json", "b.json", "gone.json"] {
+            fs::write(p(n), r#"{"v":1}"#).unwrap();
+        }
+        let cache = JsonDirCache::<Rec>::new();
+        gate_dir(dir.path());
+        cache.load(dir.path());
+
+        crate::atomic_json::write_atomic(&p("a.json"), br#"{"v":22}"#).unwrap();
+        fs::write(p("new.json"), r#"{"v":3}"#).unwrap();
+        fs::remove_file(p("gone.json")).unwrap();
+        // In place, which no writer does: the old value proves `b` was not looked at.
+        fs::write(p("b.json"), r#"{"v":22}"#).unwrap();
         note_all_changed();
         assert_eq!(
             sorted(cache.load(dir.path())),
-            vec![("a".into(), 22), ("b".into(), 22)],
-            "a full listing looks at every file"
+            vec![("a".into(), 22), ("b".into(), 1), ("new".into(), 3)]
         );
+    }
+
+    #[test]
+    fn a_lost_watcher_still_costs_a_tree_a_full_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        gate_tree(dir.path());
+        let _ = begin_listing(dir.path());
+        note_all_changed();
+        assert!(matches!(begin_listing(dir.path()), Listing::Full));
+    }
+
+    #[test]
+    fn no_full_listing_is_due_after_an_hour() {
+        let dir = tempfile::tempdir().unwrap();
+        gate_dir(dir.path());
+        let t0 = Instant::now();
+        let _ = begin_listing_at(dir.path(), t0);
+        let later = t0 + Duration::from_secs(61 * 60);
+        assert!(listing_fresh_at(dir.path(), later));
+        note_changed(&dir.path().join("a.json"));
+        assert!(matches!(begin_listing_at(dir.path(), later), Listing::Changed(_)));
+    }
+
+    #[test]
+    fn changed_children_answers_each_reader_from_its_own_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let flat = tempfile::tempdir().unwrap();
+        let count = || change_count(&[dir.path()]).unwrap();
+        gate_tree(dir.path());
+        gate_dir(flat.path());
+        assert_eq!(changed_children(flat.path(), 0), None, "not a tree");
+
+        let start = count();
+        note_changed(&dir.path().join("x").join("meta.json"));
+        let mid = count();
+        note_changed(&dir.path().join("y").join("meta.json"));
+        let _ = begin_listing(dir.path());
+        let names = |since| changed_children(dir.path(), since);
+        // Another test may report "everything changed" in between; then the
+        // answer is `None`, which is also right.
+        if let Some(got) = names(start) {
+            assert_eq!(got, HashSet::from(["x".into(), "y".into()]));
+        }
+        if let Some(got) = names(mid) {
+            assert_eq!(got, HashSet::from(["y".into()]));
+        }
+        let before = count();
+        note_all_changed();
+        assert_eq!(names(before), None, "no child can be named");
+        if let Some(got) = names(count()) {
+            assert!(got.is_empty(), "nothing since");
+        }
     }
 
     #[cfg(unix)]
