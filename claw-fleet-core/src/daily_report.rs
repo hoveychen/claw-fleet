@@ -2289,6 +2289,16 @@ fn is_tz_offset_tag(s: &str) -> bool {
         && s[1..].bytes().all(|b| b.is_ascii_digit())
 }
 
+/// How many days back the scheduler distills lessons for: the past week, or
+/// nothing while the user has not opted in.
+fn lesson_days(config: &crate::llm_provider::LlmConfig) -> std::ops::Range<i64> {
+    if config.daily_report_lessons {
+        1..8
+    } else {
+        0..0
+    }
+}
+
 fn run_backfill_check(
     report_store: &std::sync::Arc<std::sync::Mutex<ReportStore>>,
     locale: &str,
@@ -2381,7 +2391,7 @@ fn run_backfill_check(
     // This is separated so that slow/failing AI generation never blocks
     // basic report availability.  Starts at 1 (yesterday) because today's
     // data is incomplete.
-    for days_ago in 1..=7 {
+    for days_ago in lesson_days(llm_config) {
         let date = (today - chrono::Duration::days(days_ago))
             .format("%Y-%m-%d")
             .to_string();
@@ -3357,6 +3367,14 @@ mod tests {
         assert_eq!(report.lessons, Some(vec![]), "gated lessons land on the report");
 
         let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn the_scheduler_distills_lessons_only_once_opted_in() {
+        let mut cfg = crate::llm_provider::LlmConfig::default();
+        assert_eq!(lesson_days(&cfg).count(), 0);
+        cfg.daily_report_lessons = true;
+        assert_eq!(lesson_days(&cfg).collect::<Vec<_>>(), [1, 2, 3, 4, 5, 6, 7]);
     }
 
     #[test]

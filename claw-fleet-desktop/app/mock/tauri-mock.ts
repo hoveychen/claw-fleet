@@ -1194,6 +1194,7 @@ async function handleIPC(
         fastModel: "haiku",
         standardModel: "sonnet",
         dailyReportPreference: "claude",
+        dailyReportLessons: false,
       };
 
     case "list_remote_workspaces":

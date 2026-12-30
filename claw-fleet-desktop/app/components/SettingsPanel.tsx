@@ -77,6 +77,8 @@ interface LlmConfig {
   fastModel: string;
   standardModel: string;
   dailyReportPreference?: string | null;
+  /** Nightly lesson extraction; the host leaves it off until asked. */
+  dailyReportLessons?: boolean;
 }
 
 type NotificationMode = "all" | "user_action" | "none";
@@ -1883,6 +1885,14 @@ export function SettingsPanel({ onClose }: { onClose: () => void }) {
                       ))}
                     </select>
                   </div>
+                )}
+                {llmLoaded && llmConfig.provider !== "none" && (
+                  <ToggleRow
+                    label={t("settings.llm_daily_report_lessons")}
+                    desc={t("settings.llm_daily_report_lessons_desc")}
+                    checked={llmConfig.dailyReportLessons ?? false}
+                    onChange={(checked) => handleLlmConfigChange({ dailyReportLessons: checked })}
+                  />
                 )}
                 {llmLoaded && currentProviderInfo && currentProviderInfo.models.length > 0 && (
                   <>

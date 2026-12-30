@@ -2355,6 +2355,8 @@
     "llm_model_alignment_desc": "After the slash is the same-tier model in the other engine; Fleet switches to it when the current engine hits its quota.",
     "llm_daily_report_preference": "Daily review preference",
     "llm_daily_report_preference_desc": "Prefer this provider, then switch automatically if its quota is exhausted or the call fails",
+    "llm_daily_report_lessons": "Extract lessons every night",
+    "llm_daily_report_lessons_desc": "After midnight, look through the previous day's sessions for recurring lessons and add them to the daily review. Off by default: each run reads that day's session records in full, which can be several GB, and turning it on also covers the past 7 days",
     "llm_fast_model": "Fast model",
     "llm_fast_model_desc": "Used for quick tasks (outcome analysis)",
     "llm_standard_model": "Standard model",
