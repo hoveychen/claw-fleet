@@ -62,6 +62,12 @@ pub struct LlmConfig {
     /// preserves legacy configs by inheriting `provider`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daily_report_preference: Option<String>,
+    /// Whether the nightly report pass distills lessons on its own. Off unless
+    /// the user turns it on: each run reads every transcript active that day in
+    /// full (5.8 GB measured on a busy machine), and again for each provider it
+    /// falls back to. Explicit requests (`fleet report --lessons`) ignore it.
+    #[serde(default)]
+    pub daily_report_lessons: bool,
 }
 
 impl Default for LlmConfig {
@@ -71,6 +77,7 @@ impl Default for LlmConfig {
             fast_model: "haiku".into(),
             standard_model: "sonnet".into(),
             daily_report_preference: Some("claude".into()),
+            daily_report_lessons: false,
         }
     }
 }
@@ -1502,8 +1509,22 @@ mod tests {
             fast_model: "fast".into(),
             standard_model: "standard".into(),
             daily_report_preference: None,
+            daily_report_lessons: false,
         };
         assert_eq!(cfg.effective_daily_report_preference(), "codex");
+    }
+
+    #[test]
+    fn nightly_lessons_stay_off_until_the_user_turns_them_on() {
+        assert!(!LlmConfig::default().daily_report_lessons);
+        // A config file written before the switch existed.
+        let old = r#"{"provider":"claude","fastModel":"haiku","standardModel":"sonnet"}"#;
+        assert!(!serde_json::from_str::<LlmConfig>(old).unwrap().daily_report_lessons);
+
+        let on = LlmConfig { daily_report_lessons: true, ..Default::default() };
+        let json = serde_json::to_string(&on).unwrap();
+        assert!(json.contains(r#""dailyReportLessons":true"#), "{json}");
+        assert!(serde_json::from_str::<LlmConfig>(&json).unwrap().daily_report_lessons);
     }
 
     #[test]
@@ -1817,6 +1838,7 @@ mod tests {
             fast_model: "deepseek-official/deepseek-flash".into(),
             standard_model: "deepseek-official/deepseek-flash".into(),
             daily_report_preference: Some("dsh".into()),
+            daily_report_lessons: false,
         };
         assert_eq!(cfg.effective_daily_report_preference(), "dsh");
     }

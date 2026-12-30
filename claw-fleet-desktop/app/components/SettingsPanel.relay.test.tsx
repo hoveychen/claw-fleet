@@ -186,4 +186,28 @@ describe("SettingsPanel on the desktop", () => {
     });
     expect(invoke.mock.calls.map((c) => c[0])).toContain("set_auto_resume_config");
   });
+
+  it("leaves nightly lessons off until asked, then saves the choice", async () => {
+    // The config a host answers before the switch was ever touched.
+    const config = {
+      provider: "claude",
+      fastModel: "haiku",
+      standardModel: "sonnet",
+      dailyReportPreference: "claude",
+    };
+    answer({ list_llm_providers: [], get_llm_config: config, set_llm_config: null });
+    // Deep-link past the collapsed "advanced" group.
+    window.localStorage.setItem("settings-open-tab", "model");
+    const el = await render();
+
+    const input = row(el, "settings.llm_daily_report_lessons").querySelector<HTMLInputElement>("input")!;
+    expect(input.checked).toBe(false);
+    await act(async () => {
+      input.click();
+    });
+    expect(input.checked).toBe(true);
+    expect(invoke).toHaveBeenCalledWith("set_llm_config", {
+      config: { ...config, dailyReportLessons: true },
+    });
+  });
 });
