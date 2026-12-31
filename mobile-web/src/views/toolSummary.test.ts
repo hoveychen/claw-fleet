@@ -116,6 +116,17 @@ describe("toolSummary", () => {
 
 // dsh's tools with no Claude counterpart carry none of TOOL_SUMMARY_FIELDS, so
 // before this they rendered as a bare icon with no text beside it.
+describe("toolSummary for third-party MCP tools", () => {
+  it("prefixes the argument with the tool it was passed to", () => {
+    expect(toolSummary({ type: "tool_use", name: "mcp__sharp-search__search", input: { query: "abc" } })).toBe(
+      "sharp-search·search abc",
+    );
+  });
+  it("is empty without arguments, so the row falls back to the tool name", () => {
+    expect(toolSummary({ type: "tool_use", name: "mcp__gongsi__list_accounts", input: {} })).toBe("");
+  });
+});
+
 describe("toolSummary for dsh's own tools", () => {
   const block = (name: string, input: Record<string, unknown>) =>
     ({ type: "tool_use", name, input }) as unknown as ContentBlock;

@@ -116,7 +116,7 @@ function formatInput(input: Record<string, unknown>, name?: string): string {
     if (qs.length > 0) return qs.join(" · ");
   }
   if ("url" in input) return String(input.url);
-  // Last resort (unhandled MCP tools, etc.): a compact single-line object, not a
+  // Last resort (MCP tools are handled by `unnamedToolSummary`): a compact single-line object, not a
   // multi-line pretty-print — the collapsed row is a one-line flex cell, so
   // indentation just renders as a ragged blob. The expanded body (ParamsBody)
   // still shows the full labeled key/value list.
@@ -267,6 +267,37 @@ export function fleetToolSummary(
   // Claude Code's permission bridge; input is the tool call being asked about.
   if (is("permission_prompt")) return t("detail.fleet_sum.permission_prompt");
   return null;
+}
+
+/** One MCP argument as `key: value`; nested values shrink to their shape. */
+function compactArg(key: string, value: unknown): string {
+  if (Array.isArray(value)) return `${key}: [${value.length}]`;
+  if (value !== null && typeof value === "object") return `${key}: {…}`;
+  return `${key}: ${typeof value === "string" ? snippet(value, 60) : String(value)}`;
+}
+
+/**
+ * Collapsed-row text for calls that no named summary covers and whose arguments
+ * don't identify them on their own: third-party MCP tools, and any tool called
+ * with no arguments at all.
+ *
+ * The rail row hides the tool name, so such a call used to render as a bare
+ * argument value or, with no arguments, as `{}` — seven different MCP calls in a
+ * row were seven identical `{}` lines. `label` is what the rail must show in
+ * place of the missing name; `args` is empty when there is nothing to add.
+ * Returns null when `formatInput` already reads well.
+ */
+export function unnamedToolSummary(
+  name: string,
+  input: Record<string, unknown>,
+  t: (key: string) => string,
+): { label: string; args: string } | null {
+  const entries = Object.entries(input ?? {}).filter(([, v]) => v !== undefined);
+  if (!name.startsWith("mcp__") && entries.length > 0) return null;
+  return {
+    label: friendlyToolName(name, t),
+    args: entries.map(([k, v]) => compactArg(k, v)).join(" · "),
+  };
 }
 
 /**
@@ -1436,7 +1467,9 @@ export function ToolUseBlock({ block, result: resultProp, isPartial, meta: metaP
     codexToolSummary(block.name, block.input, t) ??
     claudeToolSummary(block.name, block.input, t, meta) ??
     dshToolSummary(block.name, block.input, t);
-  const summary = namedSummary ?? formatInput(block.input, block.name);
+  const unnamed =
+    namedSummary === null ? unnamedToolSummary(block.name, block.input, t) : null;
+  const summary = namedSummary ?? unnamed?.args ?? formatInput(block.input, block.name);
   const summaryIsProse = namedSummary !== null;
   const isReadOnly = READ_ONLY_TOOLS.has(block.name);
   const isDiffTool = DIFF_TOOLS.has(block.name);
@@ -1465,7 +1498,14 @@ export function ToolUseBlock({ block, result: resultProp, isPartial, meta: metaP
         )}
         {(rail || !open) && (
           <span className={`${styles.summary} ${summaryIsProse ? styles.summary_prose : ""}`}>
-            {summary}
+            {rail && unnamed ? (
+              <>
+                {unnamed.label}
+                {summary && <span className={styles.summary_args}>{summary}</span>}
+              </>
+            ) : (
+              summary
+            )}
           </span>
         )}
         {stats}
