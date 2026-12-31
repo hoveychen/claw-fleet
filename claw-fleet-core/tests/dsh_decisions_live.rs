@@ -164,6 +164,7 @@ fn live_an_allowed_approval_lets_the_tool_call_through() {
         &claw_fleet_core::permission_prompt_ipc::PermissionPromptResponse {
             id: card.id.clone(),
             decision: claw_fleet_core::permission_prompt_ipc::PermissionPromptDecision::Allow,
+            always_allow_server: false,
             reason: None,
         },
     )
@@ -192,6 +193,7 @@ fn live_a_rejected_approval_stops_the_tool_call() {
         &claw_fleet_core::permission_prompt_ipc::PermissionPromptResponse {
             id: card.id.clone(),
             decision: claw_fleet_core::permission_prompt_ipc::PermissionPromptDecision::Deny,
+            always_allow_server: false,
             reason: Some("not in this test".into()),
         },
     )

@@ -1453,6 +1453,7 @@ export const LIVE_ROUTES: Record<string, (a: Record<string, unknown>) => LiveReq
     body: {
       id: a.id,
       decision: a.allow ? (a.alwaysAllow ? "always_allow" : "allow") : "deny",
+      alwaysAllowServer: a.allow && a.alwaysAllowServer ? true : undefined,
       reason: a.reason,
     },
   }),

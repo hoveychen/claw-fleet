@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { canAlwaysAllowTool, permissionPrimary } from "./permissionPrimary";
+import { canAlwaysAllowTool, permissionPrimary, mcpServerOf } from "./permissionPrimary";
 
 describe("permissionPrimary", () => {
   it("Bash leads with the actual command, not the description (security gate)", () => {
@@ -61,5 +61,15 @@ describe("canAlwaysAllowTool", () => {
     expect(canAlwaysAllowTool("PowerShell")).toBe(false);
     expect(canAlwaysAllowTool("mcp__wechat__*")).toBe(false);
     expect(canAlwaysAllowTool("")).toBe(false);
+  });
+});
+
+describe("mcpServerOf", () => {
+  it("names the server of an MCP tool and nothing else", () => {
+    expect(mcpServerOf("mcp__gongsi__list_accounts")).toBe("gongsi");
+    expect(mcpServerOf("mcp__sharp-search__fetch")).toBe("sharp-search");
+    expect(mcpServerOf("Write")).toBeNull();
+    expect(mcpServerOf("mcp__gongsi__*")).toBeNull();
+    expect(mcpServerOf("mcp__gongsi")).toBeNull();
   });
 });

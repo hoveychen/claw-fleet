@@ -219,6 +219,7 @@ fn ask_permission_prompt(agent: &AcpAgent, acp_session: &str, id: &str) {
             } else {
                 crate::permission_prompt_ipc::PermissionPromptDecision::Deny
             },
+            always_allow_server: false,
             // Fleet allows editing the tool input on approval; ACP's outcome
             // carries only an option id, so the input goes through unchanged.
             reason: None,

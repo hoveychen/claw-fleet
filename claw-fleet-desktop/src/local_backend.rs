@@ -4414,6 +4414,7 @@ impl LocalBackend {
         id: &str,
         allow: bool,
         always_allow: bool,
+        always_allow_server: bool,
         reason: Option<String>,
     ) -> Result<(), String> {
         let resp = claw_fleet_core::permission_prompt_ipc::PermissionPromptResponse {
@@ -4426,6 +4427,7 @@ impl LocalBackend {
             } else {
                 claw_fleet_core::permission_prompt_ipc::PermissionPromptDecision::Deny
             },
+            always_allow_server: allow && always_allow && always_allow_server,
             reason,
         };
         claw_fleet_core::permission_prompt_ipc::write_response(&resp)

@@ -78,6 +78,12 @@ impl PermissionPromptDecision {
 pub struct PermissionPromptResponse {
     pub id: String,
     pub decision: PermissionPromptDecision,
+    /// With `AlwaysAllow`: grant the tool's whole MCP server, not just the tool.
+    /// A flag rather than another decision value, because a `fleet mcp` process
+    /// started before an upgrade could not parse a new value and would leave
+    /// the call hanging; it ignores the flag and grants the one tool.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub always_allow_server: bool,
     /// Optional user-typed reason (deny path); forwarded to the agent as the
     /// deny `message` so it knows why the action was refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -207,6 +213,7 @@ mod tests {
         let allow = PermissionPromptResponse {
             id: "abc".into(),
             decision: PermissionPromptDecision::Allow,
+            always_allow_server: false,
             reason: None,
         };
         let json = serde_json::to_string(&allow).unwrap();

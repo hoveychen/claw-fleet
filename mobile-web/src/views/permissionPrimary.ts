@@ -53,3 +53,12 @@ export function canAlwaysAllowTool(toolName: string): boolean {
   const t = toolName.trim();
   return t.length > 0 && !t.includes("*") && t !== "Bash" && t !== "PowerShell";
 }
+
+/**
+ * The MCP server a tool belongs to (`mcp__gongsi__list_accounts` → `gongsi`),
+ * or null for any other tool. Mirrors `permission_grants::server_grant_name`.
+ */
+export function mcpServerOf(toolName: string): string | null {
+  const m = toolName.trim().match(/^mcp__([^*]+?)__([^*]+)$/);
+  return m ? m[1] : null;
+}

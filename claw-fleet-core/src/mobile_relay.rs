@@ -2802,6 +2802,10 @@ pub fn deliver_decision_answer(payload: &Value) -> Result<(), String> {
                 .get("alwaysAllow")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let server = payload
+                .get("alwaysAllowServer")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             crate::permission_prompt_ipc::write_response(
                 &crate::permission_prompt_ipc::PermissionPromptResponse {
                     id,
@@ -2812,6 +2816,7 @@ pub fn deliver_decision_answer(payload: &Value) -> Result<(), String> {
                     } else {
                         crate::permission_prompt_ipc::PermissionPromptDecision::Deny
                     },
+                    always_allow_server: allow && always && server,
                     reason: str_field("reason"),
                 },
             )
@@ -6499,6 +6504,16 @@ mod tests {
             }));
             let v = read_json(&dir.join("pp2.response.json"));
             assert_eq!(v["decision"], "always_allow");
+            assert!(v.get("alwaysAllowServer").is_none(), "one tool by default: {v}");
+
+            seed_request(&dir, "pp3");
+            handle_client_payload(&json!({
+                "event": "answer", "kind": "permission-prompt", "id": "pp3",
+                "allow": true, "alwaysAllow": true, "alwaysAllowServer": true
+            }));
+            let v = read_json(&dir.join("pp3.response.json"));
+            assert_eq!(v["decision"], "always_allow");
+            assert_eq!(v["alwaysAllowServer"], true);
         });
     }
 

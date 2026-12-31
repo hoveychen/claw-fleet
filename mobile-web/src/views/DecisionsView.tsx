@@ -56,7 +56,7 @@ import { SkeletonCard, SkeletonText, Spinner } from "./loading";
 import styles from "./DecisionsView.module.css";
 import { StructuredCommand } from "./StructuredCommand";
 import { basename } from "./taskNotification";
-import { canAlwaysAllowTool, permissionPrimary } from "./permissionPrimary";
+import { canAlwaysAllowTool, mcpServerOf, permissionPrimary } from "./permissionPrimary";
 import { stripTtsDivider } from "./decisionCall";
 
 export const KIND_LABEL: Record<string, string> = {
@@ -690,6 +690,7 @@ function PermissionCard({
       return String(request.toolInput);
     }
   }, [request.toolInput]);
+  const mcpServer = mcpServerOf(request.toolName);
   const primaryKeyCount = primary.kind === "pattern" && primary.path ? 2 : 1;
   const hasExtraParams = primary.kind !== "json" && Object.keys(input).length > primaryKeyCount;
   return (
@@ -714,7 +715,8 @@ function PermissionCard({
         </pre>
       ) : (
         primary.text &&
-        primary.text !== "null" && <pre className={styles.command}>{truncate(primary.text, 6000)}</pre>
+        primary.text !== "null" &&
+        primary.text !== "{}" && <pre className={styles.command}>{truncate(primary.text, 6000)}</pre>
       )}
       {hasExtraParams && (
         <button type="button" className={styles.rawToggle} onClick={() => setShowRaw((v) => !v)}>
@@ -758,6 +760,17 @@ function PermissionCard({
           {t("允许")}
         </button>
       </div>
+      {/* On its own row: it covers every tool of the server, writes included. */}
+      {mcpServer && (
+        <div className={styles.actions}>
+          <button
+            className={styles.ghostButton}
+            onClick={() => submit({ allow: true, alwaysAllow: true, alwaysAllowServer: true })}
+          >
+            {t("始终允许整个 {0} 服务（含写操作）", mcpServer)}
+          </button>
+        </div>
+      )}
     </div>
   );
 }

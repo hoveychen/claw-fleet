@@ -7,9 +7,11 @@
 //!
 //! Deliberate limits:
 //! - **Global** — one list for every session Fleet launches, all projects.
-//! - **One exact tool name per grant** (`mcp__sharp-search__fetch`), never an
-//!   MCP server wildcard, so granting one tool of a server cannot let a
-//!   sibling (`mcp__wechat__send_text`) through as a side effect.
+//! - **One exact tool name per grant** (`mcp__sharp-search__fetch`) by default,
+//!   so granting one tool of a server cannot let a sibling
+//!   (`mcp__wechat__send_text`) through as a side effect. Covering a whole MCP
+//!   server (`mcp__gongsi__*`) is a separate button on the card and a separate
+//!   entry point here ([`add_server`]); it includes the tools that write.
 //! - **Never the shell tools** (`Bash` / `PowerShell`): `fleet guard` audits
 //!   those per command, and a tool-name grant would allow every command.
 //! - Stored under `~/.fleet/`, never in `~/.claude/settings.json`: a `claude`
@@ -19,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
-/// One granted tool.
+/// One granted tool, or one granted MCP server (`mcp__<server>__*`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
@@ -45,6 +47,16 @@ fn grants_path() -> Option<PathBuf> {
 pub fn is_grantable(tool_name: &str) -> bool {
     let t = tool_name.trim();
     !t.is_empty() && !t.contains('*') && !matches!(t, "Bash" | "PowerShell")
+}
+
+/// The entry that covers every tool of the MCP server `tool_name` belongs to:
+/// `mcp__gongsi__list_accounts` → `mcp__gongsi__*`. None for non-MCP tools.
+pub fn server_grant_name(tool_name: &str) -> Option<String> {
+    let (server, tool) = tool_name.trim().strip_prefix("mcp__")?.split_once("__")?;
+    if server.is_empty() || tool.is_empty() || server.contains('*') || tool.contains('*') {
+        return None;
+    }
+    Some(format!("mcp__{server}__*"))
 }
 
 fn load_file() -> GrantsFile {
@@ -77,10 +89,17 @@ pub fn list() -> Vec<PermissionGrant> {
     load_file().grants
 }
 
-/// Whether `tool_name` has an always-allow grant. Shell tools never do, even
-/// if a hand-edited file lists them.
+/// Whether `tool_name` has an always-allow grant, its own or its MCP server's.
+/// Shell tools never do, even if a hand-edited file lists them.
 pub fn is_granted(tool_name: &str) -> bool {
-    is_grantable(tool_name) && load_file().grants.iter().any(|g| g.tool_name == tool_name)
+    if !is_grantable(tool_name) {
+        return false;
+    }
+    let server = server_grant_name(tool_name);
+    load_file()
+        .grants
+        .iter()
+        .any(|g| g.tool_name == tool_name || Some(&g.tool_name) == server.as_ref())
 }
 
 /// Record an always-allow grant for `tool_name`. Idempotent; refuses shell
@@ -89,12 +108,24 @@ pub fn add(tool_name: &str) -> Result<PermissionGrant, String> {
     if !is_grantable(tool_name) {
         return Err(format!("`{tool_name}` cannot be always-allowed"));
     }
+    insert(tool_name)
+}
+
+/// Record an always-allow grant for every tool of `tool_name`'s MCP server.
+/// Idempotent; refuses tools that belong to no MCP server.
+pub fn add_server(tool_name: &str) -> Result<PermissionGrant, String> {
+    let name = server_grant_name(tool_name)
+        .ok_or_else(|| format!("`{tool_name}` does not belong to an MCP server"))?;
+    insert(&name)
+}
+
+fn insert(entry: &str) -> Result<PermissionGrant, String> {
     let mut file = load_file();
-    if let Some(existing) = file.grants.iter().find(|g| g.tool_name == tool_name) {
+    if let Some(existing) = file.grants.iter().find(|g| g.tool_name == entry) {
         return Ok(existing.clone());
     }
     let grant = PermissionGrant {
-        tool_name: tool_name.to_string(),
+        tool_name: entry.to_string(),
         granted_at: chrono::Utc::now().to_rfc3339(),
     };
     file.grants.push(grant.clone());
@@ -158,6 +189,32 @@ mod tests {
             remove("mcp__sharp-search__fetch").unwrap();
             assert!(!is_granted("mcp__sharp-search__fetch"));
             remove("mcp__sharp-search__fetch").unwrap();
+        });
+    }
+
+    #[test]
+    fn server_grant_covers_only_that_server() {
+        with_temp_fleet_home(|| {
+            add_server("mcp__gongsi__list_accounts").unwrap();
+            add_server("mcp__gongsi__post_draft").unwrap();
+            assert_eq!(list().len(), 1, "one entry per server");
+            assert_eq!(list()[0].tool_name, "mcp__gongsi__*");
+            assert!(is_granted("mcp__gongsi__list_accounts"));
+            assert!(is_granted("mcp__gongsi__never_seen_before"));
+            assert!(!is_granted("mcp__gongsi2__list_accounts"));
+            assert!(!is_granted("Write"));
+            remove("mcp__gongsi__*").unwrap();
+            assert!(!is_granted("mcp__gongsi__list_accounts"));
+        });
+    }
+
+    #[test]
+    fn server_grant_needs_an_mcp_tool() {
+        with_temp_fleet_home(|| {
+            for bad in ["Write", "Bash", "mcp__", "mcp____x", "mcp__a__", "mcp__*__x", "mcp__a__*"] {
+                assert!(add_server(bad).is_err(), "{bad}");
+            }
+            assert!(list().is_empty());
         });
     }
 
