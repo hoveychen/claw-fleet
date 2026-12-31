@@ -458,6 +458,12 @@
   font-size: var(--t-ui, 12px);
 }
 
+/* Arguments after an MCP tool's name: secondary to the name itself. */
+.summary_args {
+  margin-left: 8px;
+  color: var(--color-text-secondary);
+}
+
 .rail .header:hover .summary { text-decoration: underline; }
 
 /* The read-only green band at the top of this file is (0,3,0) on hover, which

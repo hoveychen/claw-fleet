@@ -146,7 +146,11 @@ export function toolSummary(block: ContentBlock): string {
 
   for (const field of TOOL_SUMMARY_FIELDS) {
     const value = input[field];
-    if (typeof value === "string" && value) return value;
+    if (typeof value === "string" && value) {
+      // An MCP argument alone doesn't say which tool was called; built-ins have
+      // a telling icon, MCP tools all share one.
+      return block.name?.startsWith("mcp__") ? `${friendlyToolName(block.name)} ${value}` : value;
+    }
   }
   return "";
 }
