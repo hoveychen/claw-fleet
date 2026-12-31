@@ -2634,6 +2634,13 @@ fn handle_permission_prompt_call(params: &Value) -> Result<Value, JsonRpcError> 
         if let Some(r) = crate::permission_prompt_ipc::try_read_response(&request_id) {
             break Some(r);
         }
+        // Parallel calls raise their cards together. An "always allow" on one
+        // of them may cover this one too (a server-wide grant, or the same tool
+        // twice), so withdraw the card instead of asking again.
+        if crate::permission_grants::is_granted(tool_name) {
+            crate::permission_prompt_ipc::cleanup(&request_id);
+            return Ok(permission_allow(tool_input));
+        }
         if started.elapsed() > timeout {
             break None;
         }
@@ -2664,7 +2671,12 @@ fn handle_permission_prompt_call(params: &Value) -> Result<Value, JsonRpcError> 
             // user's "allow" into a deny. Shell tools are refused by
             // `add` and simply get this one call allowed.
             if crate::permission_grants::is_grantable(tool_name) {
-                if let Err(e) = crate::permission_grants::add(tool_name) {
+                let saved = if resp.always_allow_server {
+                    crate::permission_grants::add_server(tool_name)
+                } else {
+                    crate::permission_grants::add(tool_name)
+                };
+                if let Err(e) = saved {
                     crate::log_debug(&format!(
                         "[permission_prompt] could not persist always-allow for {tool_name}: {e}"
                     ));
@@ -4313,6 +4325,16 @@ mod tests {
     }
 
     #[test]
+    fn permission_prompt_honours_a_server_grant() {
+        let grants = r#"{"grants":[{"toolName":"mcp__gongsi__*","grantedAt":""}]}"#;
+        let payload =
+            permission_prompt_payload_with("mcp__gongsi__list_accounts", None, Some(grants));
+        assert_eq!(payload["behavior"], "allow", "{payload}");
+        let payload = permission_prompt_payload_with("mcp__other__list", None, Some(grants));
+        assert_eq!(payload["behavior"], "deny", "{payload}");
+    }
+
+    #[test]
     fn permission_prompt_ignores_a_bash_grant() {
         let grants = r#"{"grants":[{"toolName":"Bash","grantedAt":""}]}"#;
         let payload =
@@ -4651,6 +4673,58 @@ mod tests {
         assert!(is_error(&refused), "{refused}");
         assert!(first_text(&refused).contains("Call fleet__render_a2ui with"), "{refused}");
         assert!(first_text(&refused).contains(&open.request_id), "{refused}");
+    }
+
+    #[test]
+    fn a_server_grant_releases_sibling_cards_already_on_screen() {
+        let _env = CardOwnerEnv::new("perm-siblings", "s-me");
+        crate::consumer_heartbeat::write_heartbeat();
+        let ask = |tool: &'static str| {
+            std::thread::spawn(move || {
+                let params = json!({ "arguments": { "tool_name": tool, "input": {} } });
+                let out = handle_permission_prompt_call(&params).unwrap();
+                serde_json::from_str::<Value>(&first_text(&out)).unwrap()["behavior"].clone()
+            })
+        };
+        let first = ask("mcp__gongsi__list_accounts");
+        let sibling = ask("mcp__gongsi__list_drafts");
+        let other = ask("mcp__elsewhere__list");
+
+        let answer = |tool: &str, decision, always_allow_server| {
+            let started = Instant::now();
+            loop {
+                let hit = crate::permission_prompt_ipc::list_pending_requests()
+                    .into_iter()
+                    .filter_map(|id| crate::permission_prompt_ipc::read_request(&id))
+                    .find(|r| r.tool_name == tool);
+                if let Some(r) = hit {
+                    let resp = crate::permission_prompt_ipc::PermissionPromptResponse {
+                        id: r.id,
+                        decision,
+                        always_allow_server,
+                        reason: None,
+                    };
+                    return crate::permission_prompt_ipc::write_response(&resp).unwrap();
+                }
+                assert!(started.elapsed().as_secs() < 5, "no card for {tool}");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+        use crate::permission_prompt_ipc::PermissionPromptDecision as D;
+        // Hold the grant until all three cards are up.
+        let started = Instant::now();
+        while crate::permission_prompt_ipc::list_pending_requests().len() < 3 {
+            assert!(started.elapsed().as_secs() < 5, "cards never appeared");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        answer("mcp__gongsi__list_accounts", D::AlwaysAllow, true);
+        assert_eq!(first.join().unwrap(), "allow");
+        // Nobody answers the sibling: the grant does.
+        assert_eq!(sibling.join().unwrap(), "allow");
+        // Another server's card stays up for its own answer.
+        answer("mcp__elsewhere__list", D::Deny, false);
+        assert_eq!(other.join().unwrap(), "deny");
+        assert!(crate::permission_prompt_ipc::list_pending_requests().is_empty());
     }
 
     #[test]

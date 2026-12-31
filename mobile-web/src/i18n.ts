@@ -757,6 +757,7 @@ const DICT: Record<string, string> = {
   "总是允许 {0}": "Always allow {0}",
   总是允许: "Always allow",
   始终允许: "Always allow",
+  "始终允许整个 {0} 服务（含写操作）": "Always allow all {0} tools (including writes)",
   "总是允许…": "Always allow…",
   确认拒绝: "Confirm deny",
   拒绝: "Deny",

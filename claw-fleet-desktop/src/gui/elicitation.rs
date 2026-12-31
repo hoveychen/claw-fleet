@@ -210,11 +210,18 @@ pub(crate) fn respond_to_permission_prompt(
     id: String,
     allow: bool,
     always_allow: Option<bool>,
+    always_allow_server: Option<bool>,
     reason: Option<String>,
 ) -> Result<(), String> {
     state
         .backend
-        .respond_to_permission_prompt(&id, allow, always_allow.unwrap_or(false), reason)
+        .respond_to_permission_prompt(
+            &id,
+            allow,
+            always_allow.unwrap_or(false),
+            always_allow_server.unwrap_or(false),
+            reason,
+        )
 }
 
 #[tauri::command(async)]

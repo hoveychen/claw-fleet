@@ -30,7 +30,7 @@ import type {
 import { A2uiRenderCard } from "./A2uiRenderCard";
 import { fileExtIcon } from "./blocks/Rail";
 import { basename } from "./blocks/ToolUseBlock";
-import { canAlwaysAllowTool, permissionPrimary } from "./permissionPrimary";
+import { canAlwaysAllowTool, mcpServerOf, permissionPrimary } from "./permissionPrimary";
 import { ChatComposer, type ChatComposerHandle } from "./ChatComposer";
 import { StructuredCommandView } from "./StructuredCommandView";
 import { useAutoFlip } from "./useAutoFlip";
@@ -371,10 +371,15 @@ function PermissionPromptCard({ decision }: { decision: PermissionPromptDecision
     [respondToPermissionPrompt, decision.id],
   );
   const handleAlwaysAllow = useCallback(
-    () => respondToPermissionPrompt(decision.id, true, true),
+    () => respondToPermissionPrompt(decision.id, true, "tool"),
+    [respondToPermissionPrompt, decision.id],
+  );
+  const handleAlwaysAllowServer = useCallback(
+    () => respondToPermissionPrompt(decision.id, true, "server"),
     [respondToPermissionPrompt, decision.id],
   );
   const showAlwaysAllow = canAlwaysAllowTool(req.toolName);
+  const mcpServer = mcpServerOf(req.toolName);
 
   return (
     <div className={styles.card}>
@@ -424,7 +429,9 @@ function PermissionPromptCard({ decision }: { decision: PermissionPromptDecision
             : primary.text}
         </div>
       ) : (
-        <div className={styles.command}>{primary.text}</div>
+        // A call without arguments has nothing to show; "{}" says less than
+        // the tool name above it.
+        primary.text !== "{}" && <div className={styles.command}>{primary.text}</div>
       )}
 
       {hasExtraParams && (
@@ -484,6 +491,18 @@ function PermissionPromptCard({ decision }: { decision: PermissionPromptDecision
           {t("permission_prompt.deny", "Deny")}
         </button>
       </div>
+      {/* On its own row: it covers far more than the buttons above. */}
+      {mcpServer && (
+        <div className={styles.actions}>
+          <button
+            className={`${styles.btn} ${styles.btn_always_allow}`}
+            onClick={handleAlwaysAllowServer}
+            title={t("permission_prompt.always_allow_server_hint", { server: mcpServer })}
+          >
+            {t("permission_prompt.always_allow_server")} <code>{mcpServer}</code>
+          </button>
+        </div>
+      )}
     </div>
   );
 }
